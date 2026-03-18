@@ -108,7 +108,7 @@ async fn process_request<H: SsmHandler>(
 
     // 1. Verify POST method (SSM only accepts POST).
     if parts.method != http::Method::POST {
-        let err = SsmError::validation(format!("SSM requires POST method, got {}", parts.method,));
+        let err = SsmError::validation(format!("SSM requires POST method, got {}", parts.method));
         return error_to_response(&err, request_id);
     }
 
