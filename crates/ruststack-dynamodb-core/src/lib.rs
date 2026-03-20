@@ -8,3 +8,4 @@ pub mod handler;
 pub mod provider;
 pub mod state;
 pub mod storage;
+pub mod stream;
