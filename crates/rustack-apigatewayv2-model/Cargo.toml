@@ -3,7 +3,7 @@ name = "rustack-apigatewayv2-model"
 description = "API Gateway v2 API types for Rustack"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

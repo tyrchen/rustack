@@ -3,7 +3,7 @@ name = "rustack-logs-model"
 description = "CloudWatch Logs model types for Rustack (auto-generated from Smithy)"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

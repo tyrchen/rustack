@@ -35,7 +35,7 @@ This spec proposes adding SQS support to Rustack as a fully native Rust implemen
 - **Native Rust message queue engine** -- unlike LocalStack which wraps ElasticMQ (a Scala/Pekko application), we build a purpose-built in-memory queue engine with actor-per-queue concurrency. This maintains the ~10MB Docker image and millisecond startup.
 - **Smithy codegen reuse** -- extend the existing `codegen/` system to generate SQS model types from the official AWS SQS Smithy JSON AST (`aws/api-models-aws`), producing a `rustack-sqs-model` crate.
 - **JSON protocol with awsQuery backward compatibility** -- SQS uses `awsJson1_0` with the `awsQueryCompatible` trait, identical dispatch pattern to DynamoDB (HTTP POST with `X-Amz-Target: AmazonSQS.*`). Legacy SDKs send `application/x-www-form-urlencoded` with `Action=` parameter; we must support both.
-- **Actor-based concurrency** -- each queue runs as an independent actor owning its message state, communicating via `tokio::sync::mpsc` channels. Long-polling consumers wait on `tokio::sync::Notify`. This follows the actor model mandated by CLAUDE.md.
+- **Actor-based concurrency** -- each queue runs as an independent actor owning its message state, communicating via `tokio::sync::mpsc` channels. Long-polling consumers wait on `tokio::sync::Notify`. This follows the actor model mandated by AGENTS.md.
 - **Shared infrastructure** -- reuse `rustack-core` (multi-account/region state), `rustack-auth` (SigV4 verification), and the DynamoDB-established `awsJson1_0` HTTP layer patterns unchanged.
 - **Phased delivery** -- 4 phases from MVP (9 operations, standard queues, short polling) to full feature parity including FIFO queues, DLQ redrive, and awsQuery protocol support.
 
@@ -837,7 +837,7 @@ pub struct FifoQueueStorage {
 
 ### 9.6 Queue Actor
 
-Each queue runs as an independent actor, following the actor model pattern from CLAUDE.md:
+Each queue runs as an independent actor, following the actor model pattern from AGENTS.md:
 
 ```rust
 /// Commands sent to a queue actor via its channel.

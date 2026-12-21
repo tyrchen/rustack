@@ -3,7 +3,7 @@ name = "rustack-kinesis-http"
 description = "Kinesis HTTP service layer for Rustack"
 version = "0.12.1"
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

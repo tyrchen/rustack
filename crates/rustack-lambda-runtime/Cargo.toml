@@ -3,7 +3,7 @@ name = "rustack-lambda-runtime"
 description = "Shared Lambda runtime session and bounded relay protocol for Rustack"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

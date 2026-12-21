@@ -2,8 +2,7 @@
 name = "rustack-codegen"
 version = "0.1.1"
 edition = "2024"
-license = "MIT"
-
+license-file = "../LICENSE"
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -832,7 +832,7 @@ Message {
 
 ### 15.3 Concurrency Model (Actor-based)
 
-Following CLAUDE.md guidance for Actor model:
+Following AGENTS.md guidance for Actor model:
 
 - **QueueManager Actor**: Owns all queues, handles create/delete/list
 - **Queue Actor** (per queue): Owns messages, handles send/receive/delete

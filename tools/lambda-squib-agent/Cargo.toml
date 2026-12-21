@@ -3,7 +3,7 @@ name = "rustack-lambda-squib-agent"
 description = "In-guest Lambda runtime agent for Rustack Squib microVMs"
 version = "0.9.1"
 edition = "2024"
-license = "MIT"
+license-file = "../../LICENSE"
 publish = false
 
 [lints.rust]

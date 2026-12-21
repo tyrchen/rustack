@@ -3,7 +3,7 @@ name = "rustack-events-model"
 description = "EventBridge model types for Rustack"
 version = "0.10.0"
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

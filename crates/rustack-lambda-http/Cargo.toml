@@ -3,7 +3,7 @@ name = "rustack-lambda-http"
 description = "Lambda HTTP service layer for Rustack (restJson1 protocol)"
 version = "0.12.1"
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

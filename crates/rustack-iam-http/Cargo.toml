@@ -3,7 +3,7 @@ name = "rustack-iam-http"
 description = "IAM HTTP service layer for Rustack (awsQuery protocol)"
 version = "0.12.1"
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

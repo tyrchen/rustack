@@ -1,6 +1,5 @@
 # LocalStack Rust Rewrite: Feasibility Analysis & Implementation Spec
 
-**Author:** Claude (AI-assisted analysis)
 **Date:** 2026-02-26
 **Status:** Draft / RFC
 **Scope:** Full codebase analysis of LocalStack with Rust rewrite strategy

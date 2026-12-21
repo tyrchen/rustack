@@ -3,7 +3,7 @@ name = "rustack-sts-model"
 description = "STS model types for Rustack"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 

@@ -66,7 +66,7 @@ services:
 
 - A single Rust binary for local SDK, CLI and infrastructure tests.
 - Select services at build time and startup; inspect live readiness and capabilities.
-- MIT licensed. Local emulation deliberately omits production IAM enforcement and isolation.
+- MITNC-1.0 licensed. Local emulation deliberately omits production IAM enforcement and isolation.
 
 Startup time, memory and image size depend on build features, workload, platform and snapshot size; historical measurements are not guarantees for this revision.
 
@@ -408,6 +408,6 @@ provisioning with cleanup. Both use the running server above. See
 
 ## License
 
-MIT. See [LICENSE](LICENSE.md) for details.
+MIT + NO CLAUDE (`MITNC-1.0`). See [LICENSE](LICENSE) for details.
 
 Copyright 2025 Tyr Chen
