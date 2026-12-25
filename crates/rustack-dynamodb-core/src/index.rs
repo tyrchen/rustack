@@ -276,10 +276,47 @@ impl SecondaryIndex {
         limit: Option<usize>,
         exclusive_start_key: &HashMap<String, AttributeValue>,
     ) -> IndexPageResult {
+        let (items, lek, bytes, _) = self.query_with_lag(
+            storage,
+            partition_value,
+            sort_condition,
+            scan_forward,
+            limit,
+            exclusive_start_key,
+            true,
+            0,
+            0,
+        );
+        (items, lek, bytes)
+    }
+
+    /// Execute an `O(log N + K)` `Query` against this secondary index honoring
+    /// optional GSI/LSI MVCC replication lag (`!consistent_read && lag_ms > 0`).
+    ///
+    /// Returns `(projected_items, last_evaluated_key, total_scanned_bytes, stale_reads_served)`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[must_use]
+    pub fn query_with_lag(
+        &self,
+        storage: &TableStorage,
+        partition_value: &AttributeValue,
+        sort_condition: Option<&SortKeyCondition>,
+        scan_forward: bool,
+        limit: Option<usize>,
+        exclusive_start_key: &HashMap<String, AttributeValue>,
+        consistent_read: bool,
+        lag_ms: u64,
+        now_ms: i64,
+    ) -> (
+        Vec<HashMap<String, AttributeValue>>,
+        Option<HashMap<String, AttributeValue>>,
+        u64,
+        u64,
+    ) {
         const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
         let Some(partition) = self.data.get(partition_value) else {
-            return (Vec::new(), None, 0);
+            return (Vec::new(), None, 0, 0);
         };
 
         let start_entry = if exclusive_start_key.is_empty() {
@@ -292,6 +329,7 @@ impl SecondaryIndex {
         let mut selected: Vec<HashMap<String, AttributeValue>> = Vec::new();
         let mut last_key_item: Option<HashMap<String, AttributeValue>> = None;
         let mut cumulative_size = 0u64;
+        let mut stale_reads = 0u64;
         let mut has_more = false;
 
         let iter: Box<dyn Iterator<Item = &IndexEntryKey>> = if scan_forward {
@@ -312,6 +350,7 @@ impl SecondaryIndex {
             }
         };
 
+        let effective_consistent = consistent_read && self.kind != SecondaryIndexKind::Global;
         for entry in iter {
             if let Some(cond) = sort_condition {
                 if !cond.matches(&entry.index_sort_key) {
@@ -321,7 +360,12 @@ impl SecondaryIndex {
             let Some(pk) = entry.primary_key.to_primary_key() else {
                 continue;
             };
-            let Some(raw_item) = storage.get_item(&pk) else {
+            let (maybe_raw, stale) =
+                storage.get_item_with_lag(&pk, effective_consistent, lag_ms, now_ms);
+            if stale {
+                stale_reads += 1;
+            }
+            let Some(raw_item) = maybe_raw else {
                 continue;
             };
             let projected = self.project_item(&raw_item);
@@ -346,7 +390,7 @@ impl SecondaryIndex {
             None
         };
 
-        (selected, last_evaluated_key, cumulative_size)
+        (selected, last_evaluated_key, cumulative_size, stale_reads)
     }
 
     /// Scan all sparse entries in this secondary index.
@@ -361,6 +405,39 @@ impl SecondaryIndex {
         segment: Option<u32>,
         total_segments: Option<u32>,
     ) -> IndexPageResult {
+        let (items, lek, bytes, _) = self.scan_with_lag(
+            storage,
+            limit,
+            exclusive_start_key,
+            segment,
+            total_segments,
+            true,
+            0,
+            0,
+        );
+        (items, lek, bytes)
+    }
+
+    /// Scan all sparse entries in this secondary index honoring optional
+    /// GSI/LSI MVCC replication lag (`!consistent_read && lag_ms > 0`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[must_use]
+    pub fn scan_with_lag(
+        &self,
+        storage: &TableStorage,
+        limit: Option<usize>,
+        exclusive_start_key: &HashMap<String, AttributeValue>,
+        segment: Option<u32>,
+        total_segments: Option<u32>,
+        consistent_read: bool,
+        lag_ms: u64,
+        now_ms: i64,
+    ) -> (
+        Vec<HashMap<String, AttributeValue>>,
+        Option<HashMap<String, AttributeValue>>,
+        u64,
+        u64,
+    ) {
         const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
         let parallel_filter = segment.zip(total_segments);
@@ -385,7 +462,9 @@ impl SecondaryIndex {
         let mut selected = Vec::new();
         let mut last_key_item: Option<HashMap<String, AttributeValue>> = None;
         let mut cumulative_size = 0u64;
+        let mut stale_reads = 0u64;
         let mut has_more = false;
+        let effective_consistent = consistent_read && self.kind != SecondaryIndexKind::Global;
 
         'outer: for partition in &partitions {
             let part_pk = partition.key();
@@ -410,7 +489,12 @@ impl SecondaryIndex {
                 let Some(pk) = entry.primary_key.to_primary_key() else {
                     continue;
                 };
-                let Some(raw_item) = storage.get_item(&pk) else {
+                let (maybe_raw, stale) =
+                    storage.get_item_with_lag(&pk, effective_consistent, lag_ms, now_ms);
+                if stale {
+                    stale_reads += 1;
+                }
+                let Some(raw_item) = maybe_raw else {
                     continue;
                 };
                 let projected = self.project_item(&raw_item);
@@ -436,7 +520,7 @@ impl SecondaryIndex {
             None
         };
 
-        (selected, last_evaluated_key, cumulative_size)
+        (selected, last_evaluated_key, cumulative_size, stale_reads)
     }
 
     fn extract_index_key(

@@ -145,6 +145,8 @@ pub enum S3Operation {
     ListObjectVersions,
     /// The PostObject (browser-based upload) operation.
     PostObject,
+    /// The RestoreObject (Glacier / Deep Archive restore) operation.
+    RestoreObject,
 }
 
 impl S3Operation {
@@ -223,6 +225,7 @@ impl S3Operation {
             Self::ListObjectsV2 => "ListObjectsV2",
             Self::ListObjectVersions => "ListObjectVersions",
             Self::PostObject => "PostObject",
+            Self::RestoreObject => "RestoreObject",
         }
     }
 
@@ -301,6 +304,7 @@ impl S3Operation {
             "ListObjectsV2" => Some(Self::ListObjectsV2),
             "ListObjectVersions" => Some(Self::ListObjectVersions),
             "PostObject" => Some(Self::PostObject),
+            "RestoreObject" => Some(Self::RestoreObject),
             _ => None,
         }
     }

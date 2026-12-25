@@ -2220,14 +2220,25 @@ impl RustackDynamoDB {
 
         let (items, last_evaluated_key, total_scanned_bytes, scanned_count, matched_count) =
             if let Some(ref index) = target_index {
-                let (mut idx_items, lek, scanned_bytes) = index.query(
+                let now_ms = if lag_ms > 0 {
+                    rustack_core::clock::global().now_millis()
+                } else {
+                    0
+                };
+                let (mut idx_items, lek, scanned_bytes, stale_reads) = index.query_with_lag(
                     &table.storage,
                     &partition_value,
                     sort_condition.as_ref(),
                     scan_forward,
                     limit,
                     &input.exclusive_start_key,
+                    consistent,
+                    lag_ms,
+                    now_ms,
                 );
+                for _ in 0..stale_reads {
+                    self.physics.record_stale_read();
+                }
                 if let Some(ref ttl_attr) = eager_ttl_attr {
                     idx_items.retain(|item| !is_item_expired(item, ttl_attr, ttl_now_secs));
                 }
@@ -2528,13 +2539,19 @@ impl RustackDynamoDB {
 
         let (items, last_evaluated_key, total_scanned_bytes, scanned_count, matched_count) =
             if let Some(ref index) = target_index {
-                let (mut idx_items, lek, scanned_bytes) = index.scan(
+                let (mut idx_items, lek, scanned_bytes, stale_reads) = index.scan_with_lag(
                     &table.storage,
                     limit,
                     &input.exclusive_start_key,
                     segment,
                     total_segments,
+                    consistent_read,
+                    lag_ms,
+                    now_ms,
                 );
+                for _ in 0..stale_reads {
+                    self.physics.record_stale_read();
+                }
                 if let Some(ref ttl_attr) = eager_ttl_attr {
                     idx_items.retain(|item| !is_item_expired(item, ttl_attr, ttl_now_secs));
                 }
@@ -7584,5 +7601,104 @@ mod tests {
         assert_eq!(s.scanned_count, 10);
         assert_eq!(s.count, 5);
         assert!(s.items.is_none());
+    }
+
+    #[test]
+    fn test_should_enforce_gsi_eventual_consistency_lag() {
+        use rustack_core::physics::{PhysicsConfig, PhysicsEngine, PhysicsProfile};
+        use rustack_dynamodb_model::types::{GlobalSecondaryIndex, Projection, ProjectionType};
+
+        let _clock_guard = SIM_CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clock = rustack_core::clock::global();
+        clock.reset();
+        let mut cfg = PhysicsConfig::for_profile(PhysicsProfile::AwsRealistic);
+        cfg.ddb_eventual_consistency_ms = 5_000;
+        let physics = Arc::new(PhysicsEngine::new(cfg, 99));
+
+        let mut ddb = RustackDynamoDB::new(DynamoDBConfig::default());
+        ddb.set_physics(Arc::clone(&physics));
+        ddb.handle_create_table(CreateTableInput {
+            table_name: "gsi-lag".to_owned(),
+            key_schema: vec![KeySchemaElement {
+                attribute_name: "pk".to_owned(),
+                key_type: KeyType::Hash,
+            }],
+            attribute_definitions: vec![
+                AttributeDefinition {
+                    attribute_name: "pk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                },
+                AttributeDefinition {
+                    attribute_name: "gsi_pk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                },
+            ],
+            global_secondary_indexes: vec![GlobalSecondaryIndex {
+                index_name: "by_gsi".to_owned(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "gsi_pk".to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                projection: Projection {
+                    projection_type: Some(ProjectionType::All),
+                    non_key_attributes: Vec::new(),
+                },
+                provisioned_throughput: None,
+            }],
+            billing_mode: Some(BillingMode::PayPerRequest),
+            ..Default::default()
+        })
+        .unwrap();
+
+        ddb.handle_put_item(PutItemInput {
+            table_name: "gsi-lag".to_owned(),
+            item: HashMap::from([
+                ("pk".to_owned(), AttributeValue::S("id-1".to_owned())),
+                (
+                    "gsi_pk".to_owned(),
+                    AttributeValue::S("tenant-a".to_owned()),
+                ),
+                ("v".to_owned(), AttributeValue::S("fresh".to_owned())),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Immediately querying GSI within the 5s lag window sees stale empty previous revision!
+        let stale_q = ddb
+            .handle_query(QueryInput {
+                table_name: "gsi-lag".to_owned(),
+                index_name: Some("by_gsi".to_owned()),
+                key_condition_expression: Some("gsi_pk = :g".to_owned()),
+                expression_attribute_values: HashMap::from([(
+                    ":g".to_owned(),
+                    AttributeValue::S("tenant-a".to_owned()),
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stale_q.count, 0);
+        assert!(physics.stale_reads_total() >= 1);
+
+        // After advancing SimClock past lag window, GSI catches up and returns the item!
+        clock.advance_millis(6_000);
+        let fresh_q = ddb
+            .handle_query(QueryInput {
+                table_name: "gsi-lag".to_owned(),
+                index_name: Some("by_gsi".to_owned()),
+                key_condition_expression: Some("gsi_pk = :g".to_owned()),
+                expression_attribute_values: HashMap::from([(
+                    ":g".to_owned(),
+                    AttributeValue::S("tenant-a".to_owned()),
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(fresh_q.count, 1);
+
+        physics.set_config(PhysicsConfig::for_profile(PhysicsProfile::Instant));
+        clock.reset();
     }
 }

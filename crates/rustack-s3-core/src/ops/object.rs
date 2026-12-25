@@ -293,12 +293,25 @@ fn evaluate_lifecycle_for_read(
     }
 
     if is_get_object && matches!(effective_class.as_str(), "GLACIER" | "DEEP_ARCHIVE") {
-        return Err(S3Error::with_message(
-            S3ErrorCode::InvalidObjectState,
-            "The operation is not valid for the object's storage class",
-        ));
+        let restored = obj.metadata.restore_expiry.is_some_and(|exp| exp > now);
+        if !restored {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidObjectState,
+                "The operation is not valid for the object's storage class",
+            ));
+        }
     }
     Ok(effective_class)
+}
+
+fn format_restore_header(expiry: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {
+    let now = rustack_core::clock::global().now_utc();
+    expiry.filter(|&exp| exp > now).map(|exp| {
+        format!(
+            "ongoing-request=\"false\", expiry-date=\"{}\"",
+            exp.format("%a, %d %b %Y %H:%M:%S GMT")
+        )
+    })
 }
 
 // AWS S3 DTOs use signed integers (i32/i64) for inherently non-negative values
@@ -643,6 +656,7 @@ impl RustackS3 {
                 .map(ObjectLockMode::from),
             object_lock_retain_until_date: obj_meta.object_lock_retain_until,
             parts_count: obj_parts_count.map(|n| n as i32),
+            restore: format_restore_header(obj_meta.restore_expiry),
             sse_customer_algorithm: obj_meta.sse_customer_algorithm,
             sse_customer_key_md5: obj_meta.sse_customer_key_md5,
             ssekms_key_id: obj_meta.sse_kms_key_id,
@@ -655,6 +669,40 @@ impl RustackS3 {
             ..GetObjectOutput::default()
         };
         Ok((output, staged))
+    }
+
+    /// Restore an archived (`GLACIER` / `DEEP_ARCHIVE`) object for `days` days
+    /// driven by `SimClock`.
+    ///
+    /// Returns `Ok(true)` if a new restore was started (`202 Accepted`), or
+    /// `Ok(false)` if an active restore copy already existed (`200 OK`).
+    pub fn handle_restore_object(
+        &self,
+        bucket_name: &str,
+        key: &str,
+        version_id: Option<&str>,
+        days: u32,
+    ) -> Result<bool, S3Error> {
+        let bucket = self
+            .state
+            .get_bucket(bucket_name)
+            .map_err(S3ServiceError::into_s3_error)?;
+        let mut store = bucket.objects.write();
+        let obj = match version_id {
+            Some(vid) => store.get_version_mut(key, vid),
+            None => store.get_mut(key),
+        }
+        .ok_or_else(|| {
+            S3ServiceError::NoSuchKey {
+                key: key.to_owned(),
+            }
+            .into_s3_error()
+        })?;
+        let now = rustack_core::clock::global().now_utc();
+        let already_restored = obj.metadata.restore_expiry.is_some_and(|exp| exp > now);
+        let ttl_days = i64::from(days.max(1));
+        obj.metadata.restore_expiry = Some(now + chrono::Duration::days(ttl_days));
+        Ok(!already_restored)
     }
 
     /// Head object (get metadata without body).
@@ -773,6 +821,7 @@ impl RustackS3 {
                 .map(ObjectLockMode::from),
             object_lock_retain_until_date: obj.metadata.object_lock_retain_until,
             parts_count: obj.parts_count.map(|n| n as i32),
+            restore: format_restore_header(obj.metadata.restore_expiry),
             sse_customer_algorithm: obj.metadata.sse_customer_algorithm.clone(),
             sse_customer_key_md5: obj.metadata.sse_customer_key_md5.clone(),
             ssekms_key_id: obj.metadata.sse_kms_key_id.clone(),
@@ -1174,6 +1223,7 @@ fn build_metadata(input: &PutObjectInput) -> ObjectMetadata {
             .object_lock_legal_hold_status
             .as_ref()
             .map(|s: &ObjectLockLegalHoldStatus| s.as_str() == "ON"),
+        restore_expiry: None,
     }
 }
 
@@ -1216,6 +1266,7 @@ fn build_metadata_for_copy(input: &CopyObjectInput) -> ObjectMetadata {
             .object_lock_legal_hold_status
             .as_ref()
             .map(|s: &ObjectLockLegalHoldStatus| s.as_str() == "ON"),
+        restore_expiry: None,
     }
 }
 
@@ -1863,6 +1914,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn test_should_expire_and_archive_objects_when_sim_clock_advances() {
         use rustack_s3_model::types::{
             BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule,
@@ -1970,6 +2022,38 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(archived.code, S3ErrorCode::InvalidObjectState);
+
+        // RestoreObject for 2 days -> immediately readable with x-amz-restore header.
+        let newly_restored = s3
+            .handle_restore_object("lc-bucket", "archive/b.txt", None, 2)
+            .unwrap();
+        assert!(newly_restored);
+        let restored_get = s3
+            .handle_get_object(GetObjectInput {
+                bucket: "lc-bucket".to_owned(),
+                key: "archive/b.txt".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            restored_get
+                .restore
+                .as_deref()
+                .is_some_and(|h| h.contains("ongoing-request=\"false\""))
+        );
+
+        // Advance past the 2-day restore expiry -> InvalidObjectState again!
+        clock.advance_millis(3 * 86_400 * 1_000);
+        let expired_restore = s3
+            .handle_get_object(GetObjectInput {
+                bucket: "lc-bucket".to_owned(),
+                key: "archive/b.txt".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(expired_restore.code, S3ErrorCode::InvalidObjectState);
 
         clock.reset();
     }

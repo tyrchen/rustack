@@ -109,6 +109,7 @@ impl RustackS3 {
                 .object_lock_legal_hold_status
                 .as_ref()
                 .map(|s| s.as_str() == "ON"),
+            restore_expiry: None,
         };
 
         let mut upload = MultipartUpload::new(

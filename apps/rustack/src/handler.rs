@@ -394,6 +394,9 @@ impl S3Handler for RustackHandler {
                 S3Operation::PostObject => {
                     dispatch_post_object(&parts, bucket, body, &provider).await
                 }
+                S3Operation::RestoreObject => {
+                    dispatch_restore_object(bucket, key, query_params, &body, &provider)
+                }
 
                 // ---------------------------------------------------------------
                 // Object Configuration
@@ -635,6 +638,16 @@ async fn dispatch_post_object(
         )
     })?;
 
+    // Optional Presigned POST policy validation (base64 JSON policy with
+    // expiration and bucket/key/content-length-range conditions).
+    if let Some(policy_b64) = form
+        .fields
+        .get("policy")
+        .or_else(|| form.fields.get("Policy"))
+    {
+        validate_post_policy(policy_b64, bucket_name, key, form.file_data.len())?;
+    }
+
     // Determine success_action_status (default 204).
     let success_status = form
         .fields
@@ -698,4 +711,154 @@ async fn dispatch_post_object(
                 .map_err(|e| S3Error::internal_error(e.to_string()))
         }
     }
+}
+
+fn validate_post_policy(
+    policy_b64: &str,
+    bucket: &str,
+    key: &str,
+    content_len: usize,
+) -> Result<(), S3Error> {
+    let raw = base64_decode_simple(policy_b64).ok_or_else(|| {
+        S3Error::with_message(S3ErrorCode::AccessDenied, "Invalid base64 POST policy")
+    })?;
+    let val: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| {
+        S3Error::with_message(S3ErrorCode::AccessDenied, "Invalid JSON POST policy")
+    })?;
+    if let Some(exp_str) = val.get("expiration").and_then(serde_json::Value::as_str) {
+        let now_iso = rustack_core::clock::global()
+            .now_utc()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        if exp_str.ends_with('Z') && now_iso.as_str() > exp_str {
+            return Err(S3Error::with_message(
+                S3ErrorCode::AccessDenied,
+                "Invalid according to Policy: Policy expired.",
+            ));
+        }
+    }
+    if let Some(conditions) = val.get("conditions").and_then(serde_json::Value::as_array) {
+        for cond in conditions {
+            if let Some(obj) = cond.as_object() {
+                if let Some(b) = obj.get("bucket").and_then(serde_json::Value::as_str)
+                    && b != bucket
+                {
+                    return Err(S3Error::with_message(
+                        S3ErrorCode::AccessDenied,
+                        "Invalid according to Policy: Policy Condition failed: bucket",
+                    ));
+                }
+                if let Some(k) = obj.get("key").and_then(serde_json::Value::as_str)
+                    && k != key
+                {
+                    return Err(S3Error::with_message(
+                        S3ErrorCode::AccessDenied,
+                        "Invalid according to Policy: Policy Condition failed: key",
+                    ));
+                }
+            } else if let Some(arr) = cond.as_array()
+                && arr.len() == 3
+            {
+                let op = arr[0].as_str().unwrap_or("");
+                if op == "content-length-range" {
+                    let min = arr[1].as_u64().unwrap_or(0);
+                    let max = arr[2].as_u64().unwrap_or(u64::MAX);
+                    let len_u64 = u64::try_from(content_len).unwrap_or(u64::MAX);
+                    if len_u64 < min || len_u64 > max {
+                        return Err(S3Error::with_message(
+                            S3ErrorCode::EntityTooLarge,
+                            "Invalid according to Policy: Policy Condition failed: \
+                             content-length-range",
+                        ));
+                    }
+                } else if let (Some(field), Some(expected)) = (arr[1].as_str(), arr[2].as_str()) {
+                    let actual = match field {
+                        "$bucket" => Some(bucket),
+                        "$key" => Some(key),
+                        _ => None,
+                    };
+                    if let Some(act) = actual {
+                        let ok = match op {
+                            "eq" => act == expected,
+                            "starts-with" => act.starts_with(expected),
+                            _ => true,
+                        };
+                        if !ok {
+                            return Err(S3Error::with_message(
+                                S3ErrorCode::AccessDenied,
+                                format!(
+                                    "Invalid according to Policy: Policy Condition failed: {field}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn base64_decode_simple(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    let (chunks, _) = clean.as_chunks::<4>();
+    for chunk in chunks {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn dispatch_restore_object(
+    bucket: Option<&str>,
+    key: Option<&str>,
+    query_params: &[(String, String)],
+    body: &Bytes,
+    provider: &RustackS3,
+) -> Result<http::Response<S3ResponseBody>, S3Error> {
+    let bucket_name = bucket
+        .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "Missing bucket name"))?;
+    let key_name = key
+        .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "Missing object key"))?;
+    let version_id = query_params
+        .iter()
+        .find(|(k, _)| k == "versionId")
+        .map(|(_, v)| v.as_str());
+    let body_str = std::str::from_utf8(body).unwrap_or("");
+    let days = body_str
+        .split("<Days>")
+        .nth(1)
+        .and_then(|rest| rest.split("</Days>").next())
+        .and_then(|d| d.trim().parse::<u32>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let newly_restored = provider.handle_restore_object(bucket_name, key_name, version_id, days)?;
+    let status = if newly_restored { 202 } else { 200 };
+    http::Response::builder()
+        .status(status)
+        .body(S3ResponseBody::empty())
+        .map_err(|e| S3Error::internal_error(e.to_string()))
 }

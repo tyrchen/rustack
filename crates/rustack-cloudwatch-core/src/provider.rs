@@ -31,9 +31,10 @@ use rustack_cloudwatch_model::{
         TagResourceOutput, UntagResourceOutput,
     },
     types::{
-        AlarmHistoryItem, AlarmType, AnomalyDetector, CompositeAlarm, DashboardEntry, Datapoint,
-        HistoryItemType, InsightRule, Metric, MetricAlarm, MetricDataResult, MetricStreamEntry,
-        MetricStreamOutputFormat, StateValue, Statistic, StatusCode,
+        AlarmHistoryItem, AlarmType, AnomalyDetector, ComparisonOperator, CompositeAlarm,
+        DashboardEntry, Datapoint, HistoryItemType, InsightRule, Metric, MetricAlarm,
+        MetricDataResult, MetricStreamEntry, MetricStreamOutputFormat, StateValue, Statistic,
+        StatusCode,
     },
 };
 use tracing::instrument;
@@ -54,6 +55,21 @@ use crate::{
     },
 };
 
+/// Application-owned callback invoked when a CloudWatch Alarm transitions state
+/// and has enabled `AlarmActions` / `OKActions` (e.g., publishing to SNS topics).
+pub trait AlarmNotifier: Send + Sync + std::fmt::Debug {
+    /// Deliver a standard AWS CloudWatch Alarm notification JSON to `action_arns`.
+    fn notify(&self, action_arns: Vec<String>, subject: String, payload_json: String);
+}
+
+/// Default no-op notifier used when CloudWatch runs standalone.
+#[derive(Debug, Default)]
+pub struct NoopAlarmNotifier;
+
+impl AlarmNotifier for NoopAlarmNotifier {
+    fn notify(&self, _action_arns: Vec<String>, _subject: String, _payload_json: String) {}
+}
+
 /// CloudWatch service provider implementing all 31 operations.
 ///
 /// Holds all in-memory stores and dispatches each API call
@@ -67,6 +83,7 @@ pub struct RustackCloudWatch {
     insight_store: Arc<InsightStore>,
     anomaly_store: Arc<AnomalyStore>,
     metric_stream_store: Arc<MetricStreamStore>,
+    notifier: Arc<dyn AlarmNotifier>,
     config: Arc<CloudWatchConfig>,
 }
 
@@ -85,13 +102,19 @@ impl RustackCloudWatch {
             insight_store: Arc::new(InsightStore::new()),
             anomaly_store: Arc::new(AnomalyStore::new()),
             metric_stream_store: Arc::new(MetricStreamStore::new()),
+            notifier: Arc::new(NoopAlarmNotifier),
             config,
         }
     }
 
+    /// Install an application-owned alarm notifier (e.g., `CloudWatch → SNS`).
+    pub fn set_alarm_notifier(&mut self, notifier: Arc<dyn AlarmNotifier>) {
+        self.notifier = notifier;
+    }
+
     // ── Metric Data ──────────────────────────────────────────────────
 
-    /// Publish metric data points to CloudWatch.
+    /// Publish metric data points to CloudWatch and evaluate matching metric alarms.
     #[instrument(skip(self, input))]
     #[allow(clippy::too_many_lines)]
     pub fn put_metric_data(&self, input: PutMetricDataInput) -> Result<(), CloudWatchError> {
@@ -102,11 +125,16 @@ impl RustackCloudWatch {
             validate_dimensions(&datum.dimensions)?;
         }
 
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = rustack_core::clock::global().now_millis();
+        let mut touched_metrics: Vec<String> = Vec::with_capacity(input.metric_data.len());
 
         for datum in input.metric_data {
+            let metric_name = datum.metric_name;
+            if !touched_metrics.iter().any(|m| m == &metric_name) {
+                touched_metrics.push(metric_name.clone());
+            }
             let dims = normalize_dimensions(datum.dimensions);
-            let key = MetricKey::new(input.namespace.clone(), datum.metric_name, dims);
+            let key = MetricKey::new(input.namespace.clone(), metric_name, dims);
 
             let timestamp_ms = datum.timestamp.map_or(now_ms, |t| t.timestamp_millis());
 
@@ -129,7 +157,153 @@ impl RustackCloudWatch {
             self.metric_store.insert(key, dp);
         }
 
+        for metric_name in &touched_metrics {
+            self.evaluate_alarms_for_metric(&input.namespace, metric_name, now_ms);
+        }
+
         Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn evaluate_alarms_for_metric(&self, namespace: &str, metric_name: &str, now_ms: i64) {
+        let candidates: Vec<String> = self
+            .alarm_store
+            .list_metric_alarms()
+            .into_iter()
+            .filter(|a| {
+                a.namespace.as_deref() == Some(namespace)
+                    && a.metric_name.as_deref() == Some(metric_name)
+            })
+            .filter_map(|a| a.alarm_name)
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let now_utc = rustack_core::clock::global().now_utc();
+        let now_secs = now_ms / 1_000;
+
+        for alarm_name in candidates {
+            let Some(mut alarm) = self.alarm_store.get_metric_alarm_mut(&alarm_name) else {
+                continue;
+            };
+            let Some(threshold) = alarm.threshold else {
+                continue;
+            };
+            let Some(ref op) = alarm.comparison_operator else {
+                continue;
+            };
+            let period = i64::from(alarm.period.unwrap_or(60).max(1));
+            let eval_periods = i64::from(alarm.evaluation_periods.unwrap_or(1).max(1));
+            let datapoints_to_alarm =
+                usize::try_from(alarm.datapoints_to_alarm.unwrap_or(1).max(1)).unwrap_or(1);
+            let stat = alarm.statistic.clone().unwrap_or(Statistic::Average);
+            let dims = normalize_dimensions(alarm.dimensions.clone());
+            let key = MetricKey::new(namespace.to_owned(), metric_name.to_owned(), dims);
+
+            let Some(series) = self.metric_store.get(&key) else {
+                continue;
+            };
+            let window_start = now_secs.saturating_sub(period.saturating_mul(eval_periods));
+            let aggregated = aggregate_statistics(
+                &series.data_points,
+                window_start,
+                now_secs.saturating_add(period),
+                period,
+                std::slice::from_ref(&stat),
+            );
+            if aggregated.is_empty() {
+                continue;
+            }
+            let mut breaching = 0usize;
+            let mut last_val = 0.0f64;
+            for dp in &aggregated {
+                let val = match stat {
+                    Statistic::Sum => dp.sum.unwrap_or(0.0),
+                    Statistic::Average => dp.average.unwrap_or(0.0),
+                    Statistic::Minimum => dp.minimum.unwrap_or(0.0),
+                    Statistic::Maximum => dp.maximum.unwrap_or(0.0),
+                    Statistic::SampleCount => dp.sample_count.unwrap_or(0.0),
+                };
+                last_val = val;
+                let breached = match op {
+                    ComparisonOperator::GreaterThanThreshold => val > threshold,
+                    ComparisonOperator::GreaterThanOrEqualToThreshold => val >= threshold,
+                    ComparisonOperator::LessThanThreshold => val < threshold,
+                    ComparisonOperator::LessThanOrEqualToThreshold => val <= threshold,
+                    _ => false,
+                };
+                if breached {
+                    breaching += 1;
+                }
+            }
+            let new_state = if breaching >= datapoints_to_alarm {
+                StateValue::Alarm
+            } else {
+                StateValue::Ok
+            };
+            let old_state = alarm
+                .state_value
+                .clone()
+                .unwrap_or(StateValue::InsufficientData);
+            let reason = format!(
+                "Threshold Crossed: {breaching} datapoint(s) evaluated ({last_val} vs {threshold})"
+            );
+            alarm.state_updated_timestamp = Some(now_utc);
+            alarm.state_reason = Some(reason.clone());
+            if new_state != old_state {
+                alarm.state_value = Some(new_state.clone());
+                alarm.state_transitioned_timestamp = Some(now_utc);
+                let actions_enabled = alarm.actions_enabled.unwrap_or(true);
+                let target_arns = match new_state {
+                    StateValue::Alarm => alarm.alarm_actions.clone(),
+                    StateValue::Ok => alarm.ok_actions.clone(),
+                    StateValue::InsufficientData => alarm.insufficient_data_actions.clone(),
+                };
+                let alarm_desc = alarm.alarm_description.clone();
+                let alarm_arn = alarm.alarm_arn.clone().unwrap_or_default();
+                let region = self.config.default_region.clone();
+                let account_id = self.config.account_id.clone();
+                drop(alarm);
+
+                self.alarm_store.record_history(
+                    &alarm_name,
+                    AlarmHistoryItem {
+                        alarm_name: Some(alarm_name.clone()),
+                        alarm_type: Some(AlarmType::MetricAlarm),
+                        history_item_type: Some(HistoryItemType::StateUpdate),
+                        history_summary: Some(format!(
+                            "Alarm updated from {} to {}",
+                            old_state.as_str(),
+                            new_state.as_str()
+                        )),
+                        history_data: Some(reason.clone()),
+                        timestamp: Some(now_utc),
+                        ..Default::default()
+                    },
+                );
+                if actions_enabled && !target_arns.is_empty() {
+                    let payload = serde_json::json!({
+                        "AlarmName": alarm_name,
+                        "AlarmDescription": alarm_desc,
+                        "AWSAccountId": account_id,
+                        "AlarmArn": alarm_arn,
+                        "NewStateValue": new_state.as_str(),
+                        "NewStateReason": reason,
+                        "StateChangeTime": now_utc.to_rfc3339(),
+                        "Region": region,
+                        "OldStateValue": old_state.as_str(),
+                        "Trigger": {
+                            "MetricName": metric_name,
+                            "Namespace": namespace,
+                            "Threshold": threshold,
+                        }
+                    })
+                    .to_string();
+                    let subject = format!("{}: \"{alarm_name}\" in {region}", new_state.as_str());
+                    self.notifier.notify(target_arns, subject, payload);
+                }
+            }
+        }
     }
 
     /// Retrieve metric statistics for a single metric.
@@ -1393,5 +1567,66 @@ mod tests {
             output.as_ref().and_then(|o| o.dashboard_name.as_deref()),
             Some("test-dash")
         );
+    }
+
+    #[test]
+    fn test_should_evaluate_alarms_and_fire_actions_on_put_metric_data() {
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct CaptureNotifier(Mutex<Vec<(Vec<String>, String)>>);
+        impl AlarmNotifier for CaptureNotifier {
+            fn notify(&self, arns: Vec<String>, _subject: String, payload_json: String) {
+                self.0.lock().unwrap().push((arns, payload_json));
+            }
+        }
+
+        let notifier = Arc::new(CaptureNotifier::default());
+        let mut provider = make_provider();
+        provider.set_alarm_notifier(Arc::clone(&notifier) as Arc<dyn AlarmNotifier>);
+
+        provider
+            .put_metric_alarm(PutMetricAlarmInput {
+                alarm_name: "high-errors".to_owned(),
+                namespace: Some("MyApp".to_owned()),
+                metric_name: Some("Errors".to_owned()),
+                statistic: Some(Statistic::Sum),
+                period: Some(60),
+                evaluation_periods: 1,
+                threshold: Some(5.0),
+                comparison_operator: ComparisonOperator::GreaterThanThreshold,
+                alarm_actions: vec!["arn:aws:sns:us-east-1:000000000000:alerts".to_owned()],
+                ok_actions: vec!["arn:aws:sns:us-east-1:000000000000:alerts".to_owned()],
+                actions_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Push value=10 > threshold 5 -> transitions to ALARM and fires SNS action!
+        provider
+            .put_metric_data(PutMetricDataInput {
+                namespace: "MyApp".to_owned(),
+                metric_data: vec![MetricDatum {
+                    metric_name: "Errors".to_owned(),
+                    value: Some(10.0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let described = provider
+            .describe_alarms(DescribeAlarmsInput {
+                alarm_names: vec!["high-errors".to_owned()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            described.metric_alarms[0].state_value,
+            Some(StateValue::Alarm)
+        );
+        let sent = notifier.0.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.contains("\"NewStateValue\":\"ALARM\""));
     }
 }

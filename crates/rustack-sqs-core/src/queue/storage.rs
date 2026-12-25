@@ -5,9 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use tokio::time::Instant;
-
-use crate::message::{InFlightMessage, QueueMessage};
+use crate::message::{InFlightMessage, QueueMessage, now_epoch_millis};
 
 /// Standard queue storage with best-effort ordering and at-least-once delivery.
 #[derive(Debug, Default)]
@@ -21,9 +19,9 @@ pub struct StandardQueueStorage {
 }
 
 impl StandardQueueStorage {
-    /// Promote delayed messages that have become available.
+    /// Promote delayed messages that have become available (respects `SimClock`).
     pub fn promote_delayed(&mut self) -> bool {
-        let now = Instant::now();
+        let now = now_epoch_millis();
         let mut promoted = false;
 
         let old_delayed = std::mem::take(&mut self.delayed);
@@ -39,9 +37,9 @@ impl StandardQueueStorage {
         promoted
     }
 
-    /// Return expired in-flight messages to the available queue.
+    /// Return expired in-flight messages to the available queue (respects `SimClock`).
     pub fn return_expired_inflight(&mut self) -> bool {
-        let now = Instant::now();
+        let now = now_epoch_millis();
         let expired: Vec<String> = self
             .in_flight
             .iter()
@@ -101,8 +99,8 @@ pub enum DedupKey {
 /// Cached information for a deduplicated message.
 #[derive(Debug, Clone)]
 pub struct DedupCacheEntry {
-    /// When this dedup entry expires.
-    pub expiry: Instant,
+    /// When this dedup entry expires (SimClock epoch millis).
+    pub expiry: u64,
     /// The original message ID (returned on duplicate sends).
     pub message_id: String,
     /// The original sequence number (returned on duplicate sends).
@@ -129,14 +127,14 @@ pub struct FifoQueueStorage {
 pub struct FifoInFlightMessage {
     /// The underlying message.
     pub message: QueueMessage,
-    /// When visibility timeout expires.
-    pub visible_at: Instant,
+    /// When visibility timeout expires (SimClock epoch millis).
+    pub visible_at: u64,
     /// The message group this message belongs to.
     pub group_id: String,
 }
 
-/// Deduplication window (5 minutes).
-const DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_mins(5);
+/// Deduplication window (5 minutes in milliseconds).
+const DEDUP_WINDOW_MS: u64 = 5 * 60 * 1_000;
 
 impl Default for FifoQueueStorage {
     fn default() -> Self {
@@ -179,8 +177,9 @@ impl FifoQueueStorage {
         effective_dedup_key: &DedupKey,
     ) -> EnqueueResult {
         // Check dedup cache.
+        let now = now_epoch_millis();
         if let Some(entry) = self.dedup_cache.get(effective_dedup_key) {
-            if Instant::now() < entry.expiry {
+            if now < entry.expiry {
                 // Duplicate within window: return original message info.
                 return EnqueueResult::Deduplicated {
                     message_id: entry.message_id.clone(),
@@ -200,7 +199,7 @@ impl FifoQueueStorage {
         self.dedup_cache.insert(
             effective_dedup_key.to_owned(),
             DedupCacheEntry {
-                expiry: Instant::now() + DEDUP_WINDOW,
+                expiry: now.saturating_add(DEDUP_WINDOW_MS),
                 message_id: message_id.clone(),
                 sequence_number: seq_str.clone(),
             },
@@ -262,7 +261,7 @@ impl FifoQueueStorage {
         receipt_handle: String,
         message: QueueMessage,
         group_id: String,
-        visible_at: Instant,
+        visible_at: u64,
     ) {
         self.in_flight.insert(
             receipt_handle,
@@ -290,8 +289,8 @@ impl FifoQueueStorage {
     }
 
     /// Change visibility timeout for an in-flight message.
-    pub fn change_visibility(&mut self, receipt_handle: &str, visible_at: Instant) -> bool {
-        if visible_at <= Instant::now() {
+    pub fn change_visibility(&mut self, receipt_handle: &str, visible_at: u64) -> bool {
+        if visible_at <= now_epoch_millis() {
             // Make immediately available again.
             if let Some(ifm) = self.in_flight.remove(receipt_handle) {
                 let group_id = ifm.group_id.clone();
@@ -318,7 +317,7 @@ impl FifoQueueStorage {
 
     /// Return expired in-flight messages to their groups (unblocks groups).
     pub fn return_expired_inflight(&mut self) -> bool {
-        let now = Instant::now();
+        let now = now_epoch_millis();
         let expired: Vec<String> = self
             .in_flight
             .iter()
@@ -348,7 +347,7 @@ impl FifoQueueStorage {
 
     /// Clean expired dedup cache entries.
     pub fn clean_dedup_cache(&mut self) {
-        let now = Instant::now();
+        let now = now_epoch_millis();
         self.dedup_cache.retain(|_, entry| entry.expiry > now);
     }
 

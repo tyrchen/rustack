@@ -467,9 +467,16 @@ impl QueueActor {
                 attribute_names,
                 reply,
             } => {
-                let mut counts = match &self.storage {
-                    QueueStorage::Standard(s) => s.counts(),
-                    QueueStorage::Fifo(s) => s.counts(),
+                let mut counts = match &mut self.storage {
+                    QueueStorage::Standard(s) => {
+                        s.return_expired_inflight();
+                        s.promote_delayed();
+                        s.counts()
+                    }
+                    QueueStorage::Fifo(s) => {
+                        s.return_expired_inflight();
+                        s.counts()
+                    }
                 };
                 counts.1 = counts
                     .1
@@ -566,7 +573,7 @@ impl QueueActor {
         message.dead_letter_queue_source_arn = Some(source_arn.to_owned());
         message.approximate_receive_count = 0;
         message.approximate_first_receive_timestamp = None;
-        message.available_at = Instant::now();
+        message.available_at = now_epoch_millis();
         message.delay_seconds = 0;
         match &mut self.storage {
             QueueStorage::Standard(storage) => storage.available.push_back(message),
@@ -686,10 +693,11 @@ impl QueueActor {
         let attr_md5 = md5_of_message_attributes(&input.message_attributes);
 
         let delay_seconds = input.delay_seconds.unwrap_or(self.attributes.delay_seconds);
+        let now_ms = now_epoch_millis();
         let available_at = if delay_seconds > 0 {
-            Instant::now() + Duration::from_secs(delay_seconds as u64)
+            now_ms.saturating_add((delay_seconds as u64).saturating_mul(1_000))
         } else {
-            Instant::now()
+            now_ms
         };
 
         let msg = QueueMessage {
@@ -798,7 +806,7 @@ impl QueueActor {
             sequence_number: None,
             message_group_id: Some(group_id),
             message_deduplication_id,
-            available_at: Instant::now(),
+            available_at: now_epoch_millis(),
             delay_seconds: 0,
         };
 
@@ -956,8 +964,8 @@ impl QueueActor {
                         ))
                     }
                 } else if let Some(ifm) = storage.in_flight.get_mut(receipt_handle) {
-                    ifm.visible_at =
-                        Instant::now() + Duration::from_secs(visibility_timeout as u64);
+                    ifm.visible_at = now_epoch_millis()
+                        .saturating_add((visibility_timeout as u64).saturating_mul(1_000));
                     Ok(false)
                 } else {
                     Err(SqsError::new(
@@ -967,10 +975,11 @@ impl QueueActor {
                 }
             }
             QueueStorage::Fifo(storage) => {
+                let now_ms = now_epoch_millis();
                 let visible_at = if visibility_timeout == 0 {
-                    Instant::now() // Immediately visible
+                    now_ms // Immediately visible
                 } else {
-                    Instant::now() + Duration::from_secs(visibility_timeout as u64)
+                    now_ms.saturating_add((visibility_timeout as u64).saturating_mul(1_000))
                 };
                 if storage.change_visibility(receipt_handle, visible_at) {
                     Ok(visibility_timeout == 0)
@@ -1131,12 +1140,13 @@ fn try_receive_standard(
                 let receipt_handle = generate_receipt_handle(&msg.message_id);
                 let message = build_message(&msg, &receipt_handle, sys_attrs, msg_attrs);
 
+                let vis_ms = u64::try_from(vis_timeout.as_millis()).unwrap_or(u64::MAX);
                 storage.in_flight.insert(
                     receipt_handle,
                     InFlightMessage {
                         message: msg,
                         receipt_handle: message.receipt_handle.clone().unwrap_or_default(),
-                        visible_at: Instant::now() + vis_timeout,
+                        visible_at: now_epoch_millis().saturating_add(vis_ms),
                     },
                 );
 
@@ -1179,7 +1189,13 @@ fn try_receive_fifo(
         let receipt_handle = generate_receipt_handle(&msg.message_id);
         let message = build_message(&msg, &receipt_handle, sys_attrs, msg_attrs);
 
-        storage.mark_in_flight(receipt_handle, msg, group_id, Instant::now() + vis_timeout);
+        let vis_ms = u64::try_from(vis_timeout.as_millis()).unwrap_or(u64::MAX);
+        storage.mark_in_flight(
+            receipt_handle,
+            msg,
+            group_id,
+            now_epoch_millis().saturating_add(vis_ms),
+        );
 
         result.push(message);
     }

@@ -1175,6 +1175,39 @@ async fn push_otlp_batch(
     .await;
 }
 
+#[cfg(all(feature = "cloudwatch", feature = "sns"))]
+#[derive(Debug)]
+struct LocalCloudWatchAlarmNotifier {
+    sns: Arc<std::sync::OnceLock<Arc<RustackSns>>>,
+}
+
+#[cfg(all(feature = "cloudwatch", feature = "sns"))]
+impl rustack_cloudwatch_core::provider::AlarmNotifier for LocalCloudWatchAlarmNotifier {
+    fn notify(&self, action_arns: Vec<String>, subject: String, payload_json: String) {
+        let Some(sns) = self.sns.get().map(Arc::clone) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            for arn in action_arns {
+                if !arn.contains(":sns:") {
+                    continue;
+                }
+                let _ = sns
+                    .publish(rustack_sns_model::input::PublishInput {
+                        topic_arn: Some(arn),
+                        subject: Some(subject.clone()),
+                        message: payload_json.clone(),
+                        ..Default::default()
+                    })
+                    .await;
+            }
+        });
+    }
+}
+
 /// Check whether a service name was compiled into this binary.
 fn is_compiled_in(name: &str) -> bool {
     (name == "s3" && cfg!(feature = "s3"))
@@ -1574,6 +1607,13 @@ fn build_services_with_runtime(
 
     // ----- CloudWatch Metrics (register BEFORE SES/SNS: all use form-urlencoded POST) -----
     // CloudWatch matches on SigV4 service=monitoring.
+    #[cfg(all(feature = "cloudwatch", feature = "sns"))]
+    let cw_alarm_sns: Option<Arc<std::sync::OnceLock<Arc<RustackSns>>>> =
+        if is_enabled("cloudwatch") && is_enabled("sns") {
+            Some(Arc::new(std::sync::OnceLock::new()))
+        } else {
+            None
+        };
     #[cfg(feature = "cloudwatch")]
     if is_enabled("cloudwatch") {
         let cw_config = CloudWatchConfig::from_env();
@@ -1581,7 +1621,14 @@ fn build_services_with_runtime(
             cloudwatch_skip_signature_validation = cw_config.skip_signature_validation,
             "initializing CloudWatch Metrics service",
         );
-        let cw_provider = RustackCloudWatch::new(Arc::new(cw_config.clone()));
+        #[allow(unused_mut)]
+        let mut cw_provider = RustackCloudWatch::new(Arc::new(cw_config.clone()));
+        #[cfg(feature = "sns")]
+        if let Some(ref sns_slot) = cw_alarm_sns {
+            cw_provider.set_alarm_notifier(Arc::new(LocalCloudWatchAlarmNotifier {
+                sns: Arc::clone(sns_slot),
+            }));
+        }
         let cw_handler = RustackCloudWatchHandler::new(Arc::new(cw_provider));
         let cw_http_config = build_cloudwatch_http_config(&cw_config);
         let cw_service = CloudWatchHttpService::new(Arc::new(cw_handler), cw_http_config);
@@ -1641,6 +1688,10 @@ fn build_services_with_runtime(
             };
         let sns_provider = Arc::new(RustackSns::new(sns_config.clone(), sqs_publisher));
         workers.sns = Some(Arc::clone(&sns_provider));
+        #[cfg(feature = "cloudwatch")]
+        if let Some(ref sns_slot) = cw_alarm_sns {
+            let _ = sns_slot.set(Arc::clone(&sns_provider));
+        }
         let sns_handler = RustackSnsHandler::new(sns_provider);
         let sns_http_config = build_sns_http_config(&sns_config);
         let sns_service = SnsHttpService::new(Arc::new(sns_handler), sns_http_config);
