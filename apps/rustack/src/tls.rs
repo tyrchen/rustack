@@ -5,7 +5,11 @@
 //! `localhost`, `127.0.0.1`, `*.s3.localhost`, and `*.s3.localhost.localstack.cloud`
 //! (`--tls-self-signed` / `RUSTACK_TLS_SELF_SIGNED=true`).
 
-use std::{io::BufReader, path::Path, sync::Arc};
+use std::{
+    io::BufReader,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use rustls::{
@@ -13,6 +17,73 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer},
 };
 use tokio_rustls::TlsAcceptor;
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_pem(label: &str, der: &[u8]) -> String {
+    let b64 = base64_encode(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    out
+}
+
+/// Generate and persist a reusable local self-signed TLS certificate + private
+/// key pair under `dir` (`cert.pem`, `key.pem`) covering `localhost`,
+/// `127.0.0.1`, `*.s3.localhost`, and `*.s3.localhost.localstack.cloud`.
+pub(crate) async fn generate_local_cert_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    tokio::fs::create_dir_all(dir)
+        .await
+        .with_context(|| format!("create TLS directory {}", dir.display()))?;
+    let subject_alt_names = vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "*.s3.localhost".to_owned(),
+        "*.s3.localhost.localstack.cloud".to_owned(),
+    ];
+    let certified = rcgen::generate_simple_self_signed(subject_alt_names)
+        .context("generate self-signed local TLS certificate")?;
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    let cert_pem = encode_pem("CERTIFICATE", certified.cert.der().as_ref());
+    let key_pem = encode_pem("PRIVATE KEY", &certified.signing_key.serialize_der());
+    tokio::fs::write(&cert_path, cert_pem)
+        .await
+        .with_context(|| format!("write {}", cert_path.display()))?;
+    tokio::fs::write(&key_path, key_pem)
+        .await
+        .with_context(|| format!("write {}", key_path.display()))?;
+    Ok((cert_path, key_path))
+}
 
 /// Build a [`TlsAcceptor`] from PEM certificate and private key files.
 pub(crate) async fn acceptor_from_pem_files(

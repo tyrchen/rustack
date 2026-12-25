@@ -1,8 +1,12 @@
 //! Application-owned S3 Event Notification bridge delivering `NotificationConfiguration`
 //! events to SQS, SNS, EventBridge, and Lambda without introducing core-to-core dependencies.
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
+use rustack_core::faults::{FaultAction, FaultContext, FaultRegistry};
 use rustack_s3_core::notification::{S3EventSink, S3NotificationEvent, S3NotificationTarget};
 use tokio::runtime::Handle;
 use tracing::warn;
@@ -18,14 +22,17 @@ pub struct LocalS3EventSink {
     pub events: Option<Arc<rustack_events_core::provider::RustackEvents>>,
     #[cfg(feature = "lambda")]
     pub lambda: OnceLock<Arc<rustack_lambda_core::provider::RustackLambda>>,
+    pub faults: Option<Arc<FaultRegistry>>,
 }
 
 impl S3EventSink for LocalS3EventSink {
+    #[allow(clippy::too_many_lines)]
     fn emit(&self, target: S3NotificationTarget, event: S3NotificationEvent) {
         let Ok(handle) = Handle::try_current() else {
             return;
         };
         let payload_json = event.to_s3_event_json();
+        let faults = self.faults.clone();
 
         match target {
             S3NotificationTarget::Queue(queue_arn) => {
@@ -36,20 +43,39 @@ impl S3EventSink for LocalS3EventSink {
                             warn!(%queue_arn, "S3 notification target SQS queue not found");
                             return;
                         };
-                        if let Err(err) = sqs
-                            .send_message(rustack_sqs_model::input::SendMessageInput {
-                                queue_url,
-                                message_body: payload_json,
-                                ..Default::default()
+                        let copies = faults
+                            .as_ref()
+                            .filter(|f| f.has_active_rules())
+                            .and_then(|f| {
+                                f.evaluate_gateway(&FaultContext {
+                                    service: "sqs",
+                                    operation: Some("DeliverMessage"),
+                                    resource: Some(&queue_arn),
+                                    key: None,
+                                    region: None,
+                                    az: None,
+                                })
                             })
-                            .await
-                        {
-                            warn!(%queue_arn, error = %err, "S3 → SQS notification delivery failed");
+                            .map_or(1u8, |act| match act {
+                                FaultAction::SqsDuplicate { copies } => copies.clamp(2, 10),
+                                _ => 1,
+                            });
+                        for _ in 0..copies {
+                            if let Err(err) = sqs
+                                .send_message(rustack_sqs_model::input::SendMessageInput {
+                                    queue_url: queue_url.clone(),
+                                    message_body: payload_json.clone(),
+                                    ..Default::default()
+                                })
+                                .await
+                            {
+                                warn!(%queue_arn, error = %err, "S3 → SQS notification delivery failed");
+                            }
                         }
                     });
                 }
                 #[cfg(not(feature = "sqs"))]
-                let _ = (queue_arn, payload_json);
+                let _ = (queue_arn, payload_json, faults);
             }
             S3NotificationTarget::Topic(topic_arn) => {
                 #[cfg(feature = "sns")]
@@ -73,6 +99,27 @@ impl S3EventSink for LocalS3EventSink {
                 #[cfg(feature = "lambda")]
                 if let Some(lambda) = self.lambda.get().map(Arc::clone) {
                     handle.spawn(async move {
+                        if let Some(ref f) = faults
+                            && f.has_active_rules()
+                        {
+                            match f.evaluate_gateway(&FaultContext {
+                                service: "lambda",
+                                operation: Some("Invoke"),
+                                resource: Some(&function_arn),
+                                key: None,
+                                region: None,
+                                az: None,
+                            }) {
+                                Some(FaultAction::LambdaColdStart { delay_ms }) => {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                }
+                                Some(FaultAction::LambdaThrottle429) => {
+                                    warn!(%function_arn, "S3 → Lambda invocation throttled by LambdaThrottle429 fault");
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
                         if let Err(err) = lambda
                             .invoke(
                                 &function_arn,
@@ -93,7 +140,25 @@ impl S3EventSink for LocalS3EventSink {
             {
                 #[cfg(feature = "events")]
                 if let Some(events) = self.events.as_ref() {
-                    emit_to_eventbridge(events, &event);
+                    let dropped = faults
+                        .as_ref()
+                        .filter(|f| f.has_active_rules())
+                        .and_then(|f| {
+                            f.evaluate_gateway(&FaultContext {
+                                service: "events",
+                                operation: Some("DeliverEvent"),
+                                resource: Some(&event.bucket),
+                                key: Some(&event.key),
+                                region: None,
+                                az: None,
+                            })
+                        })
+                        .is_some_and(|act| matches!(act, FaultAction::EventBridgeDrop));
+                    if dropped {
+                        warn!(bucket = %event.bucket, key = %event.key, "S3 → EventBridge event dropped by EventBridgeDrop fault");
+                    } else {
+                        emit_to_eventbridge(events, &event);
+                    }
                 }
             }
         }

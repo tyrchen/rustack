@@ -228,6 +228,10 @@ impl GatewayService {
         Arc::clone(&self.state)
     }
 
+    pub(crate) fn faults(&self) -> &Arc<FaultRegistry> {
+        &self.control.faults
+    }
+
     /// Reserved connections only serve diagnostics, never additional business load.
     pub(crate) fn health_only(mut self) -> Self {
         self.health_only = true;
@@ -416,6 +420,60 @@ impl Service<http::Request<Incoming>> for GatewayService {
             Some(m) => self.evaluate_middleware(m),
             None => (0, None),
         };
+
+        if let Some(FaultAction::RequestBodyReset) = injected_fault {
+            if let Some(ref m) = meta {
+                record_observation(
+                    &self.control,
+                    m,
+                    499,
+                    started,
+                    false,
+                    Some("requestBodyReset"),
+                    None,
+                    0,
+                    None,
+                );
+            }
+            let budget = self.budgets.clone();
+            let mut resp = Response::new(gateway_body_from_string(""));
+            *resp.status_mut() = StatusCode::BAD_REQUEST;
+            return Box::pin(async move {
+                Ok(wrap_response_body(
+                    resp,
+                    &budget,
+                    BodyModifier::Reset,
+                    permit,
+                ))
+            });
+        }
+
+        if let Some(FaultAction::LambdaThrottle429) = injected_fault {
+            let response = build_fault_error_response(
+                selected_name.unwrap_or("lambda"),
+                "TooManyRequestsException",
+                Some("Rate Exceeded (simulated Lambda concurrent execution throttle)"),
+                Some(429),
+                None,
+            );
+            if let Some(ref m) = meta {
+                record_observation(
+                    &self.control,
+                    m,
+                    429,
+                    started,
+                    true,
+                    Some("lambdaThrottle429"),
+                    None,
+                    0,
+                    None,
+                );
+            }
+            return Box::pin(async move {
+                drop(permit);
+                Ok(response)
+            });
+        }
 
         if let Some(FaultAction::Error {
             code,
@@ -637,6 +695,11 @@ fn classify_fault_effect(
             delay_ms.saturating_mul(1_000),
             BodyModifier::None,
             Some("delay"),
+        ),
+        Some(FaultAction::LambdaColdStart { delay_ms }) => (
+            delay_ms.saturating_mul(1_000),
+            BodyModifier::None,
+            Some("lambdaColdStart"),
         ),
         Some(FaultAction::TruncateBody { after_bytes }) => (
             0,

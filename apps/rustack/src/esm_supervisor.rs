@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use rustack_core::faults::{FaultAction, FaultContext, FaultRegistry};
 use rustack_lambda_core::{
     provider::{InvokeKind, RustackLambda},
     storage::EventSourceMappingRecord,
@@ -42,6 +43,7 @@ impl EsmSupervisorHandle {
     /// Start the background ESM polling supervisor if a Tokio runtime is active.
     pub(crate) fn start(
         lambda: Arc<RustackLambda>,
+        faults: Arc<FaultRegistry>,
         #[cfg(feature = "sqs")] sqs: Option<Arc<rustack_sqs_core::provider::RustackSqs>>,
         #[cfg(feature = "dynamodbstreams")] streams: Option<
             Arc<rustack_dynamodbstreams_core::storage::StreamStore>,
@@ -74,14 +76,14 @@ impl EsmSupervisorHandle {
                             #[cfg(feature = "sqs")]
                             if esm.event_source_arn.contains(":sqs:") {
                                 if let Some(ref sqs) = sqs {
-                                    poll_sqs_esm(&lambda, sqs, &esm).await;
+                                    poll_sqs_esm(&lambda, sqs, &esm, &faults).await;
                                 }
                                 continue;
                             }
                             #[cfg(feature = "dynamodbstreams")]
                             if esm.event_source_arn.contains(":dynamodb:") {
                                 if let Some(ref store) = streams {
-                                    poll_ddb_stream_esm(&lambda, store, &esm, &mut stream_cursors).await;
+                                    poll_ddb_stream_esm(&lambda, store, &esm, &mut stream_cursors, &faults).await;
                                 }
                             }
                         }
@@ -122,11 +124,33 @@ fn reports_batch_failures(esm: &EventSourceMappingRecord) -> bool {
         .any(|t| t == "ReportBatchItemFailures")
 }
 
+async fn apply_lambda_chaos(faults: &FaultRegistry, function_arn: &str) -> bool {
+    if !faults.has_active_rules() {
+        return true;
+    }
+    match faults.evaluate_gateway(&FaultContext {
+        service: "lambda",
+        operation: Some("Invoke"),
+        resource: Some(function_arn),
+        key: None,
+        region: None,
+        az: None,
+    }) {
+        Some(FaultAction::LambdaColdStart { delay_ms }) => {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            true
+        }
+        Some(FaultAction::LambdaThrottle429) => false,
+        _ => true,
+    }
+}
+
 #[cfg(feature = "sqs")]
 async fn poll_sqs_esm(
     lambda: &RustackLambda,
     sqs: &rustack_sqs_core::provider::RustackSqs,
     esm: &EventSourceMappingRecord,
+    faults: &FaultRegistry,
 ) {
     let Ok(queue_url) = sqs.queue_url_for_arn(&esm.event_source_arn) else {
         return;
@@ -145,6 +169,14 @@ async fn poll_sqs_esm(
         return;
     };
     if received.messages.is_empty() {
+        return;
+    }
+
+    if !apply_lambda_chaos(faults, &esm.function_arn).await {
+        let _ = lambda.esm_store().update(&esm.uuid, |rec| {
+            "PROBLEM: TooManyRequestsException (simulated LambdaThrottle429)"
+                .clone_into(&mut rec.last_processing_result);
+        });
         return;
     }
 
@@ -227,6 +259,7 @@ async fn poll_ddb_stream_esm(
     store: &rustack_dynamodbstreams_core::storage::StreamStore,
     esm: &EventSourceMappingRecord,
     cursors: &mut HashMap<String, u64>,
+    faults: &FaultRegistry,
 ) {
     let start_seq = if let Some(&cursor) = cursors.get(&esm.uuid) {
         cursor
@@ -247,6 +280,14 @@ async fn poll_ddb_stream_esm(
         return;
     };
     if records.is_empty() {
+        return;
+    }
+
+    if !apply_lambda_chaos(faults, &esm.function_arn).await {
+        let _ = lambda.esm_store().update(&esm.uuid, |rec| {
+            "PROBLEM: TooManyRequestsException (simulated LambdaThrottle429)"
+                .clone_into(&mut rec.last_processing_result);
+        });
         return;
     }
 

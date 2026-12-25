@@ -1,7 +1,11 @@
 //! Application-owned `EventBridge` → SQS delivery bridge.
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use async_trait::async_trait;
+use rustack_core::faults::{FaultAction, FaultContext, FaultRegistry};
 use rustack_events_core::delivery::{DeliveryError, Target, TargetDelivery};
 use rustack_sqs_core::provider::RustackSqs;
 use rustack_sqs_model::input::SendMessageInput;
@@ -12,6 +16,7 @@ pub struct LocalTargetDelivery {
     sqs: Arc<RustackSqs>,
     #[cfg(feature = "lambda")]
     lambda: OnceLock<Arc<rustack_lambda_core::provider::RustackLambda>>,
+    faults: Option<Arc<FaultRegistry>>,
 }
 impl LocalTargetDelivery {
     /// Connect the bridge to an enabled SQS provider.
@@ -20,7 +25,15 @@ impl LocalTargetDelivery {
             sqs,
             #[cfg(feature = "lambda")]
             lambda: OnceLock::new(),
+            faults: None,
         }
+    }
+
+    /// Attach a chaos fault registry for async delivery chaos (`EventBridgeDrop`,
+    /// `SqsDuplicate`, `LambdaColdStart`, `LambdaThrottle429`).
+    pub fn with_faults(mut self, faults: Arc<FaultRegistry>) -> Self {
+        self.faults = Some(faults);
+        self
     }
 
     /// Attach a Lambda provider after construction to enable `EventBridge → Lambda` delivery.
@@ -72,9 +85,47 @@ impl TargetDelivery for LocalTargetDelivery {
     }
     async fn deliver(&self, target: &Target, event_json: &str) -> Result<(), DeliveryError> {
         self.validate(target)?;
+        if let Some(ref f) = self.faults
+            && f.has_active_rules()
+            && matches!(
+                f.evaluate_gateway(&FaultContext {
+                    service: "events",
+                    operation: Some("DeliverEvent"),
+                    resource: Some(&target.arn),
+                    key: None,
+                    region: None,
+                    az: None,
+                }),
+                Some(FaultAction::EventBridgeDrop)
+            )
+        {
+            return Ok(());
+        }
         if target.arn.starts_with("arn:") && target.arn.contains(":lambda:") {
             #[cfg(feature = "lambda")]
             if let Some(lambda) = self.lambda.get() {
+                if let Some(ref f) = self.faults
+                    && f.has_active_rules()
+                {
+                    match f.evaluate_gateway(&FaultContext {
+                        service: "lambda",
+                        operation: Some("Invoke"),
+                        resource: Some(&target.arn),
+                        key: None,
+                        region: None,
+                        az: None,
+                    }) {
+                        Some(FaultAction::LambdaColdStart { delay_ms }) => {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        Some(FaultAction::LambdaThrottle429) => {
+                            return Err(DeliveryError::TargetError(
+                                "TooManyRequestsException: simulated Lambda throttle".into(),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 lambda
                     .invoke(
                         &target.arn,
@@ -90,18 +141,39 @@ impl TargetDelivery for LocalTargetDelivery {
                 "Lambda service is not enabled".into(),
             ));
         }
-        self.sqs
-            .send_message(SendMessageInput {
-                queue_url: self.arn_to_queue_url(&target.arn)?,
-                message_body: event_json.to_owned(),
-                message_group_id: target
-                    .sqs_parameters
-                    .as_ref()
-                    .map(|parameters| parameters.message_group_id.clone()),
-                ..Default::default()
+        let copies = self
+            .faults
+            .as_ref()
+            .filter(|f| f.has_active_rules())
+            .and_then(|f| {
+                f.evaluate_gateway(&FaultContext {
+                    service: "sqs",
+                    operation: Some("DeliverMessage"),
+                    resource: Some(&target.arn),
+                    key: None,
+                    region: None,
+                    az: None,
+                })
             })
-            .await
-            .map_err(|error| DeliveryError::TargetError(error.to_string()))?;
+            .map_or(1u8, |act| match act {
+                FaultAction::SqsDuplicate { copies } => copies.clamp(2, 10),
+                _ => 1,
+            });
+        let queue_url = self.arn_to_queue_url(&target.arn)?;
+        for _ in 0..copies {
+            self.sqs
+                .send_message(SendMessageInput {
+                    queue_url: queue_url.clone(),
+                    message_body: event_json.to_owned(),
+                    message_group_id: target
+                        .sqs_parameters
+                        .as_ref()
+                        .map(|parameters| parameters.message_group_id.clone()),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|error| DeliveryError::TargetError(error.to_string()))?;
+        }
         Ok(())
     }
 }
