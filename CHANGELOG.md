@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.15.2](https://github.com/tyrchen/rustack/compare/v0.15.1...v0.15.2) - 2026-12-25
+
+### Features
+
+- **Strong Type Boundaries, Modular Runtime & 9-Dimension Full Lifecycle Closure (#123)**:
+  - Exhaustive 22-variant `rustack_core::ServiceId` + `ServiceId::descriptor()`, `ResettableService`, `BackgroundWorker`, `LifecycleReport`, and validated domain newtypes (`Arn`, `AccountId`, `AwsRegion`, `NamespaceName`, `SnapshotName`, `OperationName`) with zero-panic boundary parsing (`make test-json-boundaries`).
+  - Full 19/19 stateful service reset closure (`POST /_rustack/admin/reset`), live `GET /_rustack/lifecycle` introspection endpoint (`closed: true`, `closureGaps: []`), automated contract suite (`make check-lifecycle`), and PR review gate.
+  - Decomposed monolithic `runtime.rs` (1,065 LOC) into `runtime/{mod,workers,hot_snapshot,browse}.rs`, `cli_tools.rs` (1,881 LOC) into `cli_tools/{mod,http_client,bench,chaos,replay,deploy}.rs`, and extracted `http_configs.rs`.
+- **1,554 Orthogonal Black-Box E2E Tests (#124)**:
+  - Expanded coverage 3.08x from 504 to 1,554 distinct isolated-process tests across 6 decoupled test binaries (`full_runtime_e2e`, `e2e_data_storage`, `e2e_messaging_workflows`, `e2e_compute_network_obs`, `e2e_security_identity_crypto`, `e2e_control_chaos_production`), completing in ~18s.
+
+### Bug Fixes
+
+- **26 Real AWS Parity, Security & Chaos Fixes (#124)**:
+  - **DynamoDB & Multi-Tenant**: Descending list-index `REMOVE` evaluation; tenant-scoped `ListTables` filtering & internal `__ns__<tenant>__` prefix stripping.
+  - **S3**: `<PartsCount>` XML tag on `GetObjectAttributes`; 404 `NoSuchUpload` on missing `AbortMultipartUpload`; `delimiter` `CommonPrefixes` grouping in `ListMultipartUploads`; persisted `Expires` header on `HeadObject`/`GetObject`; `x-amz-tagging-directive: REPLACE` in `CopyObject`; persistent `PutBucketLogging`/`GetBucketLogging`.
+  - **CloudFront**: Standard `<Tags><Items><Tag>` & `<TagKeys><Items><Key>` XML parsing; `206 Partial Content` + `Content-Range` on S3 origin `Range` requests; `CreateInvalidation` & `reset()` eviction of data-plane `ResponseCache`.
+  - **SQS & Step Functions**: Wire-accurate `"queueUrls"` in `ListDeadLetterSourceQueues`; real `AddPermission`/`RemovePermission` policy updates; `MD5` & `SHA-1` in `States.Hash`; hot-reload Lambda support for `ResponseMode::ObservedCallback` (`waitForTaskToken`) and `ResponseMode::Optimized` (`Payload` envelope).
+  - **Lambda, Kinesis, CloudWatch & API Gateway v2**: Real `TotalCodeSize` in `GetAccountSettings`; non-colliding Function URL date prefix routing; `GetLayerVersionByArn` `?find=LayerVersion` disambiguation; per-alias `FunctionUrlConfig` storage; `MergeShards` parent ordering; CloudWatch leading `:` namespace rejection & deterministic `AnomalyStore` keys; `get_routes`/`get_apis` pagination; `502 Bad Gateway` on unreachable `HTTP_PROXY` upstream.
+  - **Gateway & Chaos Boundaries**: Validate `X-Rustack-Namespace` before recording in `NamespaceRegistry`; recognize Lambda REST-JSON `Invoke` operation for chaos matching; dedicated `FaultRegistry::evaluate_accept_reset()` so TCP accept checks never consume wildcard HTTP fault counts.
+
 ## [0.15.1](https://github.com/tyrchen/rustack/compare/v0.15.0...v0.15.1) - 2026-12-25
 
 ### Features
