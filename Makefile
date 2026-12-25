@@ -64,6 +64,11 @@ check:
 test:
 	@cargo nextest run --all-features
 
+test-e2e:
+	@cargo test -p rustack-cli --test full_runtime_e2e -- --test-threads=8
+
+.PHONY: test-e2e
+
 fmt:
 	@cargo +nightly fmt
 

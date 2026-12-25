@@ -133,106 +133,111 @@ impl ParameterStore {
         let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
         let user_arn = format!("arn:aws:iam::{account_id}:root");
 
-        // Check if parameter already exists.
-        if let Some(mut record) = self.parameters.get_mut(name) {
-            if !overwrite {
-                return Err(SsmError::parameter_already_exists(name));
-            }
+        // Hold the DashMap shard entry lock across existence check and insert
+        // so concurrent PutParameter calls on a new parameter never race on version 1.
+        match self.parameters.entry(name.to_owned()) {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                let record = occ.get_mut();
+                if !overwrite {
+                    return Err(SsmError::parameter_already_exists(name));
+                }
 
-            // Type cannot change on overwrite.
-            if record.parameter_type != parameter_type {
-                return Err(SsmError::with_message(
-                    rustack_ssm_model::error::SsmErrorCode::HierarchyTypeMismatch,
-                    format!(
-                        "The parameter type '{}' does not match the existing type '{}'.",
-                        parameter_type, record.parameter_type,
-                    ),
-                ));
-            }
-
-            // Enforce 100-version cap: delete oldest unlabeled version.
-            if record.versions.len() >= MAX_VERSIONS {
-                // Find the oldest version without labels.
-                let oldest_unlabeled = record
-                    .versions
-                    .iter()
-                    .find(|(_, v)| v.labels.is_empty())
-                    .map(|(k, _)| *k);
-
-                if let Some(oldest_key) = oldest_unlabeled {
-                    record.versions.remove(&oldest_key);
-                } else {
-                    // All versions have labels — cannot make room.
+                // Type cannot change on overwrite.
+                if record.parameter_type != parameter_type {
                     return Err(SsmError::with_message(
-                        rustack_ssm_model::error::SsmErrorCode::ParameterMaxVersionLimitExceeded,
+                        rustack_ssm_model::error::SsmErrorCode::HierarchyTypeMismatch,
                         format!(
-                            "Parameter {name} has reached the maximum number of {MAX_VERSIONS} \
-                             versions."
+                            "The parameter type '{}' does not match the existing type '{}'.",
+                            parameter_type, record.parameter_type,
                         ),
                     ));
                 }
+
+                // Enforce 100-version cap: delete oldest unlabeled version.
+                if record.versions.len() >= MAX_VERSIONS {
+                    // Find the oldest version without labels.
+                    let oldest_unlabeled = record
+                        .versions
+                        .iter()
+                        .find(|(_, v)| v.labels.is_empty())
+                        .map(|(k, _)| *k);
+
+                    if let Some(oldest_key) = oldest_unlabeled {
+                        record.versions.remove(&oldest_key);
+                    } else {
+                        // All versions have labels — cannot make room.
+                        return Err(SsmError::with_message(
+                            rustack_ssm_model::error::SsmErrorCode::ParameterMaxVersionLimitExceeded,
+                            format!(
+                                "Parameter {name} has reached the maximum number of {MAX_VERSIONS} \
+                                 versions."
+                            ),
+                        ));
+                    }
+                }
+
+                let new_version = record.current_version + 1;
+                let effective_tier = effective_tier(tier, &value);
+
+                let version_snapshot = ParameterVersion {
+                    version: new_version,
+                    value,
+                    description,
+                    allowed_pattern,
+                    data_type,
+                    tier: effective_tier.clone(),
+                    labels: HashSet::new(),
+                    policies,
+                    last_modified_date: now,
+                    last_modified_user: user_arn,
+                };
+
+                record.current_version = new_version;
+                if let Some(kid) = key_id {
+                    record.key_id = Some(kid);
+                }
+                record.versions.insert(new_version, version_snapshot);
+
+                Ok((new_version, effective_tier))
             }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                // New parameter.
+                let effective_tier = effective_tier(tier, &value);
 
-            let new_version = record.current_version + 1;
-            let effective_tier = effective_tier(tier, &value);
+                let version_snapshot = ParameterVersion {
+                    version: 1,
+                    value,
+                    description,
+                    allowed_pattern,
+                    data_type,
+                    tier: effective_tier.clone(),
+                    labels: HashSet::new(),
+                    policies,
+                    last_modified_date: now,
+                    last_modified_user: user_arn,
+                };
 
-            let version_snapshot = ParameterVersion {
-                version: new_version,
-                value,
-                description,
-                allowed_pattern,
-                data_type,
-                tier: effective_tier.clone(),
-                labels: HashSet::new(),
-                policies,
-                last_modified_date: now,
-                last_modified_user: user_arn,
-            };
+                let mut tag_map = HashMap::new();
+                for tag in tags {
+                    tag_map.insert(tag.key.clone(), tag.value.clone());
+                }
 
-            record.current_version = new_version;
-            if let Some(kid) = key_id {
-                record.key_id = Some(kid);
+                let mut versions = BTreeMap::new();
+                versions.insert(1, version_snapshot);
+
+                let record = ParameterRecord {
+                    name: name.to_owned(),
+                    current_version: 1,
+                    versions,
+                    tags: tag_map,
+                    parameter_type,
+                    key_id,
+                };
+
+                vac.insert(record);
+
+                Ok((1, effective_tier))
             }
-            record.versions.insert(new_version, version_snapshot);
-
-            Ok((new_version, effective_tier))
-        } else {
-            // New parameter.
-            let effective_tier = effective_tier(tier, &value);
-
-            let version_snapshot = ParameterVersion {
-                version: 1,
-                value,
-                description,
-                allowed_pattern,
-                data_type,
-                tier: effective_tier.clone(),
-                labels: HashSet::new(),
-                policies,
-                last_modified_date: now,
-                last_modified_user: user_arn,
-            };
-
-            let mut tag_map = HashMap::new();
-            for tag in tags {
-                tag_map.insert(tag.key.clone(), tag.value.clone());
-            }
-
-            let mut versions = BTreeMap::new();
-            versions.insert(1, version_snapshot);
-
-            let record = ParameterRecord {
-                name: name.to_owned(),
-                current_version: 1,
-                versions,
-                tags: tag_map,
-                parameter_type,
-                key_id,
-            };
-
-            self.parameters.insert(name.to_owned(), record);
-
-            Ok((1, effective_tier))
         }
     }
 

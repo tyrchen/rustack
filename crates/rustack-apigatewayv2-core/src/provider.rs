@@ -27,6 +27,30 @@ use crate::{
     },
 };
 
+/// Application-owned JWT cryptographic verifier (e.g., backed by Cognito JWKS).
+pub trait JwtVerifier: Send + Sync + std::fmt::Debug + 'static {
+    /// Verify the cryptographic signature of a JWT and return its decoded JSON claims.
+    fn verify_jwt(&self, token: &str) -> Result<serde_json::Value, String>;
+}
+
+/// Live state for an emulated WebSocket API connection.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSocketConnection {
+    /// Unique connection identifier.
+    pub connection_id: String,
+    /// API ID owning this connection.
+    pub api_id: String,
+    /// Stage name.
+    pub stage_name: String,
+    /// ISO-8601 connection timestamp.
+    pub connected_at: String,
+    /// ISO-8601 last-active timestamp.
+    pub last_active_at: String,
+    /// Messages pushed to this connection via `POST /@connections/{connectionId}`.
+    pub messages: Vec<String>,
+}
+
 /// Main API Gateway v2 provider. Owns resource storage and configuration.
 #[derive(Debug)]
 pub struct RustackApiGatewayV2 {
@@ -36,6 +60,10 @@ pub struct RustackApiGatewayV2 {
     config: Arc<ApiGatewayV2Config>,
     /// HTTP client for HTTP proxy integrations.
     http_client: reqwest::Client,
+    /// Optional cryptographic JWT verifier (e.g., Cognito RS256).
+    jwt_verifier: Option<Arc<dyn JwtVerifier>>,
+    /// Active WebSocket API connections keyed by `connectionId`.
+    ws_connections: dashmap::DashMap<String, WebSocketConnection>,
 }
 
 #[allow(
@@ -66,7 +94,29 @@ impl RustackApiGatewayV2 {
             store: ApiStore::new(),
             config: Arc::new(config),
             http_client,
+            jwt_verifier: None,
+            ws_connections: dashmap::DashMap::new(),
         })
+    }
+
+    /// Attach a cryptographic JWT verifier (such as the local Cognito User Pool
+    /// RS256 verifier) used by JWT Authorizers during live route execution.
+    #[must_use]
+    pub fn with_jwt_verifier(mut self, verifier: Arc<dyn JwtVerifier>) -> Self {
+        self.jwt_verifier = Some(verifier);
+        self
+    }
+
+    /// Returns the attached JWT verifier, if any.
+    #[must_use]
+    pub fn jwt_verifier(&self) -> Option<&Arc<dyn JwtVerifier>> {
+        self.jwt_verifier.as_ref()
+    }
+
+    /// Returns the WebSocket connection registry.
+    #[must_use]
+    pub fn ws_connections(&self) -> &dashmap::DashMap<String, WebSocketConnection> {
+        &self.ws_connections
     }
 
     /// Returns a reference to the API store.

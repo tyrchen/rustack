@@ -1252,11 +1252,49 @@ impl RustackDynamoDB {
 // ---------------------------------------------------------------------------
 
 impl RustackDynamoDB {
+    /// Evaluate resource-scoped chaos rules targeting a specific DynamoDB table.
+    fn check_table_fault(&self, operation: &str, table_name: &str) -> Result<(), DynamoDBError> {
+        if !self.faults.has_active_rules() {
+            return Ok(());
+        }
+        if let Some(rustack_core::faults::FaultAction::Error { code, message, .. }) = self
+            .faults
+            .evaluate_resource_scoped(&rustack_core::faults::FaultContext {
+                service: "dynamodb",
+                operation: Some(operation),
+                resource: Some(table_name),
+                key: None,
+                region: Some(&self.config.default_region),
+                az: None,
+            })
+        {
+            let err_code = match code.as_str() {
+                "ProvisionedThroughputExceededException" => {
+                    DynamoDBErrorCode::ProvisionedThroughputExceededException
+                }
+                "RequestLimitExceeded" => DynamoDBErrorCode::RequestLimitExceeded,
+                "ConditionalCheckFailedException" => {
+                    DynamoDBErrorCode::ConditionalCheckFailedException
+                }
+                "ResourceNotFoundException" => DynamoDBErrorCode::ResourceNotFoundException,
+                "AccessDeniedException" => DynamoDBErrorCode::AccessDeniedException,
+                "ValidationException" => DynamoDBErrorCode::ValidationException,
+                _ => DynamoDBErrorCode::InternalServerError,
+            };
+            return Err(DynamoDBError::with_message(
+                err_code,
+                message.unwrap_or_else(|| format!("Injected fault: {code}")),
+            ));
+        }
+        Ok(())
+    }
+
     /// Handle `PutItem`.
     #[allow(clippy::too_many_lines)]
     pub fn handle_put_item(&self, mut input: PutItemInput) -> Result<PutItemOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
         validate_table_name(&input.table_name)?;
+        self.check_table_fault("PutItem", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         // Validate return_values: PutItem only supports NONE and ALL_OLD.
@@ -1444,6 +1482,7 @@ impl RustackDynamoDB {
     pub fn handle_get_item(&self, mut input: GetItemInput) -> Result<GetItemOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
         validate_table_name(&input.table_name)?;
+        self.check_table_fault("GetItem", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         // Reject both ProjectionExpression and AttributesToGet.
@@ -1538,6 +1577,7 @@ impl RustackDynamoDB {
     ) -> Result<DeleteItemOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
         validate_table_name(&input.table_name)?;
+        self.check_table_fault("DeleteItem", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         // Validate return_values: DeleteItem only supports NONE and ALL_OLD.
@@ -1685,6 +1725,7 @@ impl RustackDynamoDB {
     ) -> Result<UpdateItemOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
         validate_table_name(&input.table_name)?;
+        self.check_table_fault("UpdateItem", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         // Validate return_values.
@@ -1994,6 +2035,7 @@ impl RustackDynamoDB {
     #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn handle_query(&self, mut input: QueryInput) -> Result<QueryOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
+        self.check_table_fault("Query", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         // Validate Select parameter.
@@ -2220,14 +2262,25 @@ impl RustackDynamoDB {
 
         let (items, last_evaluated_key, total_scanned_bytes, scanned_count, matched_count) =
             if let Some(ref index) = target_index {
-                let (mut idx_items, lek, scanned_bytes) = index.query(
+                let now_ms = if lag_ms > 0 {
+                    rustack_core::clock::global().now_millis()
+                } else {
+                    0
+                };
+                let (mut idx_items, lek, scanned_bytes, stale_reads) = index.query_with_lag(
                     &table.storage,
                     &partition_value,
                     sort_condition.as_ref(),
                     scan_forward,
                     limit,
                     &input.exclusive_start_key,
+                    consistent,
+                    lag_ms,
+                    now_ms,
                 );
+                for _ in 0..stale_reads {
+                    self.physics.record_stale_read();
+                }
                 if let Some(ref ttl_attr) = eager_ttl_attr {
                     idx_items.retain(|item| !is_item_expired(item, ttl_attr, ttl_now_secs));
                 }
@@ -2386,6 +2439,7 @@ impl RustackDynamoDB {
     #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn handle_scan(&self, mut input: ScanInput) -> Result<ScanOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
+        self.check_table_fault("Scan", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         let has_atg = input
@@ -2528,13 +2582,19 @@ impl RustackDynamoDB {
 
         let (items, last_evaluated_key, total_scanned_bytes, scanned_count, matched_count) =
             if let Some(ref index) = target_index {
-                let (mut idx_items, lek, scanned_bytes) = index.scan(
+                let (mut idx_items, lek, scanned_bytes, stale_reads) = index.scan_with_lag(
                     &table.storage,
                     limit,
                     &input.exclusive_start_key,
                     segment,
                     total_segments,
+                    consistent_read,
+                    lag_ms,
+                    now_ms,
                 );
+                for _ in 0..stale_reads {
+                    self.physics.record_stale_read();
+                }
                 if let Some(ref ttl_attr) = eager_ttl_attr {
                     idx_items.retain(|item| !is_item_expired(item, ttl_attr, ttl_now_secs));
                 }
@@ -7584,5 +7644,104 @@ mod tests {
         assert_eq!(s.scanned_count, 10);
         assert_eq!(s.count, 5);
         assert!(s.items.is_none());
+    }
+
+    #[test]
+    fn test_should_enforce_gsi_eventual_consistency_lag() {
+        use rustack_core::physics::{PhysicsConfig, PhysicsEngine, PhysicsProfile};
+        use rustack_dynamodb_model::types::{GlobalSecondaryIndex, Projection, ProjectionType};
+
+        let _clock_guard = SIM_CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clock = rustack_core::clock::global();
+        clock.reset();
+        let mut cfg = PhysicsConfig::for_profile(PhysicsProfile::AwsRealistic);
+        cfg.ddb_eventual_consistency_ms = 5_000;
+        let physics = Arc::new(PhysicsEngine::new(cfg, 99));
+
+        let mut ddb = RustackDynamoDB::new(DynamoDBConfig::default());
+        ddb.set_physics(Arc::clone(&physics));
+        ddb.handle_create_table(CreateTableInput {
+            table_name: "gsi-lag".to_owned(),
+            key_schema: vec![KeySchemaElement {
+                attribute_name: "pk".to_owned(),
+                key_type: KeyType::Hash,
+            }],
+            attribute_definitions: vec![
+                AttributeDefinition {
+                    attribute_name: "pk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                },
+                AttributeDefinition {
+                    attribute_name: "gsi_pk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                },
+            ],
+            global_secondary_indexes: vec![GlobalSecondaryIndex {
+                index_name: "by_gsi".to_owned(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "gsi_pk".to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                projection: Projection {
+                    projection_type: Some(ProjectionType::All),
+                    non_key_attributes: Vec::new(),
+                },
+                provisioned_throughput: None,
+            }],
+            billing_mode: Some(BillingMode::PayPerRequest),
+            ..Default::default()
+        })
+        .unwrap();
+
+        ddb.handle_put_item(PutItemInput {
+            table_name: "gsi-lag".to_owned(),
+            item: HashMap::from([
+                ("pk".to_owned(), AttributeValue::S("id-1".to_owned())),
+                (
+                    "gsi_pk".to_owned(),
+                    AttributeValue::S("tenant-a".to_owned()),
+                ),
+                ("v".to_owned(), AttributeValue::S("fresh".to_owned())),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Immediately querying GSI within the 5s lag window sees stale empty previous revision!
+        let stale_q = ddb
+            .handle_query(QueryInput {
+                table_name: "gsi-lag".to_owned(),
+                index_name: Some("by_gsi".to_owned()),
+                key_condition_expression: Some("gsi_pk = :g".to_owned()),
+                expression_attribute_values: HashMap::from([(
+                    ":g".to_owned(),
+                    AttributeValue::S("tenant-a".to_owned()),
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stale_q.count, 0);
+        assert!(physics.stale_reads_total() >= 1);
+
+        // After advancing SimClock past lag window, GSI catches up and returns the item!
+        clock.advance_millis(6_000);
+        let fresh_q = ddb
+            .handle_query(QueryInput {
+                table_name: "gsi-lag".to_owned(),
+                index_name: Some("by_gsi".to_owned()),
+                key_condition_expression: Some("gsi_pk = :g".to_owned()),
+                expression_attribute_values: HashMap::from([(
+                    ":g".to_owned(),
+                    AttributeValue::S("tenant-a".to_owned()),
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(fresh_q.count, 1);
+
+        physics.set_config(PhysicsConfig::for_profile(PhysicsProfile::Instant));
+        clock.reset();
     }
 }

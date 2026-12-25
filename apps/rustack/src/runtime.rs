@@ -102,6 +102,54 @@ impl TtlReaperHandle {
     }
 }
 
+/// Owned handle to the background EventBridge `SimClock` rule scheduler.
+#[cfg(feature = "events")]
+pub(crate) struct EventSchedulerHandle {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[cfg(feature = "events")]
+impl EventSchedulerHandle {
+    /// Start polling scheduled EventBridge rules once per second against `SimClock`.
+    pub(crate) fn start(events: Arc<rustack_events_core::provider::RustackEvents>) -> Option<Self> {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let (stop, mut rx) = tokio::sync::watch::channel(false);
+        let task = handle.spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let now_ms = rustack_core::clock::global().now_millis();
+                        let _ = events.fire_due_scheduled_rules(now_ms);
+                    }
+                }
+            }
+        });
+        Some(Self {
+            stop,
+            task: tokio::sync::Mutex::new(Some(task)),
+        })
+    }
+
+    /// Signal the scheduler loop to exit and await its completion.
+    pub(crate) async fn stop(&self) {
+        let _ = self.stop.send(true);
+        let handle = self.task.lock().await.take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+}
+
 /// In-memory named hot snapshot for instant rollback between chaos / benchmark runs.
 pub(crate) struct HotSnapshotEntry {
     created_at_ms: i64,
@@ -111,6 +159,8 @@ pub(crate) struct HotSnapshotEntry {
     dynamodb_streams: Option<rustack_dynamodbstreams_core::storage::StreamStoreSnapshot>,
     #[cfg(feature = "s3")]
     s3: Option<(rustack_s3_core::snapshot::S3Snapshot, tempfile::TempDir)>,
+    #[cfg(feature = "ssm")]
+    ssm: Option<rustack_ssm_core::storage::ParameterStoreSnapshot>,
 }
 
 /// Summary view of one named hot snapshot.
@@ -170,6 +220,8 @@ pub(crate) struct RuntimeWorkers {
     pub(crate) s3: Option<Arc<rustack_s3_core::RustackS3>>,
     #[cfg(feature = "events")]
     pub(crate) events: Option<Arc<rustack_events_core::provider::RustackEvents>>,
+    #[cfg(feature = "events")]
+    pub(crate) events_scheduler: Option<EventSchedulerHandle>,
     #[cfg(feature = "sns")]
     pub(crate) sns: Option<Arc<rustack_sns_core::provider::RustackSns>>,
     #[cfg(feature = "lambda")]
@@ -180,6 +232,8 @@ pub(crate) struct RuntimeWorkers {
     pub(crate) docker: Option<rustack_lambda_core::docker::DockerRuntimeStatus>,
     #[cfg(feature = "sqs")]
     pub(crate) sqs: Option<Arc<rustack_sqs_core::provider::RustackSqs>>,
+    #[cfg(feature = "ssm")]
+    pub(crate) ssm: Option<Arc<rustack_ssm_core::provider::RustackSsm>>,
     #[cfg(feature = "iam")]
     pub(crate) iam: Option<Arc<rustack_iam_core::provider::RustackIam>>,
     #[cfg(feature = "sts")]
@@ -379,6 +433,16 @@ impl RuntimeWorkers {
         gauges
     }
 
+    /// Trigger an immediate EventBridge scheduled-rule evaluation against `now_ms`.
+    pub(crate) fn fire_due_events_now(&self, now_ms: i64) -> usize {
+        #[cfg(feature = "events")]
+        if let Some(events) = &self.events {
+            return events.fire_due_scheduled_rules(now_ms);
+        }
+        let _ = now_ms;
+        0
+    }
+
     /// Trigger an immediate DynamoDB TTL expiration sweep (used after virtual clock advance).
     pub(crate) fn reap_ttl_now(&self) -> usize {
         #[cfg(feature = "dynamodb")]
@@ -427,6 +491,8 @@ impl RuntimeWorkers {
         } else {
             None
         };
+        #[cfg(feature = "ssm")]
+        let ssm = self.ssm.as_ref().map(|s| s.export_snapshot());
         let info = HotSnapshotInfo {
             name: name.clone(),
             created_at_ms,
@@ -441,6 +507,8 @@ impl RuntimeWorkers {
                 dynamodb_streams,
                 #[cfg(feature = "s3")]
                 s3,
+                #[cfg(feature = "ssm")]
+                ssm,
             },
         );
         Ok(info)
@@ -466,6 +534,10 @@ impl RuntimeWorkers {
             s3.import_snapshot(snap.clone(), dir.path())
                 .await
                 .map_err(|err| anyhow::anyhow!("S3 hot snapshot restore failed: {err}"))?;
+        }
+        #[cfg(feature = "ssm")]
+        if let (Some(ssm), Some(snap)) = (&self.ssm, &entry.ssm) {
+            ssm.import_snapshot(snap.clone());
         }
         Ok(true)
     }
@@ -811,6 +883,16 @@ impl RuntimeWorkers {
             s3.reset();
             reset_services.push("s3");
         }
+        #[cfg(feature = "sqs")]
+        if let Some(sqs) = &self.sqs {
+            sqs.reset();
+            reset_services.push("sqs");
+        }
+        #[cfg(feature = "ssm")]
+        if let Some(ssm) = &self.ssm {
+            ssm.import_snapshot(rustack_ssm_core::storage::ParameterStoreSnapshot::default());
+            reset_services.push("ssm");
+        }
         serde_json::json!({
             "status": "ok",
             "reset": reset_services,
@@ -832,6 +914,12 @@ impl RuntimeWorkers {
             tokio::time::timeout_at(deadline, reaper.stop())
                 .await
                 .context("DynamoDB TTL reaper stop deadline exceeded")?;
+        }
+        #[cfg(feature = "events")]
+        if let Some(sched) = &self.events_scheduler {
+            tokio::time::timeout_at(deadline, sched.stop())
+                .await
+                .context("EventBridge scheduler stop deadline exceeded")?;
         }
         #[cfg(feature = "events")]
         if let Some(events) = &self.events {
@@ -897,6 +985,10 @@ impl RuntimeWorkers {
                 #[cfg(feature = "dynamodb")]
                 if let Some(reaper) = &self.dynamodb_ttl_reaper {
                     reaper.stop().await;
+                }
+                #[cfg(feature = "events")]
+                if let Some(sched) = &self.events_scheduler {
+                    sched.stop().await;
                 }
             },
             async {

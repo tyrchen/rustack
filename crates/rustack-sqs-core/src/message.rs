@@ -34,8 +34,8 @@ pub struct QueueMessage {
     pub message_deduplication_id: Option<String>,
     /// ARN of the queue from which this message was dead-lettered.
     pub dead_letter_queue_source_arn: Option<String>,
-    /// When this message becomes available (for delayed messages).
-    pub available_at: tokio::time::Instant,
+    /// When this message becomes available (SimClock epoch millis, for delayed messages).
+    pub available_at: u64,
     /// Per-message delay in seconds (0 = no delay).
     pub delay_seconds: i32,
 }
@@ -47,8 +47,8 @@ pub struct InFlightMessage {
     pub message: QueueMessage,
     /// Receipt handle for this delivery.
     pub receipt_handle: String,
-    /// When this message becomes visible again.
-    pub visible_at: tokio::time::Instant,
+    /// When this message becomes visible again (SimClock epoch millis).
+    pub visible_at: u64,
 }
 
 /// Compute the MD5 hex digest of a message body.

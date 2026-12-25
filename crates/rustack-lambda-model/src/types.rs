@@ -732,6 +732,25 @@ pub struct FunctionUrlConfig {
 ///
 /// This is the response type shared across all event source mapping operations
 /// (Create, Get, Update, Delete, List).
+/// Event source mapping filter criteria container.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct FilterCriteria {
+    /// List of filter rules (logical OR across filters).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<Filter>,
+}
+
+/// Single event source mapping filter rule containing a JSON pattern.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Filter {
+    /// JSON pattern string using EventBridge-style filter syntax.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+}
+
+/// Configuration for a Lambda event source mapping.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct EventSourceMappingConfiguration {
@@ -784,6 +803,9 @@ pub struct EventSourceMappingConfiguration {
     /// Function response types (e.g., `ReportBatchItemFailures`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_response_types: Option<Vec<String>>,
+    /// Event filtering criteria applied before invoking the target function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_criteria: Option<FilterCriteria>,
 }
 
 // ---------------------------------------------------------------------------

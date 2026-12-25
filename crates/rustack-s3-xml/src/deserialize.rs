@@ -1209,6 +1209,14 @@ impl S3Deserialize for NotificationConfiguration {
                         _ => skip_element(reader)?,
                     }
                 }
+                Event::Empty(e) => {
+                    let name = e.name();
+                    let tag_name = std::str::from_utf8(name.as_ref())
+                        .map_err(|e| XmlError::ParseError(e.to_string()))?;
+                    if tag_name == "EventBridgeConfiguration" {
+                        event_bridge_configuration = Some(EventBridgeConfiguration {});
+                    }
+                }
                 Event::End(_) => break,
                 Event::Eof => {
                     return Err(XmlError::UnexpectedElement(

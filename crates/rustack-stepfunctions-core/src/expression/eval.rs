@@ -6,8 +6,10 @@ use std::{
     num::NonZeroUsize,
 };
 
+use base64::Engine as _;
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use uuid::{Variant, Version};
 
 use super::{Budget, Function, Node, UuidSource, format::Format};
@@ -100,6 +102,7 @@ fn parse_json(text: &str, budget: &mut Budget) -> Result<Payload, AslError> {
     Payload::parse(&normalized)
 }
 
+#[allow(clippy::too_many_lines)]
 fn call<S: UuidSource + ?Sized>(
     function: Function,
     args: &[Payload],
@@ -166,11 +169,96 @@ fn call<S: UuidSource + ?Sized>(
             budget.work(values.len())?;
             output(&values.chunks(size.get()).collect::<Vec<_>>())
         }
+        Function::ArrayRange => {
+            let start = i64::from(rounded(arg(args, 0)?)?);
+            let end = i64::from(rounded(arg(args, 1)?)?);
+            let step = i64::from(rounded(arg(args, 2)?)?);
+            if step == 0 {
+                return Err(AslError::IntrinsicValue);
+            }
+            let mut vals = Vec::new();
+            let mut cur = start;
+            while (step > 0 && cur <= end) || (step < 0 && cur >= end) {
+                budget.work(1)?;
+                if vals.len() >= 1000 {
+                    return Err(AslError::WorkLimit);
+                }
+                vals.push(cur);
+                cur = cur.checked_add(step).ok_or(AslError::IntrinsicValue)?;
+            }
+            output(&vals)
+        }
+        Function::ArrayUnique => {
+            let values = arg(args, 0)?.as_array().ok_or(AslError::IntrinsicValue)?;
+            let mut unique: Vec<&Value> = Vec::new();
+            for value in values {
+                budget.work(1)?;
+                let mut seen = false;
+                for existing in &unique {
+                    if equal(existing, value, budget)? {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    unique.push(value);
+                }
+            }
+            output(&unique)
+        }
         Function::StringSplit => split(args, budget),
         Function::MathAdd => {
             let left = rounded(arg(args, 0)?)?;
             let right = rounded(arg(args, 1)?)?;
             output(&left.checked_add(right).ok_or(AslError::IntrinsicValue)?)
+        }
+        Function::MathRandom => {
+            let start = i64::from(rounded(arg(args, 0)?)?);
+            let end = i64::from(rounded(arg(args, 1)?)?);
+            if start >= end {
+                return Err(AslError::IntrinsicValue);
+            }
+            let span = u64::try_from(end - start).map_err(|_| AslError::IntrinsicValue)?;
+            let raw = if let Some(seed_val) = args.get(2) {
+                let seed = i64::from(rounded(seed_val.value())?).unsigned_abs();
+                // SplitMix64 deterministic step from seed
+                let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            } else {
+                let id = source.next_uuid()?;
+                u64::from_le_bytes(id.as_bytes()[..8].try_into().unwrap_or([0; 8]))
+            };
+            let picked = start + i64::try_from(raw % span).unwrap_or(0);
+            output(&picked)
+        }
+        Function::Base64Encode => {
+            let text = arg(args, 0)?.as_str().ok_or(AslError::IntrinsicValue)?;
+            budget.text(text.len())?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+            output(&encoded)
+        }
+        Function::Base64Decode => {
+            let text = arg(args, 0)?.as_str().ok_or(AslError::IntrinsicValue)?;
+            budget.text(text.len())?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text.as_bytes())
+                .map_err(|_| AslError::IntrinsicValue)?;
+            let decoded = String::from_utf8(bytes).map_err(|_| AslError::IntrinsicValue)?;
+            output(&decoded)
+        }
+        Function::Hash => {
+            let data_str = arg(args, 0)?.as_str().ok_or(AslError::IntrinsicValue)?;
+            let alg = arg(args, 1)?.as_str().ok_or(AslError::IntrinsicValue)?;
+            budget.text(data_str.len())?;
+            let digest = match alg {
+                "SHA-256" => hex::encode(Sha256::digest(data_str.as_bytes())),
+                "SHA-384" => hex::encode(Sha384::digest(data_str.as_bytes())),
+                "SHA-512" => hex::encode(Sha512::digest(data_str.as_bytes())),
+                _ => return Err(AslError::IntrinsicValue),
+            };
+            output(&digest)
         }
         Function::Uuid => {
             let id = source.next_uuid()?;

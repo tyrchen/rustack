@@ -103,6 +103,7 @@ fn metadata(resource: &Integration) -> (&'static str, &'static str) {
         Integration::StartExecution(pattern) => (pattern.action(), "states"),
         Integration::LambdaCallback(_) => ("invoke.waitForTaskToken", "lambda"),
         Integration::LambdaInvoke | Integration::DirectLambda(_) => ("invoke", "lambda"),
+        Integration::AwsSdk(target) => (target.action(), target.service()),
     }
 }
 pub(crate) fn task_submitted(
@@ -146,7 +147,9 @@ pub(crate) fn scheduled(
             e.lambda_function_scheduled_event_details = Some(d);
             Ok(e)
         }
-        integration @ (Integration::LambdaInvoke | Integration::StartExecution(_)) => {
+        integration @ (Integration::LambdaInvoke
+        | Integration::StartExecution(_)
+        | Integration::AwsSdk(_)) => {
             task_scheduled(machine, integration, input, timeout, None, wall)
         }
         Integration::LambdaCallback(_) => Err(AslError::InvalidExecution),
@@ -203,7 +206,8 @@ pub(crate) fn task_started(
         Integration::DirectLambda(_) => Ok(event(HistoryEventType::LambdaFunctionStarted, wall)),
         integration @ (Integration::LambdaInvoke
         | Integration::LambdaCallback(_)
-        | Integration::StartExecution(_)) => {
+        | Integration::StartExecution(_)
+        | Integration::AwsSdk(_)) => {
             let mut e = event(HistoryEventType::TaskStarted, wall);
             let mut d = TaskStartedEventDetails::default();
             d.resource = metadata(integration).0.into();
@@ -230,7 +234,8 @@ pub(crate) fn task_success(
         }
         integration @ (Integration::LambdaInvoke
         | Integration::LambdaCallback(_)
-        | Integration::StartExecution(_)) => {
+        | Integration::StartExecution(_)
+        | Integration::AwsSdk(_)) => {
             let mut e = event(HistoryEventType::TaskSucceeded, wall);
             let mut d = TaskSucceededEventDetails::default();
             d.output = Some(text(output)?);
@@ -293,7 +298,8 @@ pub(crate) fn task_failure(
         (
             Integration::LambdaInvoke
             | Integration::LambdaCallback(_)
-            | Integration::StartExecution(_),
+            | Integration::StartExecution(_)
+            | Integration::AwsSdk(_),
             TaskFailureKind::Failed,
         ) => {
             failure!(optimized TaskFailed,task_failed_event_details,TaskFailedEventDetails)
@@ -301,7 +307,8 @@ pub(crate) fn task_failure(
         (
             Integration::LambdaInvoke
             | Integration::LambdaCallback(_)
-            | Integration::StartExecution(_),
+            | Integration::StartExecution(_)
+            | Integration::AwsSdk(_),
             TaskFailureKind::TimedOut,
         ) => {
             failure!(optimized TaskTimedOut,task_timed_out_event_details,TaskTimedOutEventDetails)
@@ -309,7 +316,8 @@ pub(crate) fn task_failure(
         (
             Integration::LambdaInvoke
             | Integration::LambdaCallback(_)
-            | Integration::StartExecution(_),
+            | Integration::StartExecution(_)
+            | Integration::AwsSdk(_),
             TaskFailureKind::Admission,
         ) => {
             failure!(optimized TaskStartFailed,task_start_failed_event_details,TaskStartFailedEventDetails)

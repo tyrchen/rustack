@@ -430,6 +430,7 @@ impl CompiledMachine {
                 Integration::DirectLambda(_)
                     | Integration::LambdaInvoke
                     | Integration::LambdaCallback(_)
+                    | Integration::AwsSdk(_)
             ),
             Node::Parallel { branches, .. } => branches.iter().any(|branch| branch.uses_lambda()),
             Node::Map { processor, .. } => processor.uses_lambda(),

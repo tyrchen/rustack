@@ -519,6 +519,9 @@ fn identify_object_post(params: &[(String, String)]) -> Result<S3Operation, S3Er
     if query_has_key(params, "uploadId") {
         return Ok(S3Operation::CompleteMultipartUpload);
     }
+    if query_has_key(params, "restore") {
+        return Ok(S3Operation::RestoreObject);
+    }
 
     Err(S3Error::with_message(
         S3ErrorCode::MethodNotAllowed,

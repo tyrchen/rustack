@@ -32,6 +32,7 @@
 //! | `RUSTACK_SNAPSHOT_DIR` | `.rustack/snapshots` | Snapshot storage root |
 
 mod cli_tools;
+mod cognito;
 mod control_plane;
 #[cfg(feature = "lambda")]
 mod esm_supervisor;
@@ -42,6 +43,7 @@ mod gateway;
 mod handler;
 mod iam_bridge;
 mod inspector;
+mod kms_bridge;
 #[cfg(all(feature = "lambda", unix))]
 mod lambda_docker;
 #[cfg(all(feature = "lambda", feature = "s3"))]
@@ -53,6 +55,7 @@ mod service;
 mod snapshot;
 #[cfg(feature = "sns")]
 mod sns_bridge;
+mod stepfunctions_sdk_bridge;
 mod tls;
 #[cfg(feature = "stepfunctions")]
 mod workflows;
@@ -309,6 +312,45 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
     let rest = &tokens[1..];
     match first {
         "doctor" => Some(CliAction::Subcommand(cli_tools::Subcommand::Doctor)),
+        "deploy" => {
+            let mut template_path = None;
+            let mut endpoint = "http://127.0.0.1:4566".to_owned();
+            let mut snapshot = None;
+            let mut admin_token = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--endpoint" if i + 1 < rest.len() => {
+                        endpoint.clone_from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    "--snapshot" if i + 1 < rest.len() => {
+                        snapshot = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    "--admin-token" if i + 1 < rest.len() => {
+                        admin_token = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    other if !other.starts_with('-') && template_path.is_none() => {
+                        template_path = Some(std::path::PathBuf::from(other));
+                        i += 1;
+                    }
+                    other => return Some(CliAction::UnknownFlag(other.to_owned())),
+                }
+            }
+            let Some(template_path) = template_path else {
+                return Some(CliAction::MissingFlagValue(
+                    "deploy requires <template.yaml|json>".to_owned(),
+                ));
+            };
+            Some(CliAction::Subcommand(cli_tools::Subcommand::Deploy {
+                template_path,
+                endpoint,
+                snapshot,
+                admin_token,
+            }))
+        }
         "env" => {
             let mut endpoint = "http://127.0.0.1:4566".to_owned();
             let mut region = "us-east-1".to_owned();
@@ -1175,6 +1217,39 @@ async fn push_otlp_batch(
     .await;
 }
 
+#[cfg(all(feature = "cloudwatch", feature = "sns"))]
+#[derive(Debug)]
+struct LocalCloudWatchAlarmNotifier {
+    sns: Arc<std::sync::OnceLock<Arc<RustackSns>>>,
+}
+
+#[cfg(all(feature = "cloudwatch", feature = "sns"))]
+impl rustack_cloudwatch_core::provider::AlarmNotifier for LocalCloudWatchAlarmNotifier {
+    fn notify(&self, action_arns: Vec<String>, subject: String, payload_json: String) {
+        let Some(sns) = self.sns.get().map(Arc::clone) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            for arn in action_arns {
+                if !arn.contains(":sns:") {
+                    continue;
+                }
+                let _ = sns
+                    .publish(rustack_sns_model::input::PublishInput {
+                        topic_arn: Some(arn),
+                        subject: Some(subject.clone()),
+                        message: payload_json.clone(),
+                        ..Default::default()
+                    })
+                    .await;
+            }
+        });
+    }
+}
+
 /// Check whether a service name was compiled into this binary.
 fn is_compiled_in(name: &str) -> bool {
     (name == "s3" && cfg!(feature = "s3"))
@@ -1196,6 +1271,7 @@ fn is_compiled_in(name: &str) -> bool {
         || (name == "iam" && cfg!(feature = "iam"))
         || (name == "sts" && cfg!(feature = "sts"))
         || (name == "cloudfront" && cfg!(feature = "cloudfront"))
+        || name == "cognito-idp"
 }
 
 /// Parse the `SERVICES` environment variable into a list of service names.
@@ -1268,6 +1344,7 @@ fn parse_services_value(raw: &str) -> Vec<String> {
         if cfg!(feature = "sts") {
             all.push("sts".to_string());
         }
+        all.push("cognito-idp".to_string());
         if cfg!(feature = "cloudfront") {
             all.push("cloudfront".to_string());
         }
@@ -1537,6 +1614,34 @@ fn build_services_with_runtime(
         None
     };
 
+    // ----- Cognito User Pools (lightweight pure-Rust RS256 IDP + JWKS) -----
+    let cognito_provider: Option<Arc<cognito::RustackCognito>> = if is_enabled("cognito-idp") {
+        let region = settings::var("DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+        let account =
+            settings::var("DEFAULT_ACCOUNT_ID").unwrap_or_else(|_| "000000000000".to_owned());
+        let listen =
+            settings::var("GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:4566".to_owned());
+        let issuer_base = format!("http://{listen}");
+        let provider = Arc::new(cognito::RustackCognito::new(region, account, issuer_base));
+        services.push(Box::new(cognito::CognitoServiceRouter::new(Arc::clone(
+            &provider,
+        ))));
+        Some(provider)
+    } else {
+        None
+    };
+
+    // Pre-initialize KMS provider so SSM SecureString and Secrets Manager can
+    // use real envelope encryption right from construction.
+    #[cfg(feature = "kms")]
+    let kms_provider_arc: Option<(KmsConfig, Arc<RustackKms>)> = if is_enabled("kms") {
+        let kms_config = KmsConfig::from_env();
+        let kms_provider = Arc::new(RustackKms::new(kms_config.clone()));
+        Some((kms_config, kms_provider))
+    } else {
+        None
+    };
+
     // ----- SSM (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "ssm")]
     if is_enabled("ssm") {
@@ -1545,8 +1650,22 @@ fn build_services_with_runtime(
             ssm_skip_signature_validation = ssm_config.skip_signature_validation,
             "initializing SSM service",
         );
-        let ssm_provider = Arc::new(RustackSsm::new(ssm_config.clone()));
+        let mut ssm = RustackSsm::new(ssm_config.clone());
+        #[cfg(feature = "kms")]
+        if let Some((_, ref kms)) = kms_provider_arc {
+            let iam_enforce =
+                settings::var("RUSTACK_IAM_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("enforce"));
+            ssm = ssm.with_kms_crypto(Arc::new(kms_bridge::LocalKmsCryptoBridge::new(
+                Arc::clone(kms),
+                "alias/aws/ssm",
+                #[cfg(feature = "iam")]
+                workers.iam.clone(),
+                iam_enforce,
+            )));
+        }
+        let ssm_provider = Arc::new(ssm);
         providers.register_ssm(Arc::clone(&ssm_provider));
+        workers.ssm = Some(Arc::clone(&ssm_provider));
         let ssm_handler = RustackSsmHandler::new(Arc::clone(&ssm_provider));
         let ssm_http_config = build_ssm_http_config(&ssm_config);
         let ssm_service = SsmHttpService::new(Arc::new(ssm_handler), ssm_http_config);
@@ -1574,6 +1693,13 @@ fn build_services_with_runtime(
 
     // ----- CloudWatch Metrics (register BEFORE SES/SNS: all use form-urlencoded POST) -----
     // CloudWatch matches on SigV4 service=monitoring.
+    #[cfg(all(feature = "cloudwatch", feature = "sns"))]
+    let cw_alarm_sns: Option<Arc<std::sync::OnceLock<Arc<RustackSns>>>> =
+        if is_enabled("cloudwatch") && is_enabled("sns") {
+            Some(Arc::new(std::sync::OnceLock::new()))
+        } else {
+            None
+        };
     #[cfg(feature = "cloudwatch")]
     if is_enabled("cloudwatch") {
         let cw_config = CloudWatchConfig::from_env();
@@ -1581,7 +1707,14 @@ fn build_services_with_runtime(
             cloudwatch_skip_signature_validation = cw_config.skip_signature_validation,
             "initializing CloudWatch Metrics service",
         );
-        let cw_provider = RustackCloudWatch::new(Arc::new(cw_config.clone()));
+        #[allow(unused_mut)]
+        let mut cw_provider = RustackCloudWatch::new(Arc::new(cw_config.clone()));
+        #[cfg(feature = "sns")]
+        if let Some(ref sns_slot) = cw_alarm_sns {
+            cw_provider.set_alarm_notifier(Arc::new(LocalCloudWatchAlarmNotifier {
+                sns: Arc::clone(sns_slot),
+            }));
+        }
         let cw_handler = RustackCloudWatchHandler::new(Arc::new(cw_provider));
         let cw_http_config = build_cloudwatch_http_config(&cw_config);
         let cw_service = CloudWatchHttpService::new(Arc::new(cw_handler), cw_http_config);
@@ -1627,6 +1760,8 @@ fn build_services_with_runtime(
 
     // ----- SNS (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "sns")]
+    let mut sns_publisher_handle: Option<Arc<RustackSqsPublisher>> = None;
+    #[cfg(feature = "sns")]
     if is_enabled("sns") {
         let sns_config = SnsConfig::from_env();
         info!(
@@ -1635,12 +1770,18 @@ fn build_services_with_runtime(
         );
         let sqs_publisher: Arc<dyn rustack_sns_core::publisher::SqsPublisher> =
             if let Some(ref sqs) = sqs_provider_arc {
-                Arc::new(RustackSqsPublisher::new(Arc::clone(sqs)))
+                let publisher = Arc::new(RustackSqsPublisher::new(Arc::clone(sqs)));
+                sns_publisher_handle = Some(Arc::clone(&publisher));
+                publisher
             } else {
                 Arc::new(rustack_sns_core::publisher::UnavailableSqsPublisher)
             };
         let sns_provider = Arc::new(RustackSns::new(sns_config.clone(), sqs_publisher));
         workers.sns = Some(Arc::clone(&sns_provider));
+        #[cfg(feature = "cloudwatch")]
+        if let Some(ref sns_slot) = cw_alarm_sns {
+            let _ = sns_slot.set(Arc::clone(&sns_provider));
+        }
         let sns_handler = RustackSnsHandler::new(sns_provider);
         let sns_http_config = build_sns_http_config(&sns_config);
         let sns_service = SnsHttpService::new(Arc::new(sns_handler), sns_http_config);
@@ -1662,12 +1803,18 @@ fn build_services_with_runtime(
                 let local = Arc::new(
                     LocalTargetDelivery::new(Arc::clone(sqs)).with_faults(Arc::clone(faults)),
                 );
+                #[cfg(feature = "sns")]
+                if let Some(ref sns) = workers.sns {
+                    local.attach_sns(Arc::clone(sns));
+                }
                 events_delivery_handle = Some(Arc::clone(&local));
                 local
             } else {
                 Arc::new(rustack_events_core::delivery::UnavailableTargetDelivery)
             };
         let events_provider = Arc::new(RustackEvents::new(events_config.clone(), delivery));
+        workers.events_scheduler =
+            runtime::EventSchedulerHandle::start(Arc::clone(&events_provider));
         workers.events = Some(Arc::clone(&events_provider));
         let events_handler = RustackEventsHandler::new(events_provider);
         let events_http_config = build_events_http_config(&events_config);
@@ -1677,14 +1824,17 @@ fn build_services_with_runtime(
 
     // ----- CloudWatch Logs (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "logs")]
+    let mut logs_provider_arc: Option<Arc<RustackLogs>> = None;
+    #[cfg(feature = "logs")]
     if is_enabled("logs") {
         let logs_config = LogsConfig::from_env();
         info!(
             logs_skip_signature_validation = logs_config.skip_signature_validation,
             "initializing CloudWatch Logs service",
         );
-        let logs_provider = RustackLogs::new(logs_config.clone());
-        let logs_handler = RustackLogsHandler::new(Arc::new(logs_provider));
+        let logs_provider = Arc::new(RustackLogs::new(logs_config.clone()));
+        logs_provider_arc = Some(Arc::clone(&logs_provider));
+        let logs_handler = RustackLogsHandler::new(logs_provider);
         let logs_http_config = build_logs_http_config(&logs_config);
         let logs_service = LogsHttpService::new(Arc::new(logs_handler), logs_http_config);
         services.push(Box::new(service::LogsServiceRouter::new(logs_service)));
@@ -1692,14 +1842,12 @@ fn build_services_with_runtime(
 
     // ----- KMS (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "kms")]
-    if is_enabled("kms") {
-        let kms_config = KmsConfig::from_env();
+    if let Some((kms_config, kms_provider)) = kms_provider_arc.clone() {
         info!(
             kms_skip_signature_validation = kms_config.skip_signature_validation,
             "initializing KMS service",
         );
-        let kms_provider = RustackKms::new(kms_config.clone());
-        let kms_handler = RustackKmsHandler::new(Arc::new(kms_provider));
+        let kms_handler = RustackKmsHandler::new(kms_provider);
         let kms_http_config = build_kms_http_config(&kms_config);
         let kms_service = KmsHttpService::new(Arc::new(kms_handler), kms_http_config);
         services.push(Box::new(service::KmsServiceRouter::new(kms_service)));
@@ -1707,14 +1855,21 @@ fn build_services_with_runtime(
 
     // ----- Kinesis (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "kinesis")]
+    let mut kinesis_provider_arc: Option<Arc<RustackKinesis>> = None;
+    #[cfg(feature = "kinesis")]
     if is_enabled("kinesis") {
         let kinesis_config = KinesisConfig::from_env();
         info!(
             kinesis_skip_signature_validation = kinesis_config.skip_signature_validation,
             "initializing Kinesis service",
         );
-        let kinesis_provider = RustackKinesis::new(kinesis_config.clone());
-        let kinesis_handler = RustackKinesisHandler::new(Arc::new(kinesis_provider));
+        let kinesis_provider = Arc::new(RustackKinesis::new(kinesis_config.clone()));
+        kinesis_provider_arc = Some(Arc::clone(&kinesis_provider));
+        #[cfg(feature = "events")]
+        if let Some(ref delivery) = events_delivery_handle {
+            delivery.attach_kinesis(Arc::clone(&kinesis_provider));
+        }
+        let kinesis_handler = RustackKinesisHandler::new(kinesis_provider);
         let kinesis_http_config = build_kinesis_http_config(&kinesis_config);
         let kinesis_service =
             KinesisHttpService::new(Arc::new(kinesis_handler), kinesis_http_config);
@@ -1731,8 +1886,20 @@ fn build_services_with_runtime(
             secretsmanager_skip_signature_validation = sm_config.skip_signature_validation,
             "initializing Secrets Manager service",
         );
-        let sm_provider = RustackSecretsManager::new(sm_config.clone());
-        let sm_handler = RustackSecretsManagerHandler::new(Arc::new(sm_provider));
+        let mut sm = RustackSecretsManager::new(sm_config.clone());
+        #[cfg(feature = "kms")]
+        if let Some((_, ref kms)) = kms_provider_arc {
+            let iam_enforce =
+                settings::var("RUSTACK_IAM_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("enforce"));
+            sm = sm.with_kms_crypto(Arc::new(kms_bridge::LocalKmsCryptoBridge::new(
+                Arc::clone(kms),
+                "alias/aws/secretsmanager",
+                #[cfg(feature = "iam")]
+                workers.iam.clone(),
+                iam_enforce,
+            )));
+        }
+        let sm_handler = RustackSecretsManagerHandler::new(Arc::new(sm));
         let sm_http_config = build_secretsmanager_http_config(&sm_config);
         let sm_service = SecretsManagerHttpService::new(Arc::new(sm_handler), sm_http_config);
         services.push(Box::new(service::SecretsManagerServiceRouter::new(
@@ -1748,7 +1915,14 @@ fn build_services_with_runtime(
             apigatewayv2_skip_signature_validation = apigw_config.skip_signature_validation,
             "initializing API Gateway v2 service",
         );
-        let apigw_provider = Arc::new(RustackApiGatewayV2::new(apigw_config.clone())?);
+        let mut apigw = RustackApiGatewayV2::new(apigw_config.clone())?;
+        if let Some(ref cog) = cognito_provider {
+            apigw =
+                apigw
+                    .with_jwt_verifier(Arc::clone(cog)
+                        as Arc<dyn rustack_apigatewayv2_core::provider::JwtVerifier>);
+        }
+        let apigw_provider = Arc::new(apigw);
         providers.register_apigatewayv2(Arc::clone(&apigw_provider));
         let apigw_handler = RustackApiGatewayV2Handler::new(Arc::clone(&apigw_provider));
         let apigw_http_config = build_apigatewayv2_http_config(&apigw_config);
@@ -1836,7 +2010,33 @@ fn build_services_with_runtime(
         };
         #[cfg(not(unix))]
         let lambda_provider = RustackLambda::new(lambda_config.clone());
-        let lambda_provider = Arc::new(lambda_provider.with_code_fetcher(code_fetcher));
+        let lambda_dest_sink = Arc::new(stepfunctions_sdk_bridge::LocalLambdaAsyncDestSink {
+            #[cfg(feature = "sqs")]
+            sqs: sqs_provider_arc.clone(),
+            #[cfg(feature = "sns")]
+            sns: workers.sns.clone(),
+            #[cfg(feature = "events")]
+            events: workers.events.clone(),
+            lambda: std::sync::OnceLock::new(),
+        });
+        let mut lambda_provider = lambda_provider
+            .with_code_fetcher(code_fetcher)
+            .with_async_dest_sink(Arc::clone(&lambda_dest_sink)
+                as Arc<dyn rustack_lambda_core::provider::AsyncDestinationSink>);
+        #[cfg(feature = "logs")]
+        if let Some(ref logs_provider) = logs_provider_arc {
+            lambda_provider = lambda_provider.with_log_sink(Arc::new(
+                stepfunctions_sdk_bridge::LocalLambdaLogSink {
+                    logs: Arc::clone(logs_provider),
+                },
+            ));
+        }
+        let lambda_provider = Arc::new(lambda_provider);
+        let _ = lambda_dest_sink.lambda.set(Arc::clone(&lambda_provider));
+        #[cfg(feature = "sns")]
+        if let Some(ref publisher) = sns_publisher_handle {
+            publisher.attach_lambda(Arc::clone(&lambda_provider));
+        }
         #[cfg(feature = "events")]
         if let Some(ref delivery) = events_delivery_handle {
             delivery.attach_lambda(Arc::clone(&lambda_provider));
@@ -1853,6 +2053,8 @@ fn build_services_with_runtime(
             sqs_provider_arc.clone(),
             #[cfg(feature = "dynamodbstreams")]
             workers.dynamodb_streams.clone(),
+            #[cfg(feature = "kinesis")]
+            kinesis_provider_arc.clone(),
         );
         workers.lambda = Some(Arc::clone(&lambda_provider));
         let lambda_handler = RustackLambdaHandler::new(Arc::clone(&lambda_provider));
@@ -1874,12 +2076,35 @@ fn build_services_with_runtime(
             skip,
             build_credential_provider(),
         )?;
-        let workflow = WorkflowRuntime::new(
+        #[cfg(feature = "lambda")]
+        let aws_sdk_exec: Option<
+            Arc<dyn rustack_cli::stepfunctions_bridge::AwsSdkTaskExecutor>,
+        > = Some(Arc::new(
+            stepfunctions_sdk_bridge::LocalAwsSdkTaskExecutor {
+                #[cfg(feature = "dynamodb")]
+                dynamodb: workers.dynamodb.clone(),
+                #[cfg(feature = "sqs")]
+                sqs: workers.sqs.clone(),
+                #[cfg(feature = "sns")]
+                sns: workers.sns.clone(),
+                #[cfg(feature = "events")]
+                events: workers.events.clone(),
+                #[cfg(feature = "s3")]
+                s3: workers.s3.clone(),
+            },
+        ));
+        let workflow = WorkflowRuntime::new_with_aws_sdk(
             scope,
             settings::budgets(),
             #[cfg(feature = "lambda")]
             workers.lambda.clone(),
+            #[cfg(feature = "lambda")]
+            aws_sdk_exec,
         )?;
+        #[cfg(feature = "events")]
+        if let Some(ref delivery) = events_delivery_handle {
+            delivery.attach_stepfunctions(Arc::clone(&workflow.api));
+        }
         providers.register_workflows(workflow.archive);
         workers.workflows = Some(workflow.status);
         let http = StepFunctionsHttpService::new(workflow.api, config);

@@ -347,6 +347,9 @@ pub struct CreateEventSourceMappingInput {
     /// Function response types (e.g., `ReportBatchItemFailures`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_response_types: Option<Vec<String>>,
+    /// Event filtering criteria applied before invoking the target function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_criteria: Option<crate::types::FilterCriteria>,
 }
 
 /// Input for `UpdateEventSourceMapping`.
@@ -380,6 +383,9 @@ pub struct UpdateEventSourceMappingInput {
     /// Function response types (e.g., `ReportBatchItemFailures`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_response_types: Option<Vec<String>>,
+    /// Event filtering criteria applied before invoking the target function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_criteria: Option<crate::types::FilterCriteria>,
 }
 
 /// Input for `AddLayerVersionPermission`.

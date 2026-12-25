@@ -22,6 +22,8 @@ struct LambdaResponse {
     #[serde(default)]
     headers: HashMap<String, String>,
     #[serde(default)]
+    cookies: Vec<String>,
+    #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     is_base64_encoded: bool,
@@ -35,11 +37,20 @@ fn default_status() -> u16 {
 ///
 /// Constructs the event payload, sends it to the Lambda invoke endpoint,
 /// and transforms the response.
+#[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
 pub async fn handle_lambda_proxy(
     provider: &RustackApiGatewayV2,
     api_id: &str,
     stage_name: &str,
     route_key: &str,
+    method: &str,
+    path: &str,
+    raw_query: Option<&str>,
+    path_params: &HashMap<String, String>,
+    stage_variables: &HashMap<String, String>,
+    authorizer: Option<serde_json::Value>,
+    connection_id: Option<&str>,
+    event_type: Option<&str>,
     integration: &IntegrationRecord,
     headers: &http::HeaderMap,
     body: &[u8],
@@ -55,14 +66,18 @@ pub async fn handle_lambda_proxy(
         api_id,
         stage_name,
         route_key,
-        method: "GET",
-        path: "/",
+        method,
+        path,
+        raw_query,
         headers,
         body,
-        path_params: &HashMap::new(),
-        stage_variables: &HashMap::new(),
+        path_params,
+        stage_variables,
         account_id: &provider.config().account_id,
         region: &provider.config().default_region,
+        authorizer,
+        connection_id,
+        event_type,
     });
 
     let event_json = serde_json::to_vec(&event).map_err(|e| {
@@ -117,6 +132,9 @@ pub async fn handle_lambda_proxy(
     let mut builder = http::Response::builder().status(lambda_resp.status_code);
     for (k, v) in &lambda_resp.headers {
         builder = builder.header(k.as_str(), v.as_str());
+    }
+    for cookie in &lambda_resp.cookies {
+        builder = builder.header("set-cookie", cookie.as_str());
     }
 
     builder

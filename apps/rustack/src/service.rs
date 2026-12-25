@@ -1131,6 +1131,12 @@ mod apigatewayv2_router {
                     }
                 };
 
+                let raw_query = req.uri().query().map(str::to_owned);
+                let exec_path_with_query = match raw_query {
+                    Some(ref q) if !q.is_empty() => format!("{}?{q}", target.path),
+                    _ => target.path.clone(),
+                };
+
                 // Collect request body.
                 let body_bytes: Bytes = match rustack_core::http::collect_body(
                     req.into_body(),
@@ -1147,7 +1153,7 @@ mod apigatewayv2_router {
                     &target.api_id,
                     &target.stage_name,
                     &method,
-                    &target.path,
+                    &exec_path_with_query,
                     &headers,
                     &body_bytes,
                 )

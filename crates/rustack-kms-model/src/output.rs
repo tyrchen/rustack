@@ -296,7 +296,7 @@ pub struct ListAliasesResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ListGrantsResponse {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub grants: Vec<GrantListEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_marker: Option<String>,

@@ -260,6 +260,9 @@ pub struct ObjectMetadata {
     /// Whether a legal hold is in effect for this object.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_lock_legal_hold: Option<bool>,
+    /// Expiry timestamp of an active Glacier/Deep Archive `RestoreObject` copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_expiry: Option<DateTime<Utc>>,
 }
 
 // ---------------------------------------------------------------------------

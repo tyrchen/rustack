@@ -143,39 +143,63 @@ pub(crate) struct WorkflowRuntime {
     pub(crate) owner: WorkflowSupervisor,
 }
 impl WorkflowRuntime {
+    #[cfg(test)]
     pub(crate) fn new(
         scope: TenantScope,
         budgets: RuntimeBudgets,
         #[cfg(feature = "lambda")] provider: Option<Arc<RustackLambda>>,
     ) -> Result<Self> {
+        Self::new_with_aws_sdk(
+            scope,
+            budgets,
+            #[cfg(feature = "lambda")]
+            provider,
+            #[cfg(feature = "lambda")]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn new_with_aws_sdk(
+        scope: TenantScope,
+        budgets: RuntimeBudgets,
+        #[cfg(feature = "lambda")] provider: Option<Arc<RustackLambda>>,
+        #[cfg(feature = "lambda")] aws_sdk: Option<
+            Arc<dyn rustack_cli::stepfunctions_bridge::AwsSdkTaskExecutor>,
+        >,
+    ) -> Result<Self> {
         budgets.validate().context("validate workflow budgets")?;
         #[cfg(feature = "lambda")]
-        let (port, bridge) =
-            match provider.filter(|p| p.config().executor != ExecutorBackend::Disabled) {
-                Some(provider) => {
-                    let (port, owner) = StepFunctionsLambdaBridge::new(
-                        provider,
-                        scope.clone(),
-                        BridgeLimits::new(
-                            budgets.workflow_lambda_accepted_calls,
-                            Duration::from_secs(budgets.workflow_lambda_cleanup_seconds),
-                        )?,
-                    )?;
-                    (Some(port), Some(owner))
+        let (port, bridge, tasks) = {
+            let limits = BridgeLimits::new(
+                budgets.workflow_lambda_accepted_calls,
+                Duration::from_secs(budgets.workflow_lambda_cleanup_seconds),
+            )?;
+            if let Some(ref p) = provider
+                && p.config().executor != ExecutorBackend::Disabled
+            {
+                let (port, owner) =
+                    StepFunctionsLambdaBridge::new(Arc::clone(p), scope.clone(), limits)?;
+                if let Some(exec) = aws_sdk {
+                    port.attach_aws_sdk(exec);
                 }
-                None => (None, None),
-            };
+                (Some(port), Some(owner), TaskSupport::Lambda)
+            } else if let (Some(p), Some(exec)) = (provider, aws_sdk) {
+                let (port, owner) =
+                    StepFunctionsLambdaBridge::new_aws_sdk_only(p, scope.clone(), limits, exec)?;
+                (Some(port), Some(owner), TaskSupport::Lambda)
+            } else {
+                (None, None, TaskSupport::Disabled)
+            }
+        };
+        #[cfg(not(feature = "lambda"))]
+        let tasks = TaskSupport::Disabled;
         #[cfg(feature = "lambda")]
         let task_port = port
             .as_ref()
             .map(|port| port.clone() as Arc<dyn LambdaTaskPort>);
         #[cfg(not(feature = "lambda"))]
         let task_port = None;
-        let tasks = if task_port.is_some() {
-            TaskSupport::Lambda
-        } else {
-            TaskSupport::Disabled
-        };
         let mut runtime = ExecutionSupervisor::new_with_frames(
             RuntimeLimits::new(
                 budgets.workflow_open_executions,

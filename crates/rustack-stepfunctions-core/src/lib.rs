@@ -25,8 +25,8 @@ mod wait;
 pub use callback_parameters::{CallbackHistory, CallbackParameters};
 pub use choice::Predicate;
 pub use compiler::{
-    AslCompiler, CatchResult, Catcher, Compilation, CompileError, CompiledMachine, Diagnostic,
-    DiagnosticSeverity, FailureView, FunctionArn, Integration, Jitter, MapConcurrency,
+    AslCompiler, AwsSdkTarget, CatchResult, Catcher, Compilation, CompileError, CompiledMachine,
+    Diagnostic, DiagnosticSeverity, FailureView, FunctionArn, Integration, Jitter, MapConcurrency,
     RecoveryPolicy, Retrier, RetryTiming, StateId, StateSupport, StateView, TaskSupport,
     TaskTimeout, TenantScope, Transition,
 };

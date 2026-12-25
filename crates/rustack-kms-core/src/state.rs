@@ -12,6 +12,8 @@ use crate::key::KmsKey;
 pub struct GrantEntry {
     /// The grant ID.
     pub grant_id: String,
+    /// The opaque grant token returned by `CreateGrant`.
+    pub grant_token: String,
     /// The key ID the grant is for.
     pub key_id: String,
     /// The grantee principal.
@@ -161,6 +163,16 @@ impl KmsStore {
         } else {
             false
         }
+    }
+
+    /// Retire a grant by its opaque `grant_token`.
+    pub fn retire_grant_by_token(&self, grant_token: &str) -> bool {
+        let grant_id = self
+            .grants
+            .iter()
+            .find(|entry| entry.value().grant_token == grant_token)
+            .map(|entry| entry.key().clone());
+        grant_id.is_some_and(|gid| self.retire_grant(&gid))
     }
 
     /// Remove a grant entirely (revoke).

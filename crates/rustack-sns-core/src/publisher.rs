@@ -35,12 +35,12 @@ pub enum DeliveryError {
     Unsupported(String),
 }
 
-/// Application bridge to a real SQS provider.
+/// Application bridge to real SNS delivery targets (SQS, Lambda, HTTP/HTTPS webhooks).
 #[async_trait]
 pub trait SqsPublisher: Send + Sync + 'static {
-    /// Validate that the ARN can be delivered by this runtime.
+    /// Validate that the SQS ARN can be delivered by this runtime.
     fn validate(&self, queue_arn: &str) -> Result<(), DeliveryError>;
-    /// Deliver one message, preserving FIFO identity.
+    /// Deliver one message to SQS, preserving FIFO identity.
     async fn send_message(
         &self,
         queue_arn: &str,
@@ -48,6 +48,54 @@ pub trait SqsPublisher: Send + Sync + 'static {
         message_group_id: Option<&str>,
         message_deduplication_id: Option<&str>,
     ) -> Result<(), DeliveryError>;
+
+    /// Validate that a Lambda ARN can be delivered by this runtime.
+    fn validate_lambda(&self, _function_arn: &str) -> Result<(), DeliveryError> {
+        Err(DeliveryError::Unsupported(
+            "Lambda delivery is not enabled".into(),
+        ))
+    }
+
+    /// Invoke a Lambda target asynchronously with an AWS SNS event payload.
+    async fn invoke_lambda(
+        &self,
+        _function_arn: &str,
+        _event_json: &str,
+    ) -> Result<(), DeliveryError> {
+        Err(DeliveryError::Unsupported(
+            "Lambda delivery is not enabled".into(),
+        ))
+    }
+
+    /// Validate that an HTTP/HTTPS webhook URL can be delivered by this runtime.
+    fn validate_http(&self, url: &str) -> Result<(), DeliveryError> {
+        let valid_scheme = url.starts_with("http://") || url.starts_with("https://");
+        if !valid_scheme || url.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return Err(DeliveryError::Unsupported(format!(
+                "Invalid HTTP/HTTPS endpoint URL: {url}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether HTTP/HTTPS subscriptions should auto-confirm in this runtime.
+    fn auto_confirm_http(&self) -> bool {
+        false
+    }
+
+    /// POST an SNS notification payload to an HTTP/HTTPS webhook endpoint.
+    async fn post_http(
+        &self,
+        _url: &str,
+        _body: &str,
+        _message_id: &str,
+        _topic_arn: &str,
+        _subscription_arn: &str,
+    ) -> Result<(), DeliveryError> {
+        Err(DeliveryError::Unsupported(
+            "HTTP webhook delivery is not enabled".into(),
+        ))
+    }
 }
 
 /// Isolate each target's future without spawning detached work. After a panic
@@ -60,6 +108,43 @@ pub(crate) async fn send_guarded(
     dedup: Option<&str>,
 ) -> Result<(), DeliveryError> {
     let delivery = async { publisher.send_message(arn, body, group, dedup).await };
+    tokio::pin!(delivery);
+    poll_fn(|context| {
+        catch_unwind(AssertUnwindSafe(|| delivery.as_mut().poll(context)))
+            .unwrap_or(Poll::Ready(Err(DeliveryError::TargetPanicked)))
+    })
+    .await
+}
+
+/// Isolate a Lambda invocation target future against panics.
+pub(crate) async fn invoke_lambda_guarded(
+    publisher: &dyn SqsPublisher,
+    arn: &str,
+    event_json: &str,
+) -> Result<(), DeliveryError> {
+    let delivery = async { publisher.invoke_lambda(arn, event_json).await };
+    tokio::pin!(delivery);
+    poll_fn(|context| {
+        catch_unwind(AssertUnwindSafe(|| delivery.as_mut().poll(context)))
+            .unwrap_or(Poll::Ready(Err(DeliveryError::TargetPanicked)))
+    })
+    .await
+}
+
+/// Isolate an HTTP/HTTPS webhook POST target future against panics.
+pub(crate) async fn post_http_guarded(
+    publisher: &dyn SqsPublisher,
+    url: &str,
+    body: &str,
+    message_id: &str,
+    topic_arn: &str,
+    subscription_arn: &str,
+) -> Result<(), DeliveryError> {
+    let delivery = async {
+        publisher
+            .post_http(url, body, message_id, topic_arn, subscription_arn)
+            .await
+    };
     tokio::pin!(delivery);
     poll_fn(|context| {
         catch_unwind(AssertUnwindSafe(|| delivery.as_mut().poll(context)))

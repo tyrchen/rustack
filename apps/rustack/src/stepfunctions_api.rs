@@ -224,6 +224,58 @@ impl StepFunctionsApi {
     pub fn is_ready(&self) -> bool {
         !*self.admission.closing.borrow() && self.admission.diagnostic.borrow().is_none()
     }
+
+    /// Start an execution directly from an internal service bridge (e.g., EventBridge).
+    ///
+    /// # Errors
+    /// Returns any Step Functions admission, validation, or state machine error.
+    pub async fn start_execution_internal(
+        &self,
+        state_machine_arn: String,
+        input: Option<String>,
+    ) -> Result<String, StepFunctionsError> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if *self.admission.closing.borrow() {
+            return Err(error::error(Code::ServiceUnavailable));
+        }
+        let permit = self
+            .admission
+            .capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| error::error(Code::ThrottlingException))?;
+        let (reply, receiver) = oneshot::channel();
+        let payload_json = serde_json::json!({
+            "stateMachineArn": state_machine_arn,
+            "input": input,
+        });
+        let start_input: rustack_stepfunctions_model::input::StartExecutionInput =
+            serde_json::from_value(payload_json)
+                .map_err(|_| error::error(Code::InvalidExecutionInput))?;
+        let request = Request::StartExecution(Box::new(start_input));
+        self.admission
+            .sender
+            .try_send(Envelope {
+                request,
+                deadline,
+                reply,
+                permit,
+            })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => error::error(Code::ThrottlingException),
+                mpsc::error::TrySendError::Closed(_) => error::error(Code::ServiceUnavailable),
+            })?;
+        let reply = timeout_at(deadline, receiver)
+            .await
+            .map_err(|_| error::error(Code::RequestTimeoutException))?
+            .map_err(|_| error::error(Code::ServiceUnavailable))?;
+        let result = reply.result;
+        drop(reply.permit);
+        match result? {
+            Response::StartExecution(out) => Ok(out.execution_arn),
+            _ => Err(error::error(Code::ServiceUnavailable)),
+        }
+    }
 }
 #[async_trait]
 impl StepFunctionsHandler for StepFunctionsApi {

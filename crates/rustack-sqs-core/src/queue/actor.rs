@@ -266,6 +266,8 @@ pub struct QueueActor {
     created_at: u64,
     /// Last modified timestamp (epoch seconds).
     last_modified_at: u64,
+    /// FIFO `ReceiveRequestAttemptId` idempotency cache (`attempt_id -> (expiry_ms, messages)`).
+    fifo_receive_attempts: HashMap<String, (i64, Vec<Message>)>,
     /// Last purge timestamp.
     last_purge_at: Option<Instant>,
     /// Account ID (for sender ID).
@@ -332,6 +334,7 @@ impl QueueActor {
             tags,
             created_at,
             last_modified_at: created_at,
+            fifo_receive_attempts: HashMap::new(),
             last_purge_at: None,
             account_id,
             pending_long_polls: Vec::new(),
@@ -449,9 +452,14 @@ impl QueueActor {
                 receipt_handle,
                 reply,
             } => {
-                let should_fulfill_long_polls = self.handle_delete_message(&receipt_handle);
-                let _ = reply.send(Ok(()));
-                should_fulfill_long_polls
+                if is_valid_receipt_handle(&receipt_handle) {
+                    let should_fulfill_long_polls = self.handle_delete_message(&receipt_handle);
+                    let _ = reply.send(Ok(()));
+                    should_fulfill_long_polls
+                } else {
+                    let _ = reply.send(Err(SqsError::receipt_handle_is_invalid()));
+                    false
+                }
             }
             QueueCommand::ChangeVisibility {
                 receipt_handle,
@@ -467,9 +475,16 @@ impl QueueActor {
                 attribute_names,
                 reply,
             } => {
-                let mut counts = match &self.storage {
-                    QueueStorage::Standard(s) => s.counts(),
-                    QueueStorage::Fifo(s) => s.counts(),
+                let mut counts = match &mut self.storage {
+                    QueueStorage::Standard(s) => {
+                        s.return_expired_inflight();
+                        s.promote_delayed();
+                        s.counts()
+                    }
+                    QueueStorage::Fifo(s) => {
+                        s.return_expired_inflight();
+                        s.counts()
+                    }
                 };
                 counts.1 = counts
                     .1
@@ -566,7 +581,7 @@ impl QueueActor {
         message.dead_letter_queue_source_arn = Some(source_arn.to_owned());
         message.approximate_receive_count = 0;
         message.approximate_first_receive_timestamp = None;
-        message.available_at = Instant::now();
+        message.available_at = now_epoch_millis();
         message.delay_seconds = 0;
         match &mut self.storage {
             QueueStorage::Standard(storage) => storage.available.push_back(message),
@@ -686,10 +701,11 @@ impl QueueActor {
         let attr_md5 = md5_of_message_attributes(&input.message_attributes);
 
         let delay_seconds = input.delay_seconds.unwrap_or(self.attributes.delay_seconds);
+        let now_ms = now_epoch_millis();
         let available_at = if delay_seconds > 0 {
-            Instant::now() + Duration::from_secs(delay_seconds as u64)
+            now_ms.saturating_add((delay_seconds as u64).saturating_mul(1_000))
         } else {
-            Instant::now()
+            now_ms
         };
 
         let msg = QueueMessage {
@@ -798,7 +814,7 @@ impl QueueActor {
             sequence_number: None,
             message_group_id: Some(group_id),
             message_deduplication_id,
-            available_at: Instant::now(),
+            available_at: now_epoch_millis(),
             delay_seconds: 0,
         };
 
@@ -850,6 +866,23 @@ impl QueueActor {
             .visibility_timeout
             .unwrap_or(self.attributes.visibility_timeout);
 
+        // FIFO ReceiveRequestAttemptId deduplication: retrying with the same attempt ID
+        // within the visibility timeout returns the identical batch of messages.
+        if self.is_fifo
+            && let Some(ref attempt_id) = input.receive_request_attempt_id
+            && !attempt_id.is_empty()
+        {
+            let now_ms = rustack_core::clock::global().now_millis();
+            self.fifo_receive_attempts
+                .retain(|_, (expiry_ms, _)| *expiry_ms > now_ms);
+            if let Some((_, cached)) = self.fifo_receive_attempts.get(attempt_id) {
+                let _ = reply.send(Ok(ReceiveMessageOutput {
+                    messages: cached.clone(),
+                }));
+                return;
+            }
+        }
+
         let messages = self.try_receive(
             max_messages,
             visibility_timeout,
@@ -857,6 +890,18 @@ impl QueueActor {
             &input.message_system_attribute_names,
             &input.message_attribute_names,
         );
+
+        if self.is_fifo
+            && !messages.is_empty()
+            && visibility_timeout > 0
+            && let Some(attempt_id) = input.receive_request_attempt_id.filter(|s| !s.is_empty())
+        {
+            let expiry_ms = rustack_core::clock::global()
+                .now_millis()
+                .saturating_add(i64::from(visibility_timeout).saturating_mul(1_000));
+            self.fifo_receive_attempts
+                .insert(attempt_id, (expiry_ms, messages.clone()));
+        }
 
         if !messages.is_empty() || wait_time <= 0 {
             let _ = reply.send(Ok(ReceiveMessageOutput { messages }));
@@ -934,7 +979,26 @@ impl QueueActor {
             QueueStorage::Fifo(storage) => storage.delete_message(receipt_handle),
         }
     }
+}
 
+/// Validate syntactic format of receipt handles emitted by `generate_receipt_handle`
+/// (`base64("{message_id}:{epoch_ms}:{nonce}")`).
+fn is_valid_receipt_handle(receipt_handle: &str) -> bool {
+    use base64::Engine;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(receipt_handle) else {
+        return false;
+    };
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let mut parts = raw.split(':');
+    parts.next().is_some_and(|s| !s.is_empty())
+        && parts.next().is_some_and(|s| s.parse::<u64>().is_ok())
+        && parts.next().is_some_and(|s| !s.is_empty())
+        && parts.next().is_none()
+}
+
+impl QueueActor {
     /// Handle `ChangeMessageVisibility`.
     #[allow(clippy::cast_sign_loss)]
     fn handle_change_visibility(
@@ -956,8 +1020,8 @@ impl QueueActor {
                         ))
                     }
                 } else if let Some(ifm) = storage.in_flight.get_mut(receipt_handle) {
-                    ifm.visible_at =
-                        Instant::now() + Duration::from_secs(visibility_timeout as u64);
+                    ifm.visible_at = now_epoch_millis()
+                        .saturating_add((visibility_timeout as u64).saturating_mul(1_000));
                     Ok(false)
                 } else {
                     Err(SqsError::new(
@@ -967,10 +1031,11 @@ impl QueueActor {
                 }
             }
             QueueStorage::Fifo(storage) => {
+                let now_ms = now_epoch_millis();
                 let visible_at = if visibility_timeout == 0 {
-                    Instant::now() // Immediately visible
+                    now_ms // Immediately visible
                 } else {
-                    Instant::now() + Duration::from_secs(visibility_timeout as u64)
+                    now_ms.saturating_add((visibility_timeout as u64).saturating_mul(1_000))
                 };
                 if storage.change_visibility(receipt_handle, visible_at) {
                     Ok(visibility_timeout == 0)
@@ -1131,12 +1196,13 @@ fn try_receive_standard(
                 let receipt_handle = generate_receipt_handle(&msg.message_id);
                 let message = build_message(&msg, &receipt_handle, sys_attrs, msg_attrs);
 
+                let vis_ms = u64::try_from(vis_timeout.as_millis()).unwrap_or(u64::MAX);
                 storage.in_flight.insert(
                     receipt_handle,
                     InFlightMessage {
                         message: msg,
                         receipt_handle: message.receipt_handle.clone().unwrap_or_default(),
-                        visible_at: Instant::now() + vis_timeout,
+                        visible_at: now_epoch_millis().saturating_add(vis_ms),
                     },
                 );
 
@@ -1179,7 +1245,13 @@ fn try_receive_fifo(
         let receipt_handle = generate_receipt_handle(&msg.message_id);
         let message = build_message(&msg, &receipt_handle, sys_attrs, msg_attrs);
 
-        storage.mark_in_flight(receipt_handle, msg, group_id, Instant::now() + vis_timeout);
+        let vis_ms = u64::try_from(vis_timeout.as_millis()).unwrap_or(u64::MAX);
+        storage.mark_in_flight(
+            receipt_handle,
+            msg,
+            group_id,
+            now_epoch_millis().saturating_add(vis_ms),
+        );
 
         result.push(message);
     }

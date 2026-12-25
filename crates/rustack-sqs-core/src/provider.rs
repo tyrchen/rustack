@@ -50,6 +50,21 @@ use crate::{
 #[path = "redrive_tests.rs"]
 mod redrive_tests;
 
+/// Live state of an asynchronous DLQ message move task (`StartMessageMoveTask`).
+#[derive(Debug)]
+struct MoveTaskRecord {
+    task_handle: String,
+    source_arn: String,
+    destination_arn: Option<String>,
+    max_per_second: Option<i32>,
+    moved: Arc<std::sync::atomic::AtomicI64>,
+    to_move: i64,
+    status: Arc<parking_lot::RwLock<String>>,
+    failure_reason: Arc<parking_lot::RwLock<Option<String>>>,
+    started_timestamp: i64,
+    cancel: Arc<AtomicBool>,
+}
+
 /// Main SQS provider. Acts as the queue manager that owns all queue actors.
 #[derive(Debug)]
 pub struct RustackSqs {
@@ -58,6 +73,8 @@ pub struct RustackSqs {
     /// Mirrored SQS resource policies (`queue_name -> Policy JSON`) for lock-free
     /// synchronous IAM resource-policy resolution.
     queue_policies: Arc<DashMap<String, String>>,
+    /// Active and historical DLQ message move tasks keyed by `task_handle`.
+    move_tasks: Arc<DashMap<String, Arc<MoveTaskRecord>>>,
     /// Configuration.
     config: Arc<SqsConfig>,
     quiescing: AtomicBool,
@@ -110,9 +127,18 @@ impl RustackSqs {
         Self {
             queues: Arc::new(DashMap::new()),
             queue_policies: Arc::new(DashMap::new()),
+            move_tasks: Arc::new(DashMap::new()),
             config: Arc::new(config),
             quiescing: AtomicBool::new(false),
         }
+    }
+
+    /// Clear all in-memory queues, resource policies, and move tasks (used by
+    /// `/_rustack/admin/reset`).
+    pub fn reset(&self) {
+        self.queues.clear();
+        self.queue_policies.clear();
+        self.move_tasks.clear();
     }
 
     /// Synchronously look up the raw JSON `Policy` attribute for a queue by name
@@ -820,22 +846,161 @@ impl RustackSqs {
         Ok(RemovePermissionOutput {})
     }
 
-    // ---- Message Move Task Operations (stubs) ----
+    // ---- Message Move Task Operations ----
 
-    /// Handle `StartMessageMoveTask`.
-    #[allow(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "Keep the provider API lazy and awaitable like the async handler interface"
-    )]
+    /// Handle `StartMessageMoveTask` — asynchronously redrives messages from a
+    /// source DLQ back to `destination_arn` (or each message's recorded source queue).
+    #[allow(clippy::too_many_lines)]
     pub async fn start_message_move_task(
         &self,
-        _input: StartMessageMoveTaskInput,
+        input: StartMessageMoveTaskInput,
     ) -> Result<StartMessageMoveTaskOutput, SqsError> {
-        Err(SqsError::new(
-            rustack_sqs_model::error::SqsErrorCode::UnsupportedOperation,
-            "StartMessageMoveTask is not yet implemented.",
-        ))
+        let source_url = self.queue_url_for_arn(&input.source_arn)?;
+        let source_handle = self.get_queue(&source_url)?;
+        if let Some(ref dest_arn) = input.destination_arn {
+            let dest_url = self.queue_url_for_arn(dest_arn)?;
+            let _ = self.get_queue(&dest_url)?;
+        }
+
+        let attrs = source_handle
+            .get_attributes(vec!["ApproximateNumberOfMessages".to_owned()])
+            .await?;
+        let to_move = attrs
+            .get("ApproximateNumberOfMessages")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+
+        let task_handle = rustack_core::rng::global().next_uuid_v4();
+        let moved = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let status = Arc::new(parking_lot::RwLock::new("RUNNING".to_owned()));
+        let failure_reason = Arc::new(parking_lot::RwLock::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started_timestamp = rustack_core::clock::global().now_millis();
+
+        let record = Arc::new(MoveTaskRecord {
+            task_handle: task_handle.clone(),
+            source_arn: input.source_arn.clone(),
+            destination_arn: input.destination_arn.clone(),
+            max_per_second: input.max_number_of_messages_per_second,
+            moved: Arc::clone(&moved),
+            to_move,
+            status: Arc::clone(&status),
+            failure_reason: Arc::clone(&failure_reason),
+            started_timestamp,
+            cancel: Arc::clone(&cancel),
+        });
+        self.move_tasks.insert(task_handle.clone(), record);
+
+        let fallback_dest_url = if let Some(ref dest_arn) = input.destination_arn {
+            Some(self.queue_url_for_arn(dest_arn)?)
+        } else {
+            self.list_dead_letter_source_queues(ListDeadLetterSourceQueuesInput {
+                queue_url: source_url.clone(),
+                max_results: Some(1),
+                next_token: None,
+            })
+            .await
+            .ok()
+            .and_then(|out| out.queue_urls.into_iter().next())
+        };
+
+        let queues = Arc::clone(&self.queues);
+        let config = Arc::clone(&self.config);
+        let max_per_sec = input.max_number_of_messages_per_second;
+
+        tokio::spawn(async move {
+            let mut remaining_budget = to_move.max(1000);
+            while remaining_budget > 0 {
+                if cancel.load(Ordering::Acquire) {
+                    "CANCELLED".clone_into(&mut status.write());
+                    return;
+                }
+                let Ok(received) = source_handle
+                    .receive_message(ReceiveMessageInput {
+                        queue_url: source_url.clone(),
+                        max_number_of_messages: Some(10),
+                        wait_time_seconds: Some(0),
+                        message_system_attribute_names: vec!["All".to_owned()],
+                        message_attribute_names: vec!["All".to_owned()],
+                        ..Default::default()
+                    })
+                    .await
+                else {
+                    "FAILED".clone_into(&mut status.write());
+                    *failure_reason.write() = Some("failed to read from source queue".to_owned());
+                    return;
+                };
+                if received.messages.is_empty() {
+                    break;
+                }
+                for msg in received.messages {
+                    if cancel.load(Ordering::Acquire) {
+                        "CANCELLED".clone_into(&mut status.write());
+                        return;
+                    }
+                    let target_url = msg
+                        .attributes
+                        .get("DeadLetterQueueSourceArn")
+                        .and_then(|arn| arn.rsplit(':').next())
+                        .map(|name| queue_url(&config.host, config.port, &config.account_id, name))
+                        .or_else(|| fallback_dest_url.clone());
+                    let Some(dest_url) = target_url else {
+                        "FAILED".clone_into(&mut status.write());
+                        *failure_reason.write() =
+                            Some("cannot resolve destination queue for moved message".to_owned());
+                        return;
+                    };
+                    let Some(dest_name) = extract_queue_name(&dest_url) else {
+                        continue;
+                    };
+                    let Some(dest_handle) = queues.get(dest_name).map(|e| Arc::clone(e.value()))
+                    else {
+                        "FAILED".clone_into(&mut status.write());
+                        *failure_reason.write() =
+                            Some(format!("destination queue {dest_name} not found"));
+                        return;
+                    };
+                    let send_res = dest_handle
+                        .send_message(SendMessageInput {
+                            queue_url: dest_url,
+                            message_body: msg.body.unwrap_or_default(),
+                            message_attributes: msg.message_attributes,
+                            message_group_id: msg.attributes.get("MessageGroupId").cloned(),
+                            message_deduplication_id: msg
+                                .attributes
+                                .get("MessageDeduplicationId")
+                                .cloned(),
+                            ..Default::default()
+                        })
+                        .await;
+                    if let Err(err) = send_res {
+                        "FAILED".clone_into(&mut status.write());
+                        *failure_reason.write() = Some(err.to_string());
+                        return;
+                    }
+                    if let Some(rh) = msg.receipt_handle {
+                        let _ = source_handle.delete_message(rh).await;
+                    }
+                    moved.fetch_add(1, Ordering::Relaxed);
+                    remaining_budget -= 1;
+                    if let Some(rps) = max_per_sec
+                        && rps > 0
+                    {
+                        let delay_ms = (1_000 / u64::try_from(rps).unwrap_or(1)).max(1);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                }
+            }
+            if cancel.load(Ordering::Acquire) {
+                "CANCELLED".clone_into(&mut status.write());
+            } else {
+                "COMPLETED".clone_into(&mut status.write());
+            }
+        });
+
+        Ok(StartMessageMoveTaskOutput {
+            task_handle: Some(task_handle),
+        })
     }
 
     /// Handle `CancelMessageMoveTask`.
@@ -846,12 +1011,19 @@ impl RustackSqs {
     )]
     pub async fn cancel_message_move_task(
         &self,
-        _input: CancelMessageMoveTaskInput,
+        input: CancelMessageMoveTaskInput,
     ) -> Result<CancelMessageMoveTaskOutput, SqsError> {
-        Err(SqsError::new(
-            rustack_sqs_model::error::SqsErrorCode::UnsupportedOperation,
-            "CancelMessageMoveTask is not yet implemented.",
-        ))
+        let Some(rec) = self.move_tasks.get(&input.task_handle) else {
+            return Err(SqsError::new(
+                rustack_sqs_model::error::SqsErrorCode::ResourceNotFoundException,
+                format!("Message move task not found: {}", input.task_handle),
+            ));
+        };
+        rec.cancel.store(true, Ordering::Release);
+        "CANCELLED".clone_into(&mut rec.status.write());
+        Ok(CancelMessageMoveTaskOutput {
+            approximate_number_of_messages_moved: Some(rec.moved.load(Ordering::Relaxed)),
+        })
     }
 
     /// Handle `ListMessageMoveTasks`.
@@ -862,11 +1034,32 @@ impl RustackSqs {
     )]
     pub async fn list_message_move_tasks(
         &self,
-        _input: ListMessageMoveTasksInput,
+        input: ListMessageMoveTasksInput,
     ) -> Result<ListMessageMoveTasksOutput, SqsError> {
-        Ok(ListMessageMoveTasksOutput {
-            results: Vec::new(),
-        })
+        let max_results =
+            usize::try_from(input.max_results.unwrap_or(10).clamp(1, 10)).unwrap_or(10);
+        let mut results: Vec<rustack_sqs_model::types::ListMessageMoveTasksResultEntry> = self
+            .move_tasks
+            .iter()
+            .filter(|e| e.value().source_arn == input.source_arn)
+            .map(|e| {
+                let r = e.value();
+                rustack_sqs_model::types::ListMessageMoveTasksResultEntry {
+                    task_handle: Some(r.task_handle.clone()),
+                    source_arn: Some(r.source_arn.clone()),
+                    destination_arn: r.destination_arn.clone(),
+                    max_number_of_messages_per_second: r.max_per_second,
+                    approximate_number_of_messages_moved: Some(r.moved.load(Ordering::Relaxed)),
+                    approximate_number_of_messages_to_move: Some(r.to_move),
+                    failure_reason: r.failure_reason.read().clone(),
+                    status: Some(r.status.read().clone()),
+                    started_timestamp: Some(r.started_timestamp),
+                }
+            })
+            .collect();
+        results.sort_by_key(|a| std::cmp::Reverse(a.started_timestamp));
+        results.truncate(max_results);
+        Ok(ListMessageMoveTasksOutput { results })
     }
 }
 
@@ -947,4 +1140,148 @@ fn validate_batch_entries(ids: &[&str]) -> Result<(), SqsError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod v4_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_should_wake_delayed_and_expired_inflight_messages_on_sim_clock_advance() {
+        let clock = rustack_core::clock::global();
+        clock.reset();
+        let sqs = RustackSqs::new(SqsConfig::default());
+        let q = sqs
+            .create_queue(CreateQueueInput {
+                queue_name: "simclock-q".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .queue_url
+            .unwrap();
+
+        sqs.send_message(SendMessageInput {
+            queue_url: q.clone(),
+            message_body: "delayed-hello".to_owned(),
+            delay_seconds: Some(60),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let empty = sqs
+            .receive_message(ReceiveMessageInput {
+                queue_url: q.clone(),
+                visibility_timeout: Some(30),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(empty.messages.is_empty());
+
+        clock.advance_millis(61_000);
+        let first = sqs
+            .receive_message(ReceiveMessageInput {
+                queue_url: q.clone(),
+                visibility_timeout: Some(30),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.messages.len(), 1);
+        assert_eq!(first.messages[0].body.as_deref(), Some("delayed-hello"));
+
+        let hidden = sqs
+            .receive_message(ReceiveMessageInput {
+                queue_url: q.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(hidden.messages.is_empty());
+
+        clock.advance_millis(31_000);
+        let redelivered = sqs
+            .receive_message(ReceiveMessageInput {
+                queue_url: q.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(redelivered.messages.len(), 1);
+        assert_eq!(
+            redelivered.messages[0].body.as_deref(),
+            Some("delayed-hello")
+        );
+
+        sqs.shutdown_all().await;
+        clock.reset();
+    }
+
+    #[tokio::test]
+    async fn test_should_move_dlq_messages_back_to_source_queue_via_message_move_task() {
+        let sqs = RustackSqs::new(SqsConfig::default());
+        let src_url = sqs
+            .create_queue(CreateQueueInput {
+                queue_name: "orders".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .queue_url
+            .unwrap();
+        let dlq_url = sqs
+            .create_queue(CreateQueueInput {
+                queue_name: "orders-dlq".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .queue_url
+            .unwrap();
+        for i in 0..3 {
+            sqs.send_message(SendMessageInput {
+                queue_url: dlq_url.clone(),
+                message_body: format!("failed-order-{i}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        let started = sqs
+            .start_message_move_task(StartMessageMoveTaskInput {
+                source_arn: "arn:aws:sqs:us-east-1:000000000000:orders-dlq".to_owned(),
+                destination_arn: Some("arn:aws:sqs:us-east-1:000000000000:orders".to_owned()),
+                max_number_of_messages_per_second: None,
+            })
+            .await
+            .unwrap();
+        assert!(started.task_handle.is_some());
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let listed = sqs
+            .list_message_move_tasks(ListMessageMoveTasksInput {
+                source_arn: "arn:aws:sqs:us-east-1:000000000000:orders-dlq".to_owned(),
+                max_results: Some(5),
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.results.len(), 1);
+        assert_eq!(listed.results[0].status.as_deref(), Some("COMPLETED"));
+        assert_eq!(
+            listed.results[0].approximate_number_of_messages_moved,
+            Some(3)
+        );
+
+        let received = sqs
+            .receive_message(ReceiveMessageInput {
+                queue_url: src_url,
+                max_number_of_messages: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(received.messages.len(), 3);
+        sqs.shutdown_all().await;
+    }
 }

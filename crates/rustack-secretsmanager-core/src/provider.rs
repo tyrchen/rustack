@@ -52,10 +52,22 @@ const MAX_LIST_MAX_RESULTS: i32 = 100;
 const DEFAULT_RECOVERY_WINDOW_DAYS: i64 = 30;
 
 /// The Secrets Manager provider.
+/// Application-owned KMS crypto port used to encrypt/decrypt Secrets Manager
+/// values at rest without creating a core-to-core dependency on `rustack-kms-core`.
+pub trait SecretsKmsCrypto: Send + Sync + std::fmt::Debug + 'static {
+    /// Encrypt secret bytes with an optional KMS key ID, returning a base64 ciphertext.
+    fn encrypt(&self, key_id: Option<&str>, plaintext: &[u8]) -> Result<String, String>;
+    /// Decrypt a base64 KMS ciphertext back to raw plaintext bytes.
+    fn decrypt(&self, ciphertext_b64: &str) -> Result<Vec<u8>, String>;
+}
+
+const KMS_ENVELOPE_PREFIX: &str = "kms-enc:";
+
 #[derive(Debug)]
 pub struct RustackSecretsManager {
     config: SecretsManagerConfig,
     store: SecretStore,
+    kms_crypto: Option<std::sync::Arc<dyn SecretsKmsCrypto>>,
 }
 
 impl RustackSecretsManager {
@@ -65,7 +77,61 @@ impl RustackSecretsManager {
         Self {
             config,
             store: SecretStore::new(),
+            kms_crypto: None,
         }
+    }
+
+    /// Attach a KMS crypto port so secrets are envelope-encrypted with real KMS keys.
+    #[must_use]
+    pub fn with_kms_crypto(mut self, crypto: std::sync::Arc<dyn SecretsKmsCrypto>) -> Self {
+        self.kms_crypto = Some(crypto);
+        self
+    }
+
+    fn seal_string(
+        &self,
+        kms_key_id: Option<&str>,
+        value: Option<String>,
+    ) -> Result<Option<String>, SecretsManagerError> {
+        let Some(plain) = value else {
+            return Ok(None);
+        };
+        let Some(ref crypto) = self.kms_crypto else {
+            return Ok(Some(plain));
+        };
+        let ct = crypto
+            .encrypt(kms_key_id, plain.as_bytes())
+            .map_err(|err| {
+                SecretsManagerError::with_message(
+                    SecretsManagerErrorCode::EncryptionFailure,
+                    format!("KMS encryption failed: {err}"),
+                )
+            })?;
+        Ok(Some(format!("{KMS_ENVELOPE_PREFIX}{ct}")))
+    }
+
+    fn unseal_string(&self, value: Option<String>) -> Result<Option<String>, SecretsManagerError> {
+        let Some(stored) = value else {
+            return Ok(None);
+        };
+        let Some(ct) = stored.strip_prefix(KMS_ENVELOPE_PREFIX) else {
+            return Ok(Some(stored));
+        };
+        let Some(ref crypto) = self.kms_crypto else {
+            return Ok(Some(stored));
+        };
+        let bytes = crypto.decrypt(ct).map_err(|err| {
+            SecretsManagerError::with_message(
+                SecretsManagerErrorCode::DecryptionFailure,
+                format!("KMS decryption failed: {err}"),
+            )
+        })?;
+        String::from_utf8(bytes).map(Some).map_err(|err| {
+            SecretsManagerError::with_message(
+                SecretsManagerErrorCode::DecryptionFailure,
+                format!("Decrypted secret is not valid UTF-8: {err}"),
+            )
+        })
     }
 
     // =========================================================================
@@ -139,10 +205,12 @@ impl RustackSecretsManager {
             let vid = input
                 .client_request_token
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let sealed_string =
+                self.seal_string(record.kms_key_id.as_deref(), input.secret_string)?;
 
             record.add_version(
                 vid.clone(),
-                input.secret_string,
+                sealed_string,
                 input.secret_binary.map(|b| b.to_vec()),
                 vec![AWSCURRENT.to_owned()],
                 now,
@@ -192,11 +260,12 @@ impl RustackSecretsManager {
             input.version_stage.as_ref(),
         )?;
 
+        let plain_string = self.unseal_string(version.secret_string.clone())?;
         let response = GetSecretValueResponse {
             arn: Some(record.arn.clone()),
             name: Some(record.name.clone()),
             version_id: Some(version.version_id.clone()),
-            secret_string: version.secret_string.clone(),
+            secret_string: plain_string,
             secret_binary: version
                 .secret_binary
                 .as_ref()
@@ -254,11 +323,31 @@ impl RustackSecretsManager {
             input.version_stages
         };
 
+        // Check ClientRequestToken idempotency against unsealed plaintext before
+        // re-sealing (fresh KMS ciphertexts have distinct random nonces).
+        if let Some(existing) = record.versions.get(&version_id) {
+            let existing_plain = self.unseal_string(existing.secret_string.clone())?;
+            let incoming_binary = input.secret_binary.as_ref().map(|b| b.to_vec());
+            if existing_plain == input.secret_string && existing.secret_binary == incoming_binary {
+                return Ok(PutSecretValueResponse {
+                    arn: Some(record.arn.clone()),
+                    name: Some(record.name.clone()),
+                    version_id: Some(version_id),
+                    version_stages: existing.version_stages.clone(),
+                });
+            }
+            return Err(SecretsManagerError::with_message(
+                SecretsManagerErrorCode::ResourceExistsException,
+                "A resource with the ID you requested already exists.",
+            ));
+        }
+
         let now = Utc::now();
+        let sealed_string = self.seal_string(record.kms_key_id.as_deref(), input.secret_string)?;
 
         record.add_version(
             version_id.clone(),
-            input.secret_string,
+            sealed_string,
             input.secret_binary.map(|b| b.to_vec()),
             stages.clone(),
             now,
@@ -1055,11 +1144,13 @@ impl RustackSecretsManager {
             )
         })?;
 
+        let secret_string = self.unseal_string(version.secret_string.clone())?;
+
         Ok(SecretValueEntry {
             arn: Some(record.arn.clone()),
             name: Some(record.name.clone()),
             version_id: Some(version.version_id.clone()),
-            secret_string: version.secret_string.clone(),
+            secret_string,
             secret_binary: version
                 .secret_binary
                 .as_ref()
