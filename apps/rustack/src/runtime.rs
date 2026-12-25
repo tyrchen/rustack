@@ -146,6 +146,10 @@ pub(crate) struct RuntimeWorkers {
     pub(crate) docker: Option<rustack_lambda_core::docker::DockerRuntimeStatus>,
     #[cfg(feature = "sqs")]
     pub(crate) sqs: Option<Arc<rustack_sqs_core::provider::RustackSqs>>,
+    #[cfg(feature = "iam")]
+    pub(crate) iam: Option<Arc<rustack_iam_core::provider::RustackIam>>,
+    #[cfg(feature = "sts")]
+    pub(crate) sts: Option<Arc<rustack_sts_core::provider::RustackSts>>,
     pub(crate) hot_snapshots: tokio::sync::Mutex<BTreeMap<String, HotSnapshotEntry>>,
 }
 

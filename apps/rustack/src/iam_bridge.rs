@@ -1,0 +1,178 @@
+//! Live bridge connecting [`rustack_core::iam_eval::IamEvaluator`] to
+//! `rustack-sts-core` (temporary credentials & session expiration),
+//! `rustack-iam-core` (users, roles, groups, managed/inline policies),
+//! and `rustack-s3-core` (live S3 bucket resource policies).
+
+use std::sync::Arc;
+
+use rustack_core::iam_eval::{LivePolicyResolution, LivePolicyResolver, PolicyDocument};
+#[cfg(feature = "iam")]
+use rustack_iam_core::{provider::RustackIam, store::IamStore};
+#[cfg(feature = "s3")]
+use rustack_s3_core::provider::RustackS3;
+#[cfg(feature = "sts")]
+use rustack_sts_core::{identity::CallerIdentity, provider::RustackSts};
+
+/// Live resolver reading STS sessions, IAM policies, and S3 bucket policies.
+#[derive(Debug, Default)]
+pub(crate) struct LiveAwsPolicyResolver {
+    #[cfg(feature = "iam")]
+    pub(crate) iam: Option<Arc<RustackIam>>,
+    #[cfg(feature = "sts")]
+    pub(crate) sts: Option<Arc<RustackSts>>,
+    #[cfg(feature = "s3")]
+    pub(crate) s3: Option<Arc<RustackS3>>,
+}
+
+impl LivePolicyResolver for LiveAwsPolicyResolver {
+    fn resolve(
+        &self,
+        principal: &str,
+        session_token: Option<&str>,
+        resource: &str,
+        now_secs: i64,
+    ) -> LivePolicyResolution {
+        let mut out = LivePolicyResolution::default();
+
+        // 1. Resolve STS credentials / temporary session expiration & inline session policy.
+        #[cfg(feature = "sts")]
+        let mut resolved_role: Option<String> = None;
+        #[cfg(feature = "sts")]
+        let mut resolved_user: Option<String> = None;
+
+        #[cfg(feature = "sts")]
+        if let Some(ref sts) = self.sts {
+            if let Some(cred) = sts.state().credentials.get(principal) {
+                if cred.expiration.is_some_and(|exp| exp <= now_secs) {
+                    out.session_expired = true;
+                    return out;
+                }
+                match &cred.identity {
+                    CallerIdentity::AssumedRole { role_name, .. } => {
+                        resolved_role = Some(role_name.clone());
+                    }
+                    CallerIdentity::User { user_name, .. } => {
+                        resolved_user = Some(user_name.clone());
+                    }
+                    CallerIdentity::Root { .. } | CallerIdentity::FederatedUser { .. } => {}
+                }
+            }
+            if let Some(tok) = session_token
+                && let Some(sess) = sts.state().sessions.get(tok)
+            {
+                let expires_at = sess
+                    .created_at
+                    .saturating_add(i64::from(sess.duration_seconds));
+                if expires_at <= now_secs {
+                    out.session_expired = true;
+                    return out;
+                }
+                if let Some(ref policy_json) = sess.policy
+                    && let Ok(doc) = serde_json::from_str::<PolicyDocument>(policy_json)
+                {
+                    out.identity_policies.push(doc);
+                }
+            }
+        }
+
+        // 2. Resolve IAM identity policies for resolved role/user or access key.
+        #[cfg(feature = "iam")]
+        if let Some(ref iam) = self.iam {
+            let store = iam.store();
+            #[cfg(feature = "sts")]
+            if let Some(ref role_name) = resolved_role {
+                collect_role_policies(store, role_name, &mut out.identity_policies);
+            }
+            #[cfg(feature = "sts")]
+            let user_from_sts = resolved_user;
+            #[cfg(not(feature = "sts"))]
+            let user_from_sts: Option<String> = None;
+
+            let user_name = user_from_sts.or_else(|| {
+                store
+                    .access_keys
+                    .get(principal)
+                    .map(|k| k.user_name.clone())
+            });
+            if let Some(user_name) = user_name {
+                collect_user_policies(store, &user_name, &mut out.identity_policies);
+            }
+        }
+
+        // 3. Resolve live S3 bucket resource policy when targeting an S3 ARN.
+        #[cfg(feature = "s3")]
+        if let Some(ref s3) = self.s3
+            && let Some(rest) = resource.strip_prefix("arn:aws:s3:::")
+        {
+            let bucket_name = rest.split('/').next().unwrap_or("");
+            if !bucket_name.is_empty()
+                && bucket_name != "*"
+                && let Ok(bucket) = s3.state().get_bucket(bucket_name)
+                && let Some(ref raw_policy) = *bucket.policy.read()
+                && let Ok(doc) = serde_json::from_str::<PolicyDocument>(raw_policy)
+            {
+                out.resource_policies.push(doc);
+            }
+        }
+
+        #[cfg(not(any(feature = "iam", feature = "sts", feature = "s3")))]
+        let _ = (principal, session_token, resource, now_secs);
+
+        out
+    }
+}
+
+#[cfg(feature = "iam")]
+fn push_managed_policy(store: &IamStore, arn: &str, out: &mut Vec<PolicyDocument>) {
+    if let Some(managed) = store.policies.get(arn)
+        && let Some(ver) = managed
+            .versions
+            .iter()
+            .find(|v| v.version_id == managed.default_version_id)
+        && let Ok(doc) = serde_json::from_str::<PolicyDocument>(&ver.document)
+    {
+        out.push(doc);
+    }
+}
+
+#[cfg(feature = "iam")]
+fn collect_role_policies(store: &IamStore, role_name: &str, out: &mut Vec<PolicyDocument>) {
+    let Some(role) = store.roles.get(role_name) else {
+        return;
+    };
+    for arn in &role.attached_policies {
+        push_managed_policy(store, arn, out);
+    }
+    for raw in role.inline_policies.values() {
+        if let Ok(doc) = serde_json::from_str::<PolicyDocument>(raw) {
+            out.push(doc);
+        }
+    }
+}
+
+#[cfg(feature = "iam")]
+fn collect_user_policies(store: &IamStore, user_name: &str, out: &mut Vec<PolicyDocument>) {
+    let Some(user) = store.users.get(user_name) else {
+        return;
+    };
+    for arn in &user.attached_policies {
+        push_managed_policy(store, arn, out);
+    }
+    for raw in user.inline_policies.values() {
+        if let Ok(doc) = serde_json::from_str::<PolicyDocument>(raw) {
+            out.push(doc);
+        }
+    }
+    for group_name in &user.groups {
+        if let Some(group) = store.groups.get(group_name) {
+            for arn in &group.attached_policies {
+                push_managed_policy(store, arn, out);
+            }
+            for raw in group.inline_policies.values() {
+                if let Ok(doc) = serde_json::from_str::<PolicyDocument>(raw) {
+                    out.push(doc);
+                }
+            }
+        }
+    }
+}

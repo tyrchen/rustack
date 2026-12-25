@@ -456,6 +456,14 @@ impl SortKeyCondition {
 // StoredItem
 // ---------------------------------------------------------------------------
 
+/// Previous revision retained only while eventual-consistency lag simulation
+/// is enabled (`rustack_core::physics::global_eventual_consistency_ms() > 0`).
+#[derive(Debug, Clone)]
+struct PreviousRevision {
+    written_at_ms: i64,
+    previous_attributes: Option<HashMap<String, AttributeValue>>,
+}
+
 /// An item stored in the table, containing all attributes and its cached
 /// DynamoDB byte size so reads, pagination, and deletes avoid recomputation.
 #[derive(Debug, Clone)]
@@ -464,6 +472,8 @@ struct StoredItem {
     attributes: HashMap<String, AttributeValue>,
     /// Precomputed DynamoDB item size in bytes.
     size_bytes: u64,
+    /// Optional previous revision for simulating AWS eventual consistency lag.
+    previous: Option<Box<PreviousRevision>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -580,17 +590,37 @@ impl TableStorage {
         item: HashMap<String, AttributeValue>,
         new_size: u64,
     ) -> Option<HashMap<String, AttributeValue>> {
+        self.put_prepared_with_lag(primary_key, item, new_size, 0)
+    }
+
+    /// Commit an item with optional eventual-consistency revision tracking (`lag_ms > 0`).
+    pub(crate) fn put_prepared_with_lag(
+        &self,
+        primary_key: PrimaryKey,
+        item: HashMap<String, AttributeValue>,
+        new_size: u64,
+        lag_ms: u64,
+    ) -> Option<HashMap<String, AttributeValue>> {
         let sort_key = primary_key
             .sort_key
             .unwrap_or(SortableAttributeValue::Sentinel);
 
-        let stored = StoredItem {
-            attributes: item,
-            size_bytes: new_size,
-        };
-
         let old_item = {
             let mut partition = self.data.entry(primary_key.partition_key).or_default();
+            let previous = if lag_ms > 0 {
+                let prev_attrs = partition.get(&sort_key).map(|cur| cur.attributes.clone());
+                Some(Box::new(PreviousRevision {
+                    written_at_ms: rustack_core::clock::global().now_millis(),
+                    previous_attributes: prev_attrs,
+                }))
+            } else {
+                None
+            };
+            let stored = StoredItem {
+                attributes: item,
+                size_bytes: new_size,
+                previous,
+            };
             partition.insert(sort_key, stored)
         };
 
@@ -622,6 +652,41 @@ impl TableStorage {
         self.data
             .get(&key.partition_key)
             .and_then(|partition| partition.get(sort_key).map(|item| item.attributes.clone()))
+    }
+
+    /// Retrieves an item honoring DynamoDB eventual consistency lag when
+    /// `consistent_read` is `false` and `lag_ms > 0`.
+    ///
+    /// Returns `(item, stale_read_served)`.
+    #[must_use]
+    pub fn get_item_with_lag(
+        &self,
+        key: &PrimaryKey,
+        consistent_read: bool,
+        lag_ms: u64,
+        now_ms: i64,
+    ) -> (Option<HashMap<String, AttributeValue>>, bool) {
+        let sort_key = key
+            .sort_key
+            .as_ref()
+            .map_or(&SortableAttributeValue::Sentinel, |sk| sk);
+
+        let Some(partition) = self.data.get(&key.partition_key) else {
+            return (None, false);
+        };
+        let Some(item) = partition.get(sort_key) else {
+            return (None, false);
+        };
+        if !consistent_read
+            && lag_ms > 0
+            && let Some(ref prev) = item.previous
+        {
+            let elapsed = now_ms.saturating_sub(prev.written_at_ms);
+            if elapsed >= 0 && u64::try_from(elapsed).unwrap_or(u64::MAX) < lag_ms {
+                return (prev.previous_attributes.clone(), true);
+            }
+        }
+        (Some(item.attributes.clone()), false)
     }
 
     /// Deletes an item by its primary key.

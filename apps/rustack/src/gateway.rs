@@ -28,11 +28,12 @@ use rustack_core::{
     faults::{FaultAction, FaultContext, FaultRegistry},
     finops::{FinOpsSample, FinOpsTracker},
     http::{BodyBudget, BudgetedBody},
-    iam_eval::{IamDecision, IamEvaluator},
+    iam_eval::{IamDecision, IamEvalContext, IamEvaluator},
     metrics::GatewayMetrics,
     physics::{PhysicsDecision, PhysicsEngine},
     recorder::{RecordedRequest, RequestRecorder},
     settings::RuntimeBudgets,
+    telemetry::RequestTelemetry,
 };
 #[cfg(feature = "lambda")]
 use rustack_lambda_core::docker::{GatewayInstanceId, GatewayReply};
@@ -326,6 +327,8 @@ struct RequestMeta {
     recorder: Option<(Box<str>, Box<str>)>,
     content_length: u64,
     principal: Option<Box<str>>,
+    session_token: Option<Box<str>>,
+    region: Option<Box<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -420,6 +423,7 @@ impl Service<http::Request<Incoming>> for GatewayService {
                     Some("error"),
                     None,
                     0,
+                    None,
                 );
             }
             return Box::pin(async move {
@@ -455,10 +459,11 @@ impl Service<http::Request<Incoming>> for GatewayService {
             } else {
                 immediate_future
             };
-            let response =
+            let mut response =
                 await_service_response(service_future, owns_deadline, request_seconds).await;
             control.metrics.dec_active();
             if let Some(ref m) = meta {
+                let telemetry = response.extensions_mut().remove::<RequestTelemetry>();
                 let bytes_out = response
                     .headers()
                     .get(CONTENT_LENGTH)
@@ -475,6 +480,7 @@ impl Service<http::Request<Incoming>> for GatewayService {
                     fault_label,
                     phys_tag,
                     bytes_out,
+                    telemetry.as_ref(),
                 );
             }
             Ok(wrap_response_body(response, &budget, modifier, permit))
@@ -492,7 +498,15 @@ impl GatewayService {
             let principal = meta.principal.as_deref().unwrap_or("anonymous");
             let action = format!("{}:{}", meta.service, meta.operation);
             let arn = build_resource_arn(meta);
-            if self.control.iam.evaluate(principal, &action, &arn) == IamDecision::Deny {
+            let ctx = IamEvalContext {
+                principal,
+                session_token: meta.session_token.as_deref(),
+                action: &action,
+                resource: &arn,
+                source_ip: None,
+                region: meta.region.as_deref(),
+            };
+            if self.control.iam.evaluate_context(&ctx) == IamDecision::Deny {
                 let code = if meta.service == "s3" {
                     "AccessDenied"
                 } else {
@@ -518,6 +532,7 @@ impl GatewayService {
                     None,
                     Some("iam_deny"),
                     0,
+                    None,
                 );
                 return Some(resp);
             }
@@ -528,30 +543,41 @@ impl GatewayService {
     fn evaluate_middleware(&self, meta: &RequestMeta) -> (u64, Option<FaultAction>) {
         let mut delay_us = 0u64;
         if self.control.physics.is_active() {
-            let bucket_key = meta.resource.as_deref().unwrap_or(meta.operation.as_ref());
-            match self.control.physics.evaluate(
-                meta.service,
-                &meta.operation,
-                bucket_key,
-                meta.is_write,
-                1.0,
-                rustack_core::clock::global().now_millis(),
-            ) {
-                PhysicsDecision::Allow { delay_us: d } => delay_us = d,
-                PhysicsDecision::Throttle {
-                    code,
-                    status,
-                    message,
-                } => {
-                    return (
-                        0,
-                        Some(FaultAction::Error {
-                            code: code.to_owned(),
-                            message: Some(message),
-                            status_code: Some(status),
-                            cancellation_reason: None,
-                        }),
-                    );
+            if meta.service == "dynamodb" {
+                delay_us = self.control.physics.sample_service_latency("dynamodb");
+            } else {
+                let bucket_key = match (&meta.resource, &meta.key) {
+                    (Some(b), Some(k)) => {
+                        let prefix = k.split('/').next().unwrap_or("");
+                        Cow::Owned(format!("{b}/{prefix}"))
+                    }
+                    (Some(b), None) => Cow::Borrowed(b.as_ref()),
+                    _ => Cow::Borrowed(meta.operation.as_ref()),
+                };
+                match self.control.physics.evaluate(
+                    meta.service,
+                    &meta.operation,
+                    bucket_key.as_ref(),
+                    meta.is_write,
+                    1.0,
+                    rustack_core::clock::global().now_millis(),
+                ) {
+                    PhysicsDecision::Allow { delay_us: d } => delay_us = d,
+                    PhysicsDecision::Throttle {
+                        code,
+                        status,
+                        message,
+                    } => {
+                        return (
+                            0,
+                            Some(FaultAction::Error {
+                                code: code.to_owned(),
+                                message: Some(message),
+                                status_code: Some(status),
+                                cancellation_reason: None,
+                            }),
+                        );
+                    }
                 }
             }
         }
@@ -606,6 +632,7 @@ fn record_observation(
     fault: Option<&'static str>,
     physics: Option<&'static str>,
     bytes_out: u64,
+    telemetry: Option<&RequestTelemetry>,
 ) {
     let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let is_throttled = throttled || status == 429 || (meta.service == "s3" && status == 503);
@@ -625,10 +652,15 @@ fn record_observation(
             control.metrics.add_s3_bytes_out(bytes_out);
         }
     }
+    let effective_resource = telemetry
+        .and_then(|t| t.resource.as_deref())
+        .or(meta.resource.as_deref());
     control.finops.record(&FinOpsSample {
         service: meta.service,
         operation: &meta.operation,
-        resource: meta.resource.as_deref(),
+        resource: effective_resource,
+        rcu: telemetry.map_or(0.0, |t| t.exact_rcu),
+        wcu: telemetry.map_or(0.0, |t| t.exact_wcu),
         bytes_in: meta.content_length,
         bytes_out,
         ..FinOpsSample::default()
@@ -645,7 +677,7 @@ fn record_observation(
             path,
             service: meta.service.to_owned(),
             operation: meta.operation.to_string(),
-            resource: meta.resource.as_deref().map(str::to_owned),
+            resource: effective_resource.map(str::to_owned),
             status,
             latency_us,
             fault: fault.map(str::to_owned),
@@ -700,8 +732,22 @@ fn extract_request_meta(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     let iam_active = control.iam.is_active();
-    let need_key = iam_active || control.faults.has_active_rules();
+    let need_key = iam_active || control.faults.has_active_rules() || control.physics.is_active();
     let principal = iam_active.then(|| extract_principal(req));
+    let session_token = if iam_active {
+        req.headers()
+            .get("x-amz-security-token")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(Box::from)
+    } else {
+        None
+    };
+    let region = if iam_active {
+        extract_sigv4_region(req)
+    } else {
+        None
+    };
     let recorder = control.recorder.is_enabled().then(|| {
         (
             Box::from(req.method().as_str()),
@@ -734,6 +780,8 @@ fn extract_request_meta(
             recorder,
             content_length,
             principal,
+            session_token,
+            region,
         };
     }
 
@@ -767,7 +815,19 @@ fn extract_request_meta(
         recorder,
         content_length,
         principal,
+        session_token,
+        region,
     }
+}
+
+fn extract_sigv4_region(req: &http::Request<Incoming>) -> Option<Box<str>> {
+    req.headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|auth| auth.split("Credential=").nth(1))
+        .and_then(|rest| rest.split('/').nth(2))
+        .filter(|s| !s.is_empty())
+        .map(Box::from)
 }
 
 fn extract_principal(req: &http::Request<Incoming>) -> Box<str> {

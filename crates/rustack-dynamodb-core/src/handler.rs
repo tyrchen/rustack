@@ -3,17 +3,25 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use bytes::Bytes;
+use rustack_core::telemetry::RequestTelemetry;
 use rustack_dynamodb_http::{
     body::DynamoDBResponseBody, dispatch::DynamoDBHandler, response::json_response,
 };
 use rustack_dynamodb_model::{
     error::DynamoDBError,
-    input::{CreateTableInput, DescribeTableInput},
+    input::{
+        BatchGetItemInput, BatchWriteItemInput, CreateTableInput, DeleteItemInput,
+        DescribeTableInput, GetItemInput, PutItemInput, QueryInput, ScanInput, UpdateItemInput,
+    },
     operations::DynamoDBOperation,
 };
 use tokio::task::spawn_blocking;
 
-use crate::provider::RustackDynamoDB;
+use crate::{
+    capacity::{read_units, write_units},
+    provider::RustackDynamoDB,
+    storage::calculate_item_size,
+};
 
 /// Handler that bridges the HTTP layer to the DynamoDB provider.
 #[derive(Debug)]
@@ -128,44 +136,183 @@ fn dispatch(
             serialize(&output, &request_id)
         }
         DynamoDBOperation::PutItem => {
-            let input = deserialize(body)?;
+            let input: PutItemInput = deserialize(body)?;
+            let table_name = input.table_name.clone();
+            let item_bytes = calculate_item_size(&input.item);
             let output = provider.handle_put_item(input)?;
-            serialize(&output, &request_id)
+            let wcu = output
+                .consumed_capacity
+                .as_ref()
+                .and_then(|c| c.capacity_units)
+                .unwrap_or_else(|| write_units(item_bytes));
+            serialize_with_telemetry(
+                &output,
+                &request_id,
+                RequestTelemetry::dynamodb(table_name, None, 0.0, wcu, false),
+            )
         }
         DynamoDBOperation::GetItem => {
-            let input = deserialize(body)?;
+            let input: GetItemInput = deserialize(body)?;
+            let table_name = input.table_name.clone();
+            let consistent = input.consistent_read.unwrap_or(false);
             let output = provider.handle_get_item(input)?;
-            serialize(&output, &request_id)
+            let rcu = output
+                .consumed_capacity
+                .as_ref()
+                .and_then(|c| c.capacity_units)
+                .unwrap_or_else(|| {
+                    let bytes = output.item.as_ref().map_or(0, calculate_item_size);
+                    read_units(bytes, consistent)
+                });
+            serialize_with_telemetry(
+                &output,
+                &request_id,
+                RequestTelemetry::dynamodb(table_name, None, rcu, 0.0, false),
+            )
         }
         DynamoDBOperation::UpdateItem => {
-            let input = deserialize(body)?;
+            let input: UpdateItemInput = deserialize(body)?;
+            let table_name = input.table_name.clone();
             let output = provider.handle_update_item(input)?;
-            serialize(&output, &request_id)
+            let wcu = output
+                .consumed_capacity
+                .as_ref()
+                .and_then(|c| c.capacity_units)
+                .unwrap_or(1.0);
+            serialize_with_telemetry(
+                &output,
+                &request_id,
+                RequestTelemetry::dynamodb(table_name, None, 0.0, wcu, false),
+            )
         }
         DynamoDBOperation::DeleteItem => {
-            let input = deserialize(body)?;
+            let input: DeleteItemInput = deserialize(body)?;
+            let table_name = input.table_name.clone();
             let output = provider.handle_delete_item(input)?;
-            serialize(&output, &request_id)
+            let wcu = output
+                .consumed_capacity
+                .as_ref()
+                .and_then(|c| c.capacity_units)
+                .unwrap_or(1.0);
+            serialize_with_telemetry(
+                &output,
+                &request_id,
+                RequestTelemetry::dynamodb(table_name, None, 0.0, wcu, false),
+            )
         }
         DynamoDBOperation::Query => {
-            let input = deserialize(body)?;
+            let input: QueryInput = deserialize(body)?;
+            let table_name = input.table_name.clone();
+            let consistent = input.consistent_read.unwrap_or(false);
             let output = provider.handle_query(input)?;
-            serialize(&output, &request_id)
+            let rcu = output
+                .consumed_capacity
+                .as_ref()
+                .and_then(|c| c.capacity_units)
+                .unwrap_or_else(|| {
+                    let bytes: u64 = output
+                        .items
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(calculate_item_size)
+                        .sum();
+                    read_units(bytes, consistent)
+                });
+            serialize_with_telemetry(
+                &output,
+                &request_id,
+                RequestTelemetry::dynamodb(table_name, None, rcu, 0.0, false),
+            )
         }
         DynamoDBOperation::Scan => {
-            let input = deserialize(body)?;
+            let input: ScanInput = deserialize(body)?;
+            let table_name = input.table_name.clone();
+            let consistent = input.consistent_read.unwrap_or(false);
             let output = provider.handle_scan(input)?;
-            serialize(&output, &request_id)
+            let rcu = output
+                .consumed_capacity
+                .as_ref()
+                .and_then(|c| c.capacity_units)
+                .unwrap_or_else(|| {
+                    let bytes: u64 = output
+                        .items
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(calculate_item_size)
+                        .sum();
+                    read_units(bytes, consistent)
+                });
+            serialize_with_telemetry(
+                &output,
+                &request_id,
+                RequestTelemetry::dynamodb(table_name, None, rcu, 0.0, false),
+            )
         }
         DynamoDBOperation::BatchGetItem => {
-            let input = deserialize(body)?;
+            let input: BatchGetItemInput = deserialize(body)?;
+            let first_table = input.request_items.keys().next().cloned();
             let output = provider.handle_batch_get_item(input)?;
-            serialize(&output, &request_id)
+            let rcu: f64 = if output.consumed_capacity.is_empty() {
+                let bytes: u64 = output
+                    .responses
+                    .values()
+                    .flat_map(|v| v.iter())
+                    .map(calculate_item_size)
+                    .sum();
+                read_units(bytes, false)
+            } else {
+                output
+                    .consumed_capacity
+                    .iter()
+                    .filter_map(|c| c.capacity_units)
+                    .sum()
+            };
+            serialize_with_telemetry(
+                &output,
+                &request_id,
+                RequestTelemetry {
+                    resource: first_table.map(String::into_boxed_str),
+                    partition_key: None,
+                    exact_rcu: rcu,
+                    exact_wcu: 0.0,
+                    stale_read_served: false,
+                },
+            )
         }
         DynamoDBOperation::BatchWriteItem => {
-            let input = deserialize(body)?;
+            let input: BatchWriteItemInput = deserialize(body)?;
+            let first_table = input.request_items.keys().next().cloned();
+            let total_writes: usize = input.request_items.values().map(Vec::len).sum();
             let output = provider.handle_batch_write_item(input)?;
-            serialize(&output, &request_id)
+            let wcu = if output.consumed_capacity.is_empty() {
+                #[allow(clippy::cast_precision_loss)]
+                let per_item_kb = ((body.len() as f64) / (total_writes.max(1) as f64) / 1024.0)
+                    .ceil()
+                    .max(1.0);
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    (total_writes as f64) * per_item_kb
+                }
+            } else {
+                output
+                    .consumed_capacity
+                    .iter()
+                    .filter_map(|c| c.capacity_units)
+                    .sum()
+            };
+            serialize_with_telemetry(
+                &output,
+                &request_id,
+                RequestTelemetry {
+                    resource: first_table.map(String::into_boxed_str),
+                    partition_key: None,
+                    exact_rcu: 0.0,
+                    exact_wcu: wcu,
+                    stale_read_served: false,
+                },
+            )
         }
         DynamoDBOperation::TagResource => {
             let input = deserialize(body)?;
@@ -241,4 +388,15 @@ fn serialize<T: serde::Serialize>(
     let json = serde_json::to_vec(output)
         .map_err(|e| DynamoDBError::internal_error(format!("Failed to serialize response: {e}")))?;
     Ok(json_response(json, request_id))
+}
+
+/// Serialize an output type and attach exact [`RequestTelemetry`] for gateway FinOps & metrics.
+fn serialize_with_telemetry<T: serde::Serialize>(
+    output: &T,
+    request_id: &str,
+    telemetry: RequestTelemetry,
+) -> Result<http::Response<DynamoDBResponseBody>, DynamoDBError> {
+    let mut resp = serialize(output, request_id)?;
+    resp.extensions_mut().insert(telemetry);
+    Ok(resp)
 }

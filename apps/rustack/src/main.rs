@@ -39,6 +39,7 @@ mod events_bridge;
 mod gateway;
 #[cfg(feature = "s3")]
 mod handler;
+mod iam_bridge;
 mod inspector;
 #[cfg(all(feature = "lambda", unix))]
 mod lambda_docker;
@@ -1124,6 +1125,7 @@ fn build_services(is_enabled: impl Fn(&str) -> bool) -> Result<Runtime> {
     build_services_with_runtime(
         is_enabled,
         &Arc::new(FaultRegistry::default()),
+        &Arc::new(PhysicsEngine::default()),
         #[cfg(all(feature = "lambda", unix))]
         None,
     )
@@ -1134,10 +1136,11 @@ fn build_services(is_enabled: impl Fn(&str) -> bool) -> Result<Runtime> {
 fn build_services_with_runtime(
     is_enabled: impl Fn(&str) -> bool,
     faults: &Arc<FaultRegistry>,
+    physics: &Arc<PhysicsEngine>,
     #[cfg(all(feature = "lambda", unix))] installation: Option<DockerInstallation>,
 ) -> Result<Runtime> {
     #[cfg(not(feature = "dynamodb"))]
-    let _ = faults;
+    let _ = (faults, physics);
     let mut services: Vec<Box<dyn ServiceRouter>> = Vec::new();
     let providers = RuntimeProviders::default();
     #[cfg(any(
@@ -1166,6 +1169,7 @@ fn build_services_with_runtime(
         );
         let mut dynamodb_provider = RustackDynamoDB::new(dynamodb_config.clone());
         dynamodb_provider.set_faults(Arc::clone(faults));
+        dynamodb_provider.set_physics(Arc::clone(physics));
 
         // Wire in DynamoDB Streams emitter and lifecycle manager whenever
         // DynamoDB is enabled (unless explicitly disabled via env), so
@@ -1277,6 +1281,7 @@ fn build_services_with_runtime(
         let iam_store = Arc::new(IamStore::new());
         let iam_provider = Arc::new(RustackIam::new(iam_store, Arc::new(iam_config.clone())));
         providers.register_iam(Arc::clone(&iam_provider));
+        workers.iam = Some(Arc::clone(&iam_provider));
         let iam_handler = RustackIamHandler::new(Arc::clone(&iam_provider));
         let iam_http_config = build_iam_http_config(&iam_config);
         let iam_service = IamHttpService::new(Arc::new(iam_handler), iam_http_config);
@@ -1328,8 +1333,9 @@ fn build_services_with_runtime(
             sts_skip_signature_validation = sts_config.skip_signature_validation,
             "initializing STS service",
         );
-        let sts_provider = RustackSts::new(sts_config.clone());
-        let sts_handler = RustackStsHandler::new(Arc::new(sts_provider));
+        let sts_provider = Arc::new(RustackSts::new(sts_config.clone()));
+        workers.sts = Some(Arc::clone(&sts_provider));
+        let sts_handler = RustackStsHandler::new(sts_provider);
         let sts_http_config = build_sts_http_config(&sts_config);
         let sts_service = StsHttpService::new(Arc::new(sts_handler), sts_http_config);
         services.push(Box::new(service::StsServiceRouter::new(sts_service)));
@@ -1809,6 +1815,13 @@ async fn run() -> Result<()> {
         .ok()
         .filter(|v| !v.is_empty())
         .map(|v| Arc::new(SecretString::from(v)));
+    let admin_readonly_token = settings::var("RUSTACK_ADMIN_READONLY_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| Arc::new(SecretString::from(v)));
+    if let Some(seed) = chaos_seed {
+        rustack_core::rng::global().reseed(seed);
+    }
 
     let snapshot_config = run_flags
         .snapshot
@@ -1893,6 +1906,7 @@ async fn run() -> Result<()> {
     let construction = build_services_with_runtime(
         |name| enabled.iter().any(|s| s == name),
         &faults,
+        &physics,
         #[cfg(all(feature = "lambda", unix))]
         installation,
     );
@@ -2024,6 +2038,14 @@ async fn run() -> Result<()> {
         mut workflows,
     } = runtime;
     let workers = Arc::new(workers);
+    iam.set_live_resolver(Arc::new(crate::iam_bridge::LiveAwsPolicyResolver {
+        #[cfg(feature = "iam")]
+        iam: workers.iam.clone(),
+        #[cfg(feature = "sts")]
+        sts: workers.sts.clone(),
+        #[cfg(feature = "s3")]
+        s3: workers.s3.clone(),
+    }));
     let non_loopback = !addr.ip().is_loopback();
     let control = Arc::new(ControlPlane {
         faults: Arc::clone(&faults),
@@ -2035,6 +2057,7 @@ async fn run() -> Result<()> {
         workers: Arc::clone(&workers),
         security: AdminSecurity {
             token: admin_token,
+            readonly_token: admin_readonly_token,
             fail_closed_non_loopback: non_loopback && admin_listener.is_none(),
         },
     });

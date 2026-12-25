@@ -17,8 +17,10 @@ pub mod json;
 pub mod metrics;
 pub mod physics;
 pub mod recorder;
+pub mod rng;
 pub mod settings;
 mod state;
+pub mod telemetry;
 mod types;
 
 pub use config::RustackConfig;

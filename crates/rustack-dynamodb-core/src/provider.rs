@@ -9,7 +9,10 @@ use std::{
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use rustack_auth::hash_payload;
-use rustack_core::faults::FaultRegistry;
+use rustack_core::{
+    faults::FaultRegistry,
+    physics::{PhysicsDecision, PhysicsEngine},
+};
 use rustack_dynamodb_model::{
     AttributeValue,
     error::{DynamoDBError, DynamoDBErrorCode},
@@ -45,7 +48,7 @@ use tokio::task::spawn_blocking;
 use crate::{
     capacity::{
         BatchCapacityAccumulator, range_read_capacity, read_units, single_read_capacity,
-        single_write_capacity, transact_read_units,
+        single_write_capacity, transact_read_units, write_units,
     },
     config::DynamoDBConfig,
     coordination::{KeyLockStripes, OperationGuard, RequestTracker},
@@ -241,6 +244,16 @@ fn validate_numbers_in_value(val: &AttributeValue) -> Result<(), DynamoDBError> 
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+/// Format a DynamoDB partition key scalar for physics hot-partition buckets.
+fn format_pk_scalar(val: &AttributeValue) -> String {
+    match val {
+        AttributeValue::S(s) => s.clone(),
+        AttributeValue::N(n) => n.clone(),
+        AttributeValue::B(b) => format!("b:{}", b.len()),
+        other => format!("{other:?}"),
     }
 }
 
@@ -539,6 +552,8 @@ pub struct RustackDynamoDB {
     lifecycle: Arc<dyn StreamLifecycle>,
     /// Optional chaos fault registry (zero overhead when disabled or empty).
     faults: Arc<FaultRegistry>,
+    /// Optional AWS physics engine for per-(table, pk) throttling and lag.
+    physics: Arc<PhysicsEngine>,
 }
 
 impl std::fmt::Debug for RustackDynamoDB {
@@ -565,12 +580,19 @@ impl RustackDynamoDB {
             emitter: Arc::new(NoopStreamEmitter),
             lifecycle: Arc::new(NoopStreamLifecycle),
             faults: Arc::new(FaultRegistry::default()),
+            physics: Arc::new(PhysicsEngine::default()),
         }
     }
 
     /// Set the fault injection registry used for `PartialBatch` simulation.
     pub fn set_faults(&mut self, faults: Arc<FaultRegistry>) {
         self.faults = faults;
+    }
+
+    /// Set the shared AWS physics engine used for per-`(table, partition_key)`
+    /// throttling and eventual-consistency lag tracking.
+    pub fn set_physics(&mut self, physics: Arc<PhysicsEngine>) {
+        self.physics = physics;
     }
 
     /// Set the stream emitter for change data capture.
@@ -743,6 +765,59 @@ impl RustackDynamoDB {
             None
         } else {
             Some(item)
+        }
+    }
+
+    fn get_visible_item_with_consistency(
+        &self,
+        table: &DynamoDBTable,
+        pk: &PrimaryKey,
+        consistent_read: bool,
+    ) -> Option<HashMap<String, AttributeValue>> {
+        let lag_ms = self.physics.ddb_eventual_consistency_ms();
+        let item = if !consistent_read && lag_ms > 0 {
+            let now_ms = rustack_core::clock::global().now_millis();
+            let (maybe_item, stale) =
+                table
+                    .storage
+                    .get_item_with_lag(pk, consistent_read, lag_ms, now_ms);
+            if stale {
+                self.physics.record_stale_read();
+            }
+            maybe_item?
+        } else {
+            table.storage.get_item(pk)?
+        };
+        if self.is_eagerly_expired(table, &item) {
+            None
+        } else {
+            Some(item)
+        }
+    }
+
+    fn enforce_partition_physics(
+        &self,
+        operation: &str,
+        table_name: &str,
+        pk: &PrimaryKey,
+        is_write: bool,
+        units: f64,
+    ) -> Result<(), DynamoDBError> {
+        if !self.physics.is_active() {
+            return Ok(());
+        }
+        let pk_label = format_pk_scalar(&pk.partition_key);
+        let bucket_key = format!("{table_name}:{pk_label}");
+        let now_ms = rustack_core::clock::global().now_millis();
+        match self
+            .physics
+            .evaluate("dynamodb", operation, &bucket_key, is_write, units, now_ms)
+        {
+            PhysicsDecision::Allow { .. } => Ok(()),
+            PhysicsDecision::Throttle { message, .. } => Err(DynamoDBError::with_message(
+                DynamoDBErrorCode::ProvisionedThroughputExceededException,
+                message,
+            )),
         }
     }
 
@@ -1219,68 +1294,99 @@ impl RustackDynamoDB {
 
         let pk = extract_primary_key(&table.key_schema, &input.item)
             .map_err(storage_error_to_dynamodb)?;
-        let _key_lock = self.key_locks.lock_one(&table.name, &pk);
-
-        // Evaluate condition expression if present.
-        if let Some(ref expr) = parsed_condition {
-            let existing = self.get_visible_item(&table, &pk);
-            let empty = HashMap::new();
-            let item_ref = existing.as_ref().unwrap_or(&empty);
-            let ctx = EvalContext {
-                item: item_ref,
-                names: &input.expression_attribute_names,
-                values: &input.expression_attribute_values,
-            };
-            let result = ctx.evaluate(expr).map_err(expression_error_to_dynamodb)?;
-            if !result {
-                let mut err =
-                    DynamoDBError::conditional_check_failed("The conditional request failed");
-                if input.return_values_on_condition_check_failure.as_deref() == Some("ALL_OLD") {
-                    if let Some(ref existing_item) = existing {
-                        err = err.with_item(existing_item.clone());
-                    }
-                }
-                return Err(err);
-            }
-        }
-
-        let new_item = input.item.clone();
-        let old = table.storage.put_prepared(pk.clone(), input.item);
-        table
-            .indexes
-            .apply_mutation(&pk, old.as_ref(), Some(&new_item));
-        Self::sync_ttl_index(&table, &pk, Some(&new_item));
-
-        let consumed_capacity = single_write_capacity(
-            input.return_consumed_capacity.as_ref(),
-            &table,
-            old.as_ref(),
-            Some(&new_item),
-        );
-
-        // Emit stream event if stream is enabled for this table.
-        if table
+        self.enforce_partition_physics("PutItem", &table.name, &pk, true, write_units(size))?;
+        let has_indexes = !table.indexes.is_empty();
+        let has_streams = table
             .stream_specification
             .read()
             .as_ref()
-            .is_some_and(|s| s.stream_enabled)
-        {
-            let event_name = if old.is_some() {
-                ChangeEventName::Modify
+            .is_some_and(|s| s.stream_enabled);
+        let has_ttl = table.active_ttl_attribute().is_some();
+        let has_capacity = input
+            .return_consumed_capacity
+            .as_ref()
+            .is_some_and(rustack_dynamodb_model::types::ReturnConsumedCapacity::should_report);
+        let need_new_after_put = has_indexes || has_streams || has_capacity;
+
+        let (old, consumed_capacity, stream_event) = {
+            let _key_lock = self.key_locks.lock_one(&table.name, &pk);
+
+            // Evaluate condition expression if present.
+            if let Some(ref expr) = parsed_condition {
+                let existing = self.get_visible_item(&table, &pk);
+                let empty = HashMap::new();
+                let item_ref = existing.as_ref().unwrap_or(&empty);
+                let ctx = EvalContext {
+                    item: item_ref,
+                    names: &input.expression_attribute_names,
+                    values: &input.expression_attribute_values,
+                };
+                let result = ctx.evaluate(expr).map_err(expression_error_to_dynamodb)?;
+                if !result {
+                    let mut err =
+                        DynamoDBError::conditional_check_failed("The conditional request failed");
+                    if input.return_values_on_condition_check_failure.as_deref() == Some("ALL_OLD")
+                        && let Some(ref existing_item) = existing
+                    {
+                        err = err.with_item(existing_item.clone());
+                    }
+                    return Err(err);
+                }
+            }
+
+            let lag_ms = self.physics.ddb_eventual_consistency_ms();
+            if need_new_after_put {
+                let new_item = input.item.clone();
+                if has_ttl {
+                    Self::sync_ttl_index(&table, &pk, Some(&new_item));
+                }
+                let old = table
+                    .storage
+                    .put_prepared_with_lag(pk.clone(), input.item, size, lag_ms);
+                if has_indexes {
+                    table
+                        .indexes
+                        .apply_mutation(&pk, old.as_ref(), Some(&new_item));
+                }
+                let consumed_capacity = single_write_capacity(
+                    input.return_consumed_capacity.as_ref(),
+                    &table,
+                    old.as_ref(),
+                    Some(&new_item),
+                );
+                let event = if has_streams {
+                    let event_name = if old.is_some() {
+                        ChangeEventName::Modify
+                    } else {
+                        ChangeEventName::Insert
+                    };
+                    let keys = extract_key_attributes(&new_item, &table.key_schema_elements);
+                    Some(ChangeEvent {
+                        table_name: table.name.clone(),
+                        event_name,
+                        keys,
+                        old_image: old.clone(),
+                        new_image: Some(new_item),
+                        size_bytes: size,
+                        user_identity: None,
+                    })
+                } else {
+                    None
+                };
+                (old, consumed_capacity, event)
             } else {
-                ChangeEventName::Insert
-            };
-            let keys = extract_key_attributes(&new_item, &table.key_schema_elements);
-            let size = calculate_item_size(&new_item);
-            self.emitter.emit(ChangeEvent {
-                table_name: table.name.clone(),
-                event_name,
-                keys,
-                old_image: old.clone(),
-                new_image: Some(new_item),
-                size_bytes: size,
-                user_identity: None,
-            });
+                if has_ttl {
+                    Self::sync_ttl_index(&table, &pk, Some(&input.item));
+                }
+                let old = table
+                    .storage
+                    .put_prepared_with_lag(pk, input.item, size, lag_ms);
+                (old, None, None)
+            }
+        };
+
+        if let Some(event) = stream_event {
+            self.emitter.emit(event);
         }
 
         // ALL_OLD: return the old item if it existed, otherwise omit Attributes.
@@ -1350,13 +1456,21 @@ impl RustackDynamoDB {
             parsed
         };
 
-        let item = self.get_visible_item(&table, &pk);
+        let consistent = input.consistent_read.unwrap_or(false);
+        self.enforce_partition_physics(
+            "GetItem",
+            &table.name,
+            &pk,
+            false,
+            if consistent { 1.0 } else { 0.5 },
+        )?;
+        let item = self.get_visible_item_with_consistency(&table, &pk, consistent);
         let item_bytes = item.as_ref().map_or(0, calculate_item_size);
         let consumed_capacity = single_read_capacity(
             input.return_consumed_capacity.as_ref(),
             &table.name,
             item_bytes,
-            input.consistent_read.unwrap_or(false),
+            consistent,
         );
 
         // Apply projection if specified.
@@ -1453,6 +1567,7 @@ impl RustackDynamoDB {
         };
 
         let _key_lock = self.key_locks.lock_one(&table.name, &pk);
+        self.enforce_partition_physics("DeleteItem", &table.name, &pk, true, 1.0)?;
 
         // Evaluate condition expression if present.
         if let Some(ref expr) = parsed_condition {
@@ -1595,6 +1710,7 @@ impl RustackDynamoDB {
         let pk = extract_primary_key(&table.key_schema, &input.key)
             .map_err(storage_error_to_dynamodb)?;
         let _key_lock = self.key_locks.lock_one(&table.name, &pk);
+        self.enforce_partition_physics("UpdateItem", &table.name, &pk, true, 1.0)?;
 
         let existing = self.get_visible_item(&table, &pk);
         let mut item = existing.clone().unwrap_or_else(|| input.key.clone());
@@ -2585,9 +2701,23 @@ impl RustackDynamoDB {
             .is_some_and(|spec| spec.stream_enabled);
         let has_ttl = table.active_ttl_attribute().is_some();
         let need_new_after_put = has_indexes || has_streams || capacity.is_enabled();
+        let lag_ms = self.physics.ddb_eventual_consistency_ms();
 
         for (wr, (key, size_bytes)) in write_requests.into_iter().zip(validated_keys) {
             if let Some(put) = wr.put_request {
+                if self.physics.is_active()
+                    && self
+                        .enforce_partition_physics(
+                            "BatchWriteItem",
+                            &table.name,
+                            &key,
+                            true,
+                            write_units(size_bytes),
+                        )
+                        .is_err()
+                {
+                    continue;
+                }
                 let old_item = {
                     let _guard = self.key_locks.lock_one(&table.name, &key);
                     if need_new_after_put {
@@ -2595,10 +2725,12 @@ impl RustackDynamoDB {
                         if has_ttl {
                             Self::sync_ttl_index(table, &key, Some(&new_copy));
                         }
-                        let old =
-                            table
-                                .storage
-                                .put_prepared_with_size(key.clone(), put.item, size_bytes);
+                        let old = table.storage.put_prepared_with_lag(
+                            key.clone(),
+                            put.item,
+                            size_bytes,
+                            lag_ms,
+                        );
                         if has_indexes {
                             table
                                 .indexes
@@ -2623,7 +2755,7 @@ impl RustackDynamoDB {
                         }
                         table
                             .storage
-                            .put_prepared_with_size(key, put.item, size_bytes)
+                            .put_prepared_with_lag(key, put.item, size_bytes, lag_ms)
                     }
                 };
                 // Drop any replaced item outside the per-key stripe lock.
@@ -6879,5 +7011,125 @@ mod tests {
             .expect("expected 1 unprocessed key");
         assert_eq!(unproc_keys.keys.len(), 1);
         assert_eq!(unproc_keys.consistent_read, Some(true));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_should_enforce_per_partition_physics_and_eventual_consistency_lag() {
+        use rustack_core::physics::{PhysicsConfig, PhysicsEngine, PhysicsProfile};
+
+        let mut cfg = PhysicsConfig::for_profile(PhysicsProfile::AwsRealistic);
+        cfg.ddb_partition_wcu_per_sec = 2.0;
+        cfg.ddb_burst_seconds = 1.0;
+        cfg.ddb_eventual_consistency_ms = 5_000;
+        let physics = Arc::new(PhysicsEngine::new(cfg, 123));
+
+        let mut ddb = RustackDynamoDB::new(DynamoDBConfig::default());
+        ddb.set_physics(Arc::clone(&physics));
+        ddb.handle_create_table(CreateTableInput {
+            table_name: "phys-tbl".to_owned(),
+            billing_mode: Some(BillingMode::PayPerRequest),
+            attribute_definitions: vec![AttributeDefinition {
+                attribute_name: "pk".to_owned(),
+                attribute_type: ScalarAttributeType::S,
+            }],
+            key_schema: vec![KeySchemaElement {
+                attribute_name: "pk".to_owned(),
+                key_type: KeyType::Hash,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Freeze virtual clock to test deterministic lag window + hot partition throttling.
+        let clock = rustack_core::clock::global();
+        clock.freeze_at(None);
+
+        // First write to pk="hot" (v1) succeeds.
+        ddb.handle_put_item(PutItemInput {
+            table_name: "phys-tbl".to_owned(),
+            item: HashMap::from([
+                ("pk".to_owned(), AttributeValue::S("hot".to_owned())),
+                ("v".to_owned(), AttributeValue::S("v1".to_owned())),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Eventual read inside 5s lag window returns None (item didn't exist before v1).
+        let stale_get = ddb
+            .handle_get_item(GetItemInput {
+                table_name: "phys-tbl".to_owned(),
+                key: HashMap::from([("pk".to_owned(), AttributeValue::S("hot".to_owned()))]),
+                consistent_read: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(stale_get.item.is_none());
+        assert!(physics.stale_reads_total() >= 1);
+
+        // Strongly consistent read immediately observes v1.
+        let strong_get = ddb
+            .handle_get_item(GetItemInput {
+                table_name: "phys-tbl".to_owned(),
+                key: HashMap::from([("pk".to_owned(), AttributeValue::S("hot".to_owned()))]),
+                consistent_read: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            strong_get.item.as_ref().and_then(|i| i.get("v")),
+            Some(&AttributeValue::S("v1".to_owned()))
+        );
+
+        // Second write to pk="hot" (v2) consumes 2nd WCU token; 3rd write throttles ONLY "hot".
+        ddb.handle_put_item(PutItemInput {
+            table_name: "phys-tbl".to_owned(),
+            item: HashMap::from([
+                ("pk".to_owned(), AttributeValue::S("hot".to_owned())),
+                ("v".to_owned(), AttributeValue::S("v2".to_owned())),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        let throttled = ddb.handle_put_item(PutItemInput {
+            table_name: "phys-tbl".to_owned(),
+            item: HashMap::from([
+                ("pk".to_owned(), AttributeValue::S("hot".to_owned())),
+                ("v".to_owned(), AttributeValue::S("v3".to_owned())),
+            ]),
+            ..Default::default()
+        });
+        assert!(throttled.is_err());
+
+        // Cold partition "cold" is completely unaffected by "hot" throttling!
+        ddb.handle_put_item(PutItemInput {
+            table_name: "phys-tbl".to_owned(),
+            item: HashMap::from([
+                ("pk".to_owned(), AttributeValue::S("cold".to_owned())),
+                ("v".to_owned(), AttributeValue::S("ok".to_owned())),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Advance virtual clock past 5s lag window -> eventual read now sees v2!
+        clock.advance_millis(6_000);
+        let caught_up = ddb
+            .handle_get_item(GetItemInput {
+                table_name: "phys-tbl".to_owned(),
+                key: HashMap::from([("pk".to_owned(), AttributeValue::S("hot".to_owned()))]),
+                consistent_read: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            caught_up.item.as_ref().and_then(|i| i.get("v")),
+            Some(&AttributeValue::S("v2".to_owned()))
+        );
+
+        // Clean up global physics/clock state for sibling tests.
+        physics.set_config(PhysicsConfig::for_profile(PhysicsProfile::Instant));
+        clock.reset();
     }
 }

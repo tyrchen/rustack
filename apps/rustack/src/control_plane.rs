@@ -28,12 +28,15 @@ use crate::{
     service::{GatewayBody, gateway_body_from_string},
 };
 
-/// Security policy protecting mutating `/_rustack/*` control-plane endpoints.
+/// Security policy protecting `/_rustack/*` control-plane endpoints.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AdminSecurity {
     /// Optional secret token validated in constant time via `X-Rustack-Admin-Token`
-    /// or `Authorization: Bearer <token>`.
+    /// or `Authorization: Bearer <token>` for all control-plane endpoints.
     pub(crate) token: Option<Arc<SecretString>>,
+    /// Optional read-only token granting `GET`/`HEAD` access to observability
+    /// endpoints without permitting mutating actions (`reset`/`faults`/`clock`).
+    pub(crate) readonly_token: Option<Arc<SecretString>>,
     /// Fail closed on mutating control endpoints when bound to a non-loopback address
     /// without a token or dedicated loopback admin listener.
     pub(crate) fail_closed_non_loopback: bool,
@@ -52,26 +55,59 @@ enum PhysicsUpdate {
 }
 
 impl AdminSecurity {
+    fn extract_token(req: &http::Request<Incoming>) -> Option<&str> {
+        req.headers()
+            .get("x-rustack-admin-token")
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| {
+                req.headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+            })
+    }
+
+    fn matches_secret(provided: Option<&str>, expected: &SecretString) -> bool {
+        provided.is_some_and(|got| {
+            bool::from(got.as_bytes().ct_eq(expected.expose_secret().as_bytes()))
+        })
+    }
+
+    /// Authorize a read-only observability request (accepts admin OR read-only token
+    /// when `readonly_token` is configured; open when no read-only token is configured).
+    pub(crate) fn authorize_read(
+        &self,
+        req: &http::Request<Incoming>,
+    ) -> Result<(), Box<Response<GatewayBody>>> {
+        let Some(ref ro_expected) = self.readonly_token else {
+            return Ok(());
+        };
+        let provided = Self::extract_token(req);
+        let ok = Self::matches_secret(provided, ro_expected)
+            || self
+                .token
+                .as_ref()
+                .is_some_and(|admin| Self::matches_secret(provided, admin));
+        if ok {
+            Ok(())
+        } else {
+            Err(Box::new(json_response(
+                StatusCode::UNAUTHORIZED,
+                &serde_json::json!({
+                    "error": "missing or invalid X-Rustack-Admin-Token (read-only or admin token required)"
+                }),
+            )))
+        }
+    }
+
     /// Authorize a control-plane mutation request.
     pub(crate) fn authorize(
         &self,
         req: &http::Request<Incoming>,
     ) -> Result<(), Box<Response<GatewayBody>>> {
         if let Some(ref expected) = self.token {
-            let provided = req
-                .headers()
-                .get("x-rustack-admin-token")
-                .and_then(|v| v.to_str().ok())
-                .or_else(|| {
-                    req.headers()
-                        .get(AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "))
-                });
-            let authorized = provided.is_some_and(|got| {
-                bool::from(got.as_bytes().ct_eq(expected.expose_secret().as_bytes()))
-            });
-            if !authorized {
+            let provided = Self::extract_token(req);
+            if !Self::matches_secret(provided, expected) {
                 return Err(Box::new(json_response(
                     StatusCode::UNAUTHORIZED,
                     &serde_json::json!({
@@ -359,11 +395,16 @@ impl ControlPlane {
         let path = req.uri().path().to_owned();
         let method = req.method().clone();
         if path == "/_rustack/physics" && method == Method::GET {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
             return json_response(
                 StatusCode::OK,
                 &serde_json::json!({
                     "active": self.physics.is_active(),
                     "throttledTotal": self.physics.throttled_total(),
+                    "staleReadsTotal": self.physics.stale_reads_total(),
+                    "topHotPartitions": self.physics.top_hot_partitions(16),
                     "config": self.physics.config(),
                 }),
             );
