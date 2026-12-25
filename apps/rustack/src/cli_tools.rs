@@ -269,67 +269,74 @@ async fn bench_worker(
     throttled: &AtomicU64,
     errors: &AtomicU64,
 ) -> Vec<u64> {
-    let mut lats = Vec::with_capacity(2048);
+    let mut lats = Vec::with_capacity(4096);
     let mut seq: u64 = 0;
     let payload_4k = Bytes::from(vec![b'A'; 4096]);
+    let mut conn = KeepAliveClient::connect(endpoint).await.ok();
 
     while Instant::now() < deadline {
         seq = seq.wrapping_add(1);
         let t0 = Instant::now();
-        let res = match workload {
-            "ddb-hot-partition" => {
-                let body = format!(
-                    r#"{{"TableName":"rustack_bench","Item":{{"pk":{{"S":"hot#0"}},"sk":{{"N":"{seq}"}},"w":{{"N":"{wid}"}}}}}}"#
-                );
-                http_request(
-                    endpoint,
-                    Method::POST,
-                    "/",
-                    &[
-                        ("content-type", "application/x-amz-json-1.0"),
-                        ("x-amz-target", "DynamoDB_20120810.PutItem"),
-                    ],
-                    Some(Bytes::from(body)),
-                )
-                .await
+        if conn.is_none() {
+            conn = KeepAliveClient::connect(endpoint).await.ok();
+        }
+        let res = if let Some(ref mut client) = conn {
+            match workload {
+                "ddb-hot-partition" => {
+                    let body = format!(
+                        r#"{{"TableName":"rustack_bench","Item":{{"pk":{{"S":"hot#0"}},"sk":{{"N":"{seq}"}},"w":{{"N":"{wid}"}}}}}}"#
+                    );
+                    client
+                        .request(
+                            Method::POST,
+                            "/",
+                            &[
+                                ("content-type", "application/x-amz-json-1.0"),
+                                ("x-amz-target", "DynamoDB_20120810.PutItem"),
+                            ],
+                            Some(Bytes::from(body)),
+                        )
+                        .await
+                }
+                "s3-objects" => {
+                    let key = format!("/rustack-bench/w{wid}/obj-{}.bin", seq % 256);
+                    let method = if seq.is_multiple_of(3) {
+                        Method::PUT
+                    } else {
+                        Method::GET
+                    };
+                    let body = if method == Method::PUT {
+                        Some(payload_4k.clone())
+                    } else {
+                        None
+                    };
+                    client.request(method, &key, &[], body).await
+                }
+                _ => {
+                    let pk = format!("p#{}", (wid as u64).wrapping_add(seq) % 500);
+                    let body = format!(
+                        r#"{{"TableName":"rustack_bench","Item":{{"pk":{{"S":"{pk}"}},"sk":{{"N":"{seq}"}},"pad":{{"S":"benchmark-payload"}}}}}}"#
+                    );
+                    client
+                        .request(
+                            Method::POST,
+                            "/",
+                            &[
+                                ("content-type", "application/x-amz-json-1.0"),
+                                ("x-amz-target", "DynamoDB_20120810.PutItem"),
+                            ],
+                            Some(Bytes::from(body)),
+                        )
+                        .await
+                }
             }
-            "s3-objects" => {
-                let key = format!("/rustack-bench/w{wid}/obj-{}.bin", seq % 256);
-                let method = if seq.is_multiple_of(3) {
-                    Method::PUT
-                } else {
-                    Method::GET
-                };
-                let body = if method == Method::PUT {
-                    Some(payload_4k.clone())
-                } else {
-                    None
-                };
-                http_request(endpoint, method, &key, &[], body).await
-            }
-            _ => {
-                let pk = format!("p#{}", (wid as u64).wrapping_add(seq) % 500);
-                let body = format!(
-                    r#"{{"TableName":"rustack_bench","Item":{{"pk":{{"S":"{pk}"}},"sk":{{"N":"{seq}"}},"pad":{{"S":"benchmark-payload"}}}}}}"#
-                );
-                http_request(
-                    endpoint,
-                    Method::POST,
-                    "/",
-                    &[
-                        ("content-type", "application/x-amz-json-1.0"),
-                        ("x-amz-target", "DynamoDB_20120810.PutItem"),
-                    ],
-                    Some(Bytes::from(body)),
-                )
-                .await
-            }
+        } else {
+            Err(anyhow::anyhow!("unable to connect"))
         };
         let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         lats.push(elapsed_us);
         match res {
-            Ok((st, body)) if st.is_success() => {
-                let _ = body;
+            Ok((st, _)) if st.is_success() => {
                 ok.fetch_add(1, Ordering::Relaxed);
             }
             Ok((st, body))
@@ -341,12 +348,84 @@ async fn bench_worker(
             {
                 throttled.fetch_add(1, Ordering::Relaxed);
             }
-            _ => {
+            Ok(_) => {
+                errors.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                // Reconnect on broken keep-alive socket.
+                conn = None;
                 errors.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
     lats
+}
+
+struct KeepAliveClient {
+    authority: String,
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    conn_task: tokio::task::JoinHandle<()>,
+}
+
+impl KeepAliveClient {
+    async fn connect(endpoint: &str) -> Result<Self> {
+        let stripped = endpoint
+            .strip_prefix("http://")
+            .or_else(|| endpoint.strip_prefix("https://"))
+            .unwrap_or(endpoint);
+        let authority = stripped
+            .split('/')
+            .next()
+            .unwrap_or("127.0.0.1:4566")
+            .to_owned();
+        let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&authority))
+            .await
+            .context("connect timeout")?
+            .with_context(|| format!("connect to {authority}"))?;
+        let _ = stream.set_nodelay(true);
+        let (sender, conn) = hyper::client::conn::http1::Builder::new()
+            .handshake(TokioIo::new(stream))
+            .await
+            .context("HTTP handshake")?;
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(Self {
+            authority,
+            sender,
+            conn_task,
+        })
+    }
+
+    async fn request(
+        &mut self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Bytes>,
+    ) -> Result<(StatusCode, Bytes)> {
+        let mut req_builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", &self.authority)
+            .header("connection", "keep-alive");
+        for (k, v) in headers {
+            req_builder = req_builder.header(*k, *v);
+        }
+        let req = req_builder.body(Full::new(body.unwrap_or_default()))?;
+        let resp = tokio::time::timeout(Duration::from_secs(10), self.sender.send_request(req))
+            .await
+            .context("request timeout")??;
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        Ok((status, bytes))
+    }
+}
+
+impl Drop for KeepAliveClient {
+    fn drop(&mut self) {
+        self.conn_task.abort();
+    }
 }
 
 #[derive(Debug, Deserialize)]
