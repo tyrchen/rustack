@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use chrono::Utc;
 use rustack_secretsmanager_model::{
     error::{SecretsManagerError, SecretsManagerErrorCode},
     input::{
@@ -176,7 +175,7 @@ impl RustackSecretsManager {
             ));
         }
 
-        let now = Utc::now();
+        let now = rustack_core::clock::global().now_utc();
         let arn = SecretStore::secret_arn(
             &self.config.default_region,
             &self.config.default_account_id,
@@ -280,7 +279,10 @@ impl RustackSecretsManager {
         };
 
         // Update LastAccessedDate (date-only granularity).
-        let today = Utc::now().date_naive().and_hms_opt(0, 0, 0);
+        let today = rustack_core::clock::global()
+            .now_utc()
+            .date_naive()
+            .and_hms_opt(0, 0, 0);
         if let Some(midnight) = today {
             record.last_accessed_date = Some(chrono::DateTime::from_naive_utc_and_offset(
                 midnight,
@@ -347,7 +349,7 @@ impl RustackSecretsManager {
             ));
         }
 
-        let now = Utc::now();
+        let now = rustack_core::clock::global().now_utc();
         let sealed_string = self.seal_string(record.kms_key_id.as_deref(), input.secret_string)?;
 
         record.add_version(
@@ -432,7 +434,7 @@ impl RustackSecretsManager {
             Ok(DeleteSecretResponse {
                 arn: Some(removed.arn),
                 name: Some(removed.name),
-                deletion_date: Some(Utc::now()),
+                deletion_date: Some(rustack_core::clock::global().now_utc()),
             })
         } else {
             let days = recovery_days.unwrap_or(DEFAULT_RECOVERY_WINDOW_DAYS);
@@ -445,7 +447,7 @@ impl RustackSecretsManager {
                 )
             })?;
 
-            let now = Utc::now();
+            let now = rustack_core::clock::global().now_utc();
             record.schedule_deletion(days, now);
 
             Ok(DeleteSecretResponse {
@@ -523,7 +525,7 @@ impl RustackSecretsManager {
                 uuid::Uuid::new_v4().to_string()
             };
 
-            let now = Utc::now();
+            let now = rustack_core::clock::global().now_utc();
             record.add_version(
                 vid.clone(),
                 input.secret_string,
@@ -534,7 +536,7 @@ impl RustackSecretsManager {
 
             Some(vid)
         } else {
-            record.last_changed_date = Utc::now();
+            record.last_changed_date = rustack_core::clock::global().now_utc();
             None
         };
 
@@ -866,7 +868,7 @@ impl RustackSecretsManager {
         };
 
         let rotate_immediately = input.rotate_immediately.unwrap_or(true);
-        let now = Utc::now();
+        let now = rustack_core::clock::global().now_utc();
 
         record.start_rotation(version_id.clone(), now, rotate_immediately)?;
 

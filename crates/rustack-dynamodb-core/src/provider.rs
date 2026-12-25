@@ -7230,6 +7230,7 @@ mod tests {
                 start_after_ms: None,
                 duration_ms: None,
                 phase: rustack_core::faults::FaultPhase::PreExecution,
+                waveform: None,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 2,
                 },
@@ -7280,6 +7281,7 @@ mod tests {
                 start_after_ms: None,
                 duration_ms: None,
                 phase: rustack_core::faults::FaultPhase::PreExecution,
+                waveform: None,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 1,
                 },

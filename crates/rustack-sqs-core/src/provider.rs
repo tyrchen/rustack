@@ -590,15 +590,28 @@ impl RustackSqs {
     /// Handle `ReceiveMessage`.
     pub async fn receive_message(
         &self,
-        input: ReceiveMessageInput,
+        mut input: ReceiveMessageInput,
     ) -> Result<ReceiveMessageOutput, SqsError> {
         let handle = self.get_queue(&input.queue_url)?;
+        if self
+            .faults
+            .evaluate_sqs_lease_expiry_race(&handle.metadata.name)
+        {
+            input.visibility_timeout = Some(0);
+        }
         let mut output = handle.receive_message(input).await?;
         if !handle.metadata.is_fifo
             && output.messages.len() >= 2
             && self.faults.evaluate_sqs_reorder(&handle.metadata.name)
         {
             output.messages.reverse();
+        }
+        if let Some(first) = output.messages.first_mut()
+            && let Some(corrupt) = self
+                .faults
+                .evaluate_poison_pill("sqs", Some(&handle.metadata.name))
+        {
+            first.body = Some(corrupt);
         }
         Ok(output)
     }

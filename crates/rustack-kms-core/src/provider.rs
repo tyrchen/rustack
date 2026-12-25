@@ -2,7 +2,6 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use chrono::Utc;
 use rustack_kms_model::{
     error::{KmsError, KmsErrorCode},
     input::{
@@ -174,7 +173,7 @@ impl RustackKms {
             key_state: KeyState::Enabled,
             description: input.description.unwrap_or_default(),
             enabled: true,
-            creation_date: Utc::now(),
+            creation_date: rustack_core::clock::global().now_utc(),
             deletion_date: None,
             pending_deletion_window_in_days: None,
             origin: OriginType::AwsKms,
@@ -323,7 +322,8 @@ impl RustackKms {
                 format!("PendingWindowInDays must be between 7 and 30, got {days}"),
             ));
         }
-        let deletion_date = Utc::now() + chrono::Duration::days(i64::from(days));
+        let deletion_date =
+            rustack_core::clock::global().now_utc() + chrono::Duration::days(i64::from(days));
 
         key.key_state = KeyState::PendingDeletion;
         key.enabled = false;
@@ -942,7 +942,7 @@ impl RustackKms {
             ));
         }
 
-        let now = Utc::now();
+        let now = rustack_core::clock::global().now_utc();
         self.store.put_alias(AliasEntry {
             alias_name: input.alias_name.clone(),
             alias_arn: self.alias_arn(&input.alias_name),
@@ -1013,7 +1013,7 @@ impl RustackKms {
                 )
             })?;
         alias_ref.target_key_id = key_id;
-        alias_ref.last_updated_date = Utc::now();
+        alias_ref.last_updated_date = rustack_core::clock::global().now_utc();
         Ok(())
     }
 
@@ -1153,7 +1153,7 @@ impl RustackKms {
             operations: input.operations.clone(),
             constraints: input.constraints.clone(),
             name: input.name.clone(),
-            creation_date: Utc::now(),
+            creation_date: rustack_core::clock::global().now_utc(),
             retired: false,
             issuing_account: format!("arn:aws:iam::{}:root", self.config.default_account_id),
         };

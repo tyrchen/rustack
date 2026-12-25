@@ -284,7 +284,7 @@ impl RustackSns {
         let tags: HashMap<String, String> =
             input.tags.into_iter().map(|t| (t.key, t.value)).collect();
 
-        let now = chrono::Utc::now().timestamp().unsigned_abs();
+        let now = rustack_core::clock::global().now_secs().unsigned_abs();
 
         let topic = TopicRecord {
             arn: arn.clone(),

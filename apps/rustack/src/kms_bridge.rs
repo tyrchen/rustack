@@ -8,6 +8,8 @@ use std::sync::Arc;
 #[cfg(feature = "kms")]
 use base64::Engine;
 #[cfg(feature = "kms")]
+use rustack_core::faults::FaultRegistry;
+#[cfg(feature = "kms")]
 use rustack_kms_core::provider::RustackKms;
 #[cfg(feature = "kms")]
 use rustack_kms_model::input::{CreateAliasInput, CreateKeyInput, DecryptInput, EncryptInput};
@@ -21,6 +23,7 @@ pub(crate) struct LocalKmsCryptoBridge {
     #[cfg(feature = "iam")]
     iam: Option<Arc<rustack_iam_core::provider::RustackIam>>,
     iam_enforce: bool,
+    faults: Option<Arc<FaultRegistry>>,
 }
 
 #[cfg(feature = "kms")]
@@ -37,7 +40,24 @@ impl LocalKmsCryptoBridge {
             #[cfg(feature = "iam")]
             iam,
             iam_enforce,
+            faults: None,
         }
+    }
+
+    /// Attach a [`FaultRegistry`] so cascading `DependencyOutage { dependency: "kms" }`
+    /// chaos rules propagate into SSM `SecureString` and Secrets Manager operations.
+    pub(crate) fn with_faults(mut self, faults: Arc<FaultRegistry>) -> Self {
+        self.faults = Some(faults);
+        self
+    }
+
+    fn check_dependency_chaos(&self) -> Result<(), String> {
+        if let Some(ref faults) = self.faults
+            && let Some((code, msg)) = faults.evaluate_dependency("kms")
+        {
+            return Err(format!("{code}: {msg}"));
+        }
+        Ok(())
     }
 
     fn ensure_key(&self, key_id: Option<&str>) -> Result<String, String> {
@@ -104,6 +124,7 @@ impl LocalKmsCryptoBridge {
     }
 
     fn encrypt_bytes(&self, key_id: Option<&str>, plaintext: &[u8]) -> Result<String, String> {
+        self.check_dependency_chaos()?;
         let resolved_key = self.ensure_key(key_id)?;
         self.check_iam("kms:Encrypt", &resolved_key)?;
         let out = self
@@ -121,6 +142,7 @@ impl LocalKmsCryptoBridge {
     }
 
     fn decrypt_bytes(&self, ciphertext_b64: &str) -> Result<Vec<u8>, String> {
+        self.check_dependency_chaos()?;
         let blob = base64::engine::general_purpose::STANDARD
             .decode(ciphertext_b64)
             .map_err(|e| format!("Invalid KMS ciphertext base64: {e}"))?;

@@ -48,6 +48,12 @@ struct ChaosAssertions {
     max_projected_monthly_usd: Option<f64>,
     #[serde(default)]
     require_no_distortion: bool,
+    #[serde(default)]
+    min_resilience_score: Option<u8>,
+    #[serde(default)]
+    max_retry_amplification: Option<f64>,
+    #[serde(default)]
+    max_errors_during_chaos: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,6 +104,7 @@ pub(super) fn golden_chaos_preset(name: &str) -> Result<ChaosScenarioFile> {
             start_after_ms: None,
             duration_ms: None,
             phase: rustack_core::faults::FaultPhase::PreExecution,
+            waveform: None,
             action,
         };
     match name {
@@ -231,6 +238,64 @@ pub(super) fn golden_chaos_preset(name: &str) -> Result<ChaosScenarioFile> {
                 ),
             ],
             assertions: ChaosAssertions::default(),
+            invariants: Vec::new(),
+        }),
+        "kms-blast-radius" => Ok(ChaosScenarioFile {
+            name: "preset:kms-blast-radius".to_owned(),
+            seed: Some(777),
+            physics: None,
+            clock_advance_seconds: None,
+            faults: vec![base_rule(
+                "*",
+                None,
+                None,
+                1.0,
+                FaultAction::DependencyOutage {
+                    dependency: "kms".to_owned(),
+                    code: "KMSThrottlingException".to_owned(),
+                    message: Some("Cascading KMS blast-radius drill".to_owned()),
+                },
+            )],
+            assertions: ChaosAssertions {
+                min_resilience_score: Some(70),
+                ..ChaosAssertions::default()
+            },
+            invariants: Vec::new(),
+        }),
+        "ramp-up-circuit-breaker" => Ok(ChaosScenarioFile {
+            name: "preset:ramp-up-circuit-breaker".to_owned(),
+            seed: Some(888),
+            physics: None,
+            clock_advance_seconds: Some(15),
+            faults: vec![FaultRuleSpec {
+                service: "dynamodb".to_owned(),
+                operation: None,
+                resource: None,
+                key_prefix: None,
+                region: None,
+                az: None,
+                probability: Some(1.0),
+                after: 0,
+                count: None,
+                start_after_ms: None,
+                duration_ms: Some(60_000),
+                phase: rustack_core::faults::FaultPhase::PreExecution,
+                waveform: Some(rustack_core::faults::FaultWaveform::RampUp {
+                    start_probability: 0.0,
+                    end_probability: 0.8,
+                    duration_ms: 30_000,
+                }),
+                action: FaultAction::Error {
+                    code: "ThrottlingException".to_owned(),
+                    message: Some("Ramp-up brownout".to_owned()),
+                    status_code: Some(400),
+                    cancellation_reason: None,
+                },
+            }],
+            assertions: ChaosAssertions {
+                min_resilience_score: Some(70),
+                ..ChaosAssertions::default()
+            },
             invariants: Vec::new(),
         }),
         other => bail!(
@@ -628,5 +693,63 @@ async fn verify_chaos_assertions(
             ));
         }
     }
+    verify_scorecard_assertions(endpoint, headers, assertions, &mut failures).await?;
     Ok(failures)
+}
+
+async fn verify_scorecard_assertions(
+    endpoint: &str,
+    headers: &[(&str, &str)],
+    assertions: &ChaosAssertions,
+    failures: &mut Vec<String>,
+) -> Result<()> {
+    if assertions.min_resilience_score.is_none()
+        && assertions.max_retry_amplification.is_none()
+        && assertions.max_errors_during_chaos.is_none()
+    {
+        return Ok(());
+    }
+    let (_, sc_raw) = http_request(
+        endpoint,
+        Method::GET,
+        "/_rustack/chaos/scorecard",
+        headers,
+        None,
+    )
+    .await?;
+    let sc: serde_json::Value = serde_json::from_slice(&sc_raw).unwrap_or_default();
+    if let Some(min_score) = assertions.min_resilience_score {
+        let actual = sc
+            .get("resilienceScore")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if actual < u64::from(min_score) {
+            failures.push(format!(
+                "resilienceScore {actual} below minResilienceScore {min_score}"
+            ));
+        }
+    }
+    if let Some(max_amp) = assertions.max_retry_amplification {
+        let actual = sc
+            .get("retryAmplificationRatio")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1.0);
+        if actual > max_amp {
+            failures.push(format!(
+                "retryAmplificationRatio {actual:.2} exceeded maxRetryAmplification {max_amp:.2}"
+            ));
+        }
+    }
+    if let Some(max_errs) = assertions.max_errors_during_chaos {
+        let actual = sc
+            .get("errorsDuringChaos")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if actual > max_errs {
+            failures.push(format!(
+                "errorsDuringChaos {actual} exceeded maxErrorsDuringChaos {max_errs}"
+            ));
+        }
+    }
+    Ok(())
 }

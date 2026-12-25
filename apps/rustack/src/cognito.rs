@@ -208,6 +208,8 @@ pub(crate) struct RustackCognito {
     refresh_tokens: DashMap<String, (String, String, String)>,
     /// Revoked access tokens (via `GlobalSignOut`).
     revoked_tokens: DashMap<String, ()>,
+    /// Optional shared chaos fault registry for cascading `cognito-idp` dependency outages.
+    faults: Option<Arc<rustack_core::faults::FaultRegistry>>,
 }
 
 impl RustackCognito {
@@ -220,7 +222,13 @@ impl RustackCognito {
             client_to_pool: DashMap::new(),
             refresh_tokens: DashMap::new(),
             revoked_tokens: DashMap::new(),
+            faults: None,
         }
+    }
+
+    pub(crate) fn with_faults(mut self, faults: Arc<rustack_core::faults::FaultRegistry>) -> Self {
+        self.faults = Some(faults);
+        self
     }
 
     /// Clear all Cognito User Pools, clients, users, refresh tokens, and revocations.
@@ -234,6 +242,11 @@ impl RustackCognito {
     /// Cryptographically verify an RS256 JWT issued by any local Cognito User Pool
     /// (checking signature, revocation, and `SimClock` expiration).
     pub(crate) fn verify_rs256_jwt(&self, token: &str) -> Result<Value, String> {
+        if let Some(ref faults) = self.faults
+            && let Some((code, msg)) = faults.evaluate_dependency("cognito-idp")
+        {
+            return Err(format!("{code}: {msg}"));
+        }
         if self.revoked_tokens.contains_key(token) {
             return Err("token has been revoked".to_owned());
         }

@@ -113,7 +113,8 @@ pub fn build_sns_envelope(params: &EnvelopeParams<'_>) -> Result<String, serde_j
         topic_arn: params.topic_arn.to_owned(),
         subject: params.subject.map(String::from),
         message: params.message.to_owned(),
-        timestamp: chrono::Utc::now()
+        timestamp: rustack_core::clock::global()
+            .now_utc()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string(),
         signature_version: "1".to_owned(),

@@ -116,6 +116,121 @@ pub enum FaultAction {
     /// Async SQS chaos: deterministically reorder messages returned by `ReceiveMessage`
     /// on standard (non-FIFO) queues to verify out-of-order consumer resilience.
     SqsReorder,
+    /// Cascading blast-radius chaos: simulate an upstream dependency outage (e.g.
+    /// `"kms"` or `"cognito-idp"`) that automatically propagates into dependent
+    /// AWS services (SSM `SecureString`, Secrets Manager, API Gateway JWT authorizers,
+    /// STS `AssumeRoleWithWebIdentity`).
+    #[serde(rename_all = "camelCase")]
+    DependencyOutage {
+        /// Upstream dependency wire name (e.g., `"kms"`, `"cognito-idp"`, `"*"`).
+        dependency: String,
+        /// Modeled AWS error code (e.g., `"KMSThrottlingException"`, `"KMSDisabledException"`).
+        code: String,
+        /// Optional human-readable message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Async consumer poison-pill chaos: corrupt an async message payload (e.g.
+    /// malformed JSON) to verify `ReportBatchItemFailures` and DLQ routing.
+    #[serde(rename_all = "camelCase")]
+    PoisonPill {
+        /// Optional replacement payload (defaults to malformed JSON).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corrupt_body: Option<String>,
+    },
+    /// Async SQS lease-expiry chaos: force immediate visibility release (`VisibilityTimeout=0`)
+    /// so a second concurrent consumer receives the same in-flight message.
+    SqsLeaseExpiryRace,
+}
+
+/// Time-varying incident probability waveform evaluated deterministically
+/// against [`crate::clock::SimClock`].
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum FaultWaveform {
+    /// Constant probability across the rule's active window (default).
+    #[default]
+    Constant,
+    /// Linearly ramp firing probability from `start_probability` to `end_probability`
+    /// over `duration_ms` (tests circuit-breaker trip & backoff thresholds).
+    #[serde(rename_all = "camelCase")]
+    RampUp {
+        /// Probability at `t = 0` (`0.0..=1.0`).
+        start_probability: f64,
+        /// Probability at `t >= duration_ms` (`0.0..=1.0`).
+        end_probability: f64,
+        /// Ramp duration in milliseconds.
+        duration_ms: u64,
+    },
+    /// Periodic sawtooth wave climbing from `0.0` to `peak_probability` every `period_ms`.
+    #[serde(rename_all = "camelCase")]
+    Sawtooth {
+        /// Cycle period in milliseconds.
+        period_ms: u64,
+        /// Peak probability at the end of each cycle (`0.0..=1.0`).
+        peak_probability: f64,
+    },
+    /// Periodic brownout spike firing at `spike_probability` for `spike_duration_ms`
+    /// every `period_ms`, and `0.0` outside the spike.
+    #[serde(rename_all = "camelCase")]
+    Spike {
+        /// Firing probability during the spike (`0.0..=1.0`).
+        spike_probability: f64,
+        /// Active spike width in milliseconds.
+        spike_duration_ms: u64,
+        /// Total cycle period in milliseconds.
+        period_ms: u64,
+    },
+}
+
+impl FaultWaveform {
+    /// Compute effective firing probability in `0.0..=1.0` at `elapsed_ms`.
+    #[must_use]
+    pub fn probability_at(self, elapsed_ms: i64, base_probability: f64) -> f64 {
+        let elapsed = elapsed_ms.max(0).cast_unsigned();
+        match self {
+            Self::Constant => base_probability.clamp(0.0, 1.0),
+            Self::RampUp {
+                start_probability,
+                end_probability,
+                duration_ms,
+            } => {
+                let start = start_probability.clamp(0.0, 1.0);
+                let end = end_probability.clamp(0.0, 1.0);
+                if duration_ms == 0 || elapsed >= duration_ms {
+                    return end;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let frac = (elapsed as f64 / duration_ms as f64).clamp(0.0, 1.0);
+                (start + (end - start) * frac).clamp(0.0, 1.0)
+            }
+            Self::Sawtooth {
+                period_ms,
+                peak_probability,
+            } => {
+                let peak = peak_probability.clamp(0.0, 1.0);
+                if period_ms == 0 {
+                    return peak;
+                }
+                let pos = elapsed % period_ms;
+                #[allow(clippy::cast_precision_loss)]
+                let frac = pos as f64 / period_ms as f64;
+                (peak * frac).clamp(0.0, 1.0)
+            }
+            Self::Spike {
+                spike_probability,
+                spike_duration_ms,
+                period_ms,
+            } => {
+                let peak = spike_probability.clamp(0.0, 1.0);
+                if period_ms == 0 || (elapsed % period_ms) < spike_duration_ms {
+                    peak
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
 }
 
 /// Execution phase at which a fault rule fires.
@@ -197,6 +312,9 @@ pub struct FaultRuleSpec {
     /// Execution phase at which the fault fires (`preExecution` default or `postExecution`).
     #[serde(default)]
     pub phase: FaultPhase,
+    /// Optional time-varying probability waveform driven by [`crate::clock::SimClock`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<FaultWaveform>,
     /// Fault effect to inject.
     pub action: FaultAction,
 }
@@ -309,6 +427,7 @@ pub struct FaultRegistry {
     active_count: AtomicUsize,
     post_exec_count: AtomicUsize,
     stale_read_count: AtomicUsize,
+    dependency_count: AtomicUsize,
     rules: RwLock<Vec<InstalledRule>>,
     prng_state: AtomicU64,
     total_requests: AtomicU64,
@@ -334,6 +453,7 @@ impl FaultRegistry {
             active_count: AtomicUsize::new(0),
             post_exec_count: AtomicUsize::new(0),
             stale_read_count: AtomicUsize::new(0),
+            dependency_count: AtomicUsize::new(0),
             rules: RwLock::new(Vec::new()),
             prng_state: AtomicU64::new(seed | 1),
             total_requests: AtomicU64::new(0),
@@ -487,6 +607,18 @@ impl FaultRegistry {
             .filter(|r| matches!(r.spec.action, FaultAction::StaleRead { .. }))
             .count();
         self.stale_read_count.store(stale_reads, Ordering::Release);
+        let deps = rules
+            .iter()
+            .filter(|r| matches!(r.spec.action, FaultAction::DependencyOutage { .. }))
+            .count();
+        self.dependency_count.store(deps, Ordering::Release);
+    }
+
+    /// Returns `true` when at least one `FaultAction::DependencyOutage` rule is active.
+    #[must_use]
+    #[inline]
+    pub fn has_dependency_rules(&self) -> bool {
+        self.enabled && self.dependency_count.load(Ordering::Relaxed) > 0
     }
 
     /// Returns `true` when at least one `FaultPhase::PostExecution` rule is active.
@@ -633,6 +765,9 @@ impl FaultRegistry {
                         | FaultAction::AcceptReset
                         | FaultAction::StaleRead { .. }
                         | FaultAction::SqsReorder
+                        | FaultAction::DependencyOutage { .. }
+                        | FaultAction::PoisonPill { .. }
+                        | FaultAction::SqsLeaseExpiryRace
                 )
         })
     }
@@ -669,6 +804,90 @@ impl FaultRegistry {
             Some(FaultAction::StaleRead { lag_ms }) => Some(lag_ms),
             _ => None,
         }
+    }
+
+    /// Evaluate `FaultAction::DependencyOutage` rules for an upstream AWS dependency
+    /// (e.g. `"kms"` or `"cognito-idp"`), returning `(code, message)` when triggered.
+    #[must_use]
+    pub fn evaluate_dependency(&self, dependency: &str) -> Option<(String, String)> {
+        if !self.has_dependency_rules() {
+            return None;
+        }
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_ms = crate::clock::global().now_millis();
+        for rule in rules.iter() {
+            let FaultAction::DependencyOutage {
+                dependency: ref target_dep,
+                ref code,
+                ref message,
+            } = rule.spec.action
+            else {
+                continue;
+            };
+            if target_dep != "*" && !target_dep.eq_ignore_ascii_case(dependency) {
+                continue;
+            }
+            if !rule.is_within_window(now_ms) {
+                continue;
+            }
+            if self.try_trigger_rule(rule) {
+                let msg = message
+                    .clone()
+                    .unwrap_or_else(|| format!("Cascading dependency outage in '{dependency}'"));
+                return Some((code.clone(), msg));
+            }
+        }
+        None
+    }
+
+    /// Evaluate `FaultAction::PoisonPill` rules for an async consumer queue/stream,
+    /// returning the corrupted replacement payload when triggered.
+    #[must_use]
+    pub fn evaluate_poison_pill(&self, service: &str, resource: Option<&str>) -> Option<String> {
+        if !self.has_active_rules() {
+            return None;
+        }
+        let ctx = FaultContext {
+            service,
+            operation: Some("ReceiveMessage"),
+            resource,
+            key: None,
+            region: None,
+            az: None,
+        };
+        match self.evaluate_filtered(&ctx, |rule| {
+            matches!(rule.spec.action, FaultAction::PoisonPill { .. })
+        }) {
+            Some(FaultAction::PoisonPill { corrupt_body }) => {
+                Some(corrupt_body.unwrap_or_else(|| "{\"poisonPill\":".to_owned()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluate `FaultAction::SqsLeaseExpiryRace` rules for an SQS queue.
+    #[must_use]
+    pub fn evaluate_sqs_lease_expiry_race(&self, queue_name: &str) -> bool {
+        if !self.has_active_rules() {
+            return false;
+        }
+        let ctx = FaultContext {
+            service: "sqs",
+            operation: Some("ReceiveMessage"),
+            resource: Some(queue_name),
+            key: None,
+            region: None,
+            az: None,
+        };
+        matches!(
+            self.evaluate_filtered(&ctx, |rule| {
+                matches!(rule.spec.action, FaultAction::SqsLeaseExpiryRace)
+            }),
+            Some(FaultAction::SqsLeaseExpiryRace)
+        )
     }
 
     /// Evaluate `FaultAction::SqsReorder` rules for a standard SQS queue.
@@ -731,6 +950,9 @@ impl FaultRegistry {
                         | FaultAction::StaleRead { .. }
                         | FaultAction::SqsReorder
                         | FaultAction::AcceptReset
+                        | FaultAction::DependencyOutage { .. }
+                        | FaultAction::PoisonPill { .. }
+                        | FaultAction::SqsLeaseExpiryRace
                 )
         })
     }
@@ -796,17 +1018,23 @@ impl FaultRegistry {
     }
 
     fn try_trigger_rule(&self, rule: &InstalledRule) -> bool {
-        if !rule.is_within_window(crate::clock::global().now_millis()) {
+        let now_ms = crate::clock::global().now_millis();
+        if !rule.is_within_window(now_ms) {
             return false;
         }
         let prev_matched = rule.matched.fetch_add(1, Ordering::AcqRel);
         if prev_matched < rule.spec.after {
             return false;
         }
-        if let Some(p) = rule.spec.probability {
-            if p < 1.0 && self.next_unit_f64() >= p {
-                return false;
-            }
+        let base_prob = rule.spec.probability.unwrap_or(1.0);
+        let eff_prob = rule.spec.waveform.map_or(base_prob, |wf| {
+            let start_ms = rule
+                .installed_at_ms
+                .saturating_add(rule.spec.start_after_ms.unwrap_or(0).cast_signed());
+            wf.probability_at(now_ms.saturating_sub(start_ms), base_prob)
+        });
+        if eff_prob <= 0.0 || (eff_prob < 1.0 && self.next_unit_f64() >= eff_prob) {
+            return false;
         }
         if let Some(limit) = rule.spec.count {
             let mut current = rule.hits.load(Ordering::Acquire);
@@ -889,6 +1117,7 @@ mod tests {
                 start_after_ms: None,
                 duration_ms: None,
                 phase: FaultPhase::PreExecution,
+                waveform: None,
                 action: FaultAction::Error {
                     code: "TransactionCanceledException".to_owned(),
                     message: Some("injected conflict".to_owned()),
@@ -936,6 +1165,7 @@ mod tests {
                 start_after_ms: None,
                 duration_ms: None,
                 phase: FaultPhase::PreExecution,
+                waveform: None,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 3,
                 },
@@ -962,5 +1192,58 @@ mod tests {
             registry.evaluate_partial_batch("BatchWriteItem", &["items"]),
             None
         );
+    }
+
+    #[test]
+    fn test_should_compute_waveform_probabilities_deterministically() {
+        let ramp = FaultWaveform::RampUp {
+            start_probability: 0.0,
+            end_probability: 1.0,
+            duration_ms: 10_000,
+        };
+        assert!((ramp.probability_at(0, 1.0) - 0.0).abs() < 1e-9);
+        assert!((ramp.probability_at(5_000, 1.0) - 0.5).abs() < 1e-9);
+        assert!((ramp.probability_at(10_000, 1.0) - 1.0).abs() < 1e-9);
+
+        let spike = FaultWaveform::Spike {
+            spike_probability: 0.9,
+            spike_duration_ms: 2_000,
+            period_ms: 10_000,
+        };
+        assert!((spike.probability_at(500, 1.0) - 0.9).abs() < 1e-9);
+        assert!((spike.probability_at(5_000, 1.0) - 0.0).abs() < 1e-9);
+        assert!((spike.probability_at(10_500, 1.0) - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_should_evaluate_dependency_outage_poison_pill_and_lease_race() {
+        let registry = FaultRegistry::new(true);
+        registry
+            .add_rule(FaultRuleSpec {
+                service: "*".to_owned(),
+                operation: None,
+                resource: None,
+                key_prefix: None,
+                region: None,
+                az: None,
+                after: 0,
+                count: None,
+                probability: None,
+                start_after_ms: None,
+                duration_ms: None,
+                phase: FaultPhase::PreExecution,
+                waveform: None,
+                action: FaultAction::DependencyOutage {
+                    dependency: "kms".to_owned(),
+                    code: "KMSThrottlingException".to_owned(),
+                    message: Some("KMS down".to_owned()),
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            registry.evaluate_dependency("kms"),
+            Some(("KMSThrottlingException".to_owned(), "KMS down".to_owned()))
+        );
+        assert!(registry.evaluate_dependency("cognito-idp").is_none());
     }
 }

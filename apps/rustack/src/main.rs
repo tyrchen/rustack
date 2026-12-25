@@ -423,7 +423,7 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                 target_rps,
             }))
         }
-        "chaos" => {
+        "chaos" | "gameday" => {
             if rest.first().map(String::as_str) != Some("run") {
                 return Some(CliAction::UnknownFlag(
                     "chaos requires `run <scenario.yaml>` or `run --preset <name>`".to_owned(),
@@ -1351,7 +1351,10 @@ fn build_services_with_runtime(
         let listen =
             settings::var("GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:4566".to_owned());
         let issuer_base = format!("http://{listen}");
-        let provider = Arc::new(cognito::RustackCognito::new(region, account, issuer_base));
+        let provider = Arc::new(
+            cognito::RustackCognito::new(region, account, issuer_base)
+                .with_faults(Arc::clone(faults)),
+        );
         workers.register_resettable(
             rustack_core::ServiceId::CognitoIdp,
             Arc::clone(&provider),
@@ -1389,13 +1392,16 @@ fn build_services_with_runtime(
         if let Some((_, ref kms)) = kms_provider_arc {
             let iam_enforce =
                 settings::var("RUSTACK_IAM_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("enforce"));
-            ssm = ssm.with_kms_crypto(Arc::new(kms_bridge::LocalKmsCryptoBridge::new(
-                Arc::clone(kms),
-                "alias/aws/ssm",
-                #[cfg(feature = "iam")]
-                workers.iam.clone(),
-                iam_enforce,
-            )));
+            ssm = ssm.with_kms_crypto(Arc::new(
+                kms_bridge::LocalKmsCryptoBridge::new(
+                    Arc::clone(kms),
+                    "alias/aws/ssm",
+                    #[cfg(feature = "iam")]
+                    workers.iam.clone(),
+                    iam_enforce,
+                )
+                .with_faults(Arc::clone(faults)),
+            ));
         }
         let ssm_provider = Arc::new(ssm);
         providers.register_ssm(Arc::clone(&ssm_provider));
@@ -1737,13 +1743,16 @@ fn build_services_with_runtime(
         if let Some((_, ref kms)) = kms_provider_arc {
             let iam_enforce =
                 settings::var("RUSTACK_IAM_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("enforce"));
-            sm = sm.with_kms_crypto(Arc::new(kms_bridge::LocalKmsCryptoBridge::new(
-                Arc::clone(kms),
-                "alias/aws/secretsmanager",
-                #[cfg(feature = "iam")]
-                workers.iam.clone(),
-                iam_enforce,
-            )));
+            sm = sm.with_kms_crypto(Arc::new(
+                kms_bridge::LocalKmsCryptoBridge::new(
+                    Arc::clone(kms),
+                    "alias/aws/secretsmanager",
+                    #[cfg(feature = "iam")]
+                    workers.iam.clone(),
+                    iam_enforce,
+                )
+                .with_faults(Arc::clone(faults)),
+            ));
         }
         let sm_provider = Arc::new(sm);
         workers.register_resettable(
