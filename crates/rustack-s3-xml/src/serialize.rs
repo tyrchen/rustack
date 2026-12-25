@@ -1293,7 +1293,7 @@ impl S3Serialize for GetObjectAttributesParts {
         writer
             .create_element("ObjectParts")
             .write_inner_content(|w| {
-                write_optional_i32(w, "TotalPartsCount", self.total_parts_count)?;
+                write_optional_i32(w, "PartsCount", self.total_parts_count)?;
                 write_optional_text(w, "PartNumberMarker", self.part_number_marker.as_deref())?;
                 write_optional_text(
                     w,

@@ -852,20 +852,9 @@ async fn serve(
             }
             result = listener.accept() => {
                 let (stream, peer_addr) = result.context("accept gateway connection")?;
-                // L4 AcceptReset chaos (never applies to --admin-listen).
-                if service.faults().has_active_rules()
-                    && matches!(
-                        service.faults().evaluate_gateway(&rustack_core::faults::FaultContext {
-                            service: "tcp",
-                            operation: Some("Accept"),
-                            resource: None,
-                            key: None,
-                            region: None,
-                            az: None,
-                        }),
-                        Some(rustack_core::faults::FaultAction::AcceptReset)
-                    )
-                {
+                // L4 AcceptReset chaos (never applies to --admin-listen and never
+                // consumes hit counters on wildcard HTTP fault rules).
+                if service.faults().evaluate_accept_reset() {
                     drop(stream);
                     continue;
                 }

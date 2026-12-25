@@ -403,7 +403,13 @@ impl EvalContext<'_> {
         for action in &sorted_set_actions {
             self.apply_set_action(&mut result, action)?;
         }
-        for path in &update.remove_paths {
+        // Sort REMOVE paths by descending last list index so removing multiple
+        // elements from the same list (e.g. `REMOVE arr[0], arr[2]`) evaluates
+        // indices against the pre-update list without shifting earlier targets.
+        let mut sorted_remove_paths: Vec<_> = update.remove_paths.iter().collect();
+        sorted_remove_paths.sort_by_key(|path| std::cmp::Reverse(extract_last_index(path)));
+
+        for path in &sorted_remove_paths {
             apply_remove(&mut result, path, self.names)?;
         }
         for action in &update.add_actions {

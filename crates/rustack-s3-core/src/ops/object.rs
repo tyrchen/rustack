@@ -20,6 +20,7 @@ use rustack_s3_model::{
     types::{
         ChecksumType, CopyObjectResult, DeletedObject, MetadataDirective, ObjectCannedACL,
         ObjectLockLegalHoldStatus, ObjectLockMode, ServerSideEncryption, StorageClass,
+        TaggingDirective,
     },
 };
 use tracing::debug;
@@ -652,7 +653,9 @@ impl RustackS3 {
             content_length: Some(content_length),
             content_range,
             content_type: override_content_type.or(content_type),
-            expires: override_expires.map(|dt| dt.to_rfc2822()),
+            expires: override_expires
+                .map(|dt| dt.to_rfc2822())
+                .or(obj_meta.expires),
             e_tag: Some(obj_etag),
             last_modified: Some(obj_last_modified),
             metadata,
@@ -815,7 +818,9 @@ impl RustackS3 {
             content_length: Some(content_length),
             content_range,
             content_type: override_content_type.or(content_type),
-            expires: override_expires.map(|dt| dt.to_rfc2822()),
+            expires: override_expires
+                .map(|dt| dt.to_rfc2822())
+                .or_else(|| obj.metadata.expires.clone()),
             e_tag: Some(obj.etag.clone()),
             last_modified: Some(obj.last_modified),
             metadata,
@@ -1086,15 +1091,30 @@ impl RustackS3 {
             .map_err(|e| S3ServiceError::Internal(anyhow::anyhow!("{e}")).into_s3_error())?;
 
         // Determine metadata: use source metadata unless MetadataDirective is REPLACE.
-        let metadata = if input
+        let mut metadata = if input
             .metadata_directive
             .as_ref()
             .is_some_and(|d| *d == MetadataDirective::Replace)
         {
             build_metadata_for_copy(&input)
         } else {
-            src_metadata
+            src_metadata.clone()
         };
+
+        // Honor TaggingDirective independently of MetadataDirective (AWS default is COPY).
+        if input
+            .tagging_directive
+            .as_ref()
+            .is_some_and(|d| *d == TaggingDirective::Replace)
+        {
+            metadata.tagging = input
+                .tagging
+                .as_deref()
+                .map(parse_tagging_header)
+                .unwrap_or_default();
+        } else {
+            metadata.tagging = src_metadata.tagging;
+        }
 
         let storage_class = input
             .storage_class
@@ -1255,7 +1275,7 @@ fn build_metadata_for_copy(input: &CopyObjectInput) -> ObjectMetadata {
         content_disposition: input.content_disposition.clone(),
         content_language: input.content_language.clone(),
         cache_control: input.cache_control.clone(),
-        expires: None,
+        expires: input.expires.clone(),
         user_metadata,
         sse_algorithm: input
             .server_side_encryption

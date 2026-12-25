@@ -17,7 +17,7 @@ use rustack_s3_model::{
         ListMultipartUploadsOutput, ListPartsOutput, UploadPartCopyOutput, UploadPartOutput,
     },
     types::{
-        ChecksumAlgorithm, ChecksumType, CopyPartResult, Initiator,
+        ChecksumAlgorithm, ChecksumType, CommonPrefix, CopyPartResult, Initiator,
         MultipartUpload as ModelMultipartUpload, Part, StorageClass,
     },
 };
@@ -683,8 +683,10 @@ impl RustackS3 {
             .get_bucket(&bucket_name)
             .map_err(S3ServiceError::into_s3_error)?;
 
-        // Remove the upload metadata (idempotent: no error if already gone).
-        bucket.multipart_uploads.remove(&upload_id);
+        // Remove the upload metadata; return NoSuchUpload if it does not exist.
+        if bucket.multipart_uploads.remove(&upload_id).is_none() {
+            return Err(S3ServiceError::NoSuchUpload { upload_id }.into_s3_error());
+        }
 
         // Clean up storage parts.
         self.storage.abort_multipart(&bucket_name, &upload_id);
@@ -806,20 +808,37 @@ impl RustackS3 {
             .map_err(S3ServiceError::into_s3_error)?;
 
         let prefix = input.prefix.unwrap_or_default();
+        let delimiter = input.delimiter.clone().filter(|d| !d.is_empty());
         let max_uploads = input.max_uploads.unwrap_or(1000) as usize;
 
-        let mut uploads: Vec<MultipartUpload> = bucket
+        let mut uploads: Vec<MultipartUpload> = Vec::new();
+        let mut common_prefix_set = std::collections::BTreeSet::new();
+
+        for entry in bucket
             .multipart_uploads
             .iter()
             .filter(|entry| entry.key.starts_with(&prefix))
-            .map(|entry| entry.value().clone())
-            .collect();
+        {
+            if let Some(ref delim) = delimiter {
+                let suffix = &entry.key[prefix.len()..];
+                if let Some(pos) = suffix.find(delim.as_str()) {
+                    let cp = format!("{}{}{}", prefix, &suffix[..pos], delim);
+                    common_prefix_set.insert(cp);
+                    continue;
+                }
+            }
+            uploads.push(entry.value().clone());
+        }
 
         // Sort by key then by initiated time.
         uploads.sort_by(|a, b| a.key.cmp(&b.key).then(a.initiated.cmp(&b.initiated)));
 
         let is_truncated = uploads.len() > max_uploads;
         let uploads_to_return = &uploads[..uploads.len().min(max_uploads)];
+        let common_prefixes: Vec<CommonPrefix> = common_prefix_set
+            .into_iter()
+            .map(|p| CommonPrefix { prefix: Some(p) })
+            .collect();
 
         let s3_uploads: Vec<ModelMultipartUpload> = uploads_to_return
             .iter()
@@ -854,7 +873,7 @@ impl RustackS3 {
 
         Ok(ListMultipartUploadsOutput {
             bucket: Some(bucket_name),
-            common_prefixes: Vec::new(),
+            common_prefixes,
             delimiter: input.delimiter,
             encoding_type: None,
             is_truncated: Some(is_truncated),

@@ -133,6 +133,45 @@ impl ResponseCache {
         self.entries.insert(key, entry);
     }
 
+    /// Evict cached entries for `distribution_id` matching any of the CloudFront invalidation
+    /// `paths` (supporting exact paths like `/file.txt` and trailing wildcards like `/*` or
+    /// `/assets/*`).
+    pub fn invalidate(&self, distribution_id: &str, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let dist_prefix = format!("{distribution_id}:");
+        self.entries.retain(|key, _| {
+            let Some(after_dist) = key.strip_prefix(&dist_prefix) else {
+                return true;
+            };
+            let Some((_, path_and_query)) = after_dist.split_once(':') else {
+                return true;
+            };
+            let req_path = path_and_query
+                .split_once('?')
+                .map_or(path_and_query, |(p, _)| p);
+            !paths.iter().any(|pattern| {
+                let normalized = if pattern.starts_with('/') {
+                    pattern.as_str()
+                } else {
+                    // AWS requires leading '/', but match defensively.
+                    pattern.as_str()
+                };
+                if let Some(prefix) = normalized.strip_suffix('*') {
+                    req_path.starts_with(prefix)
+                } else {
+                    req_path == normalized
+                }
+            })
+        });
+    }
+
+    /// Clear all cached entries across every distribution.
+    pub fn clear(&self) {
+        self.entries.clear();
+    }
+
     /// Export cache metadata and response bodies into a snapshot staging directory.
     ///
     /// # Errors

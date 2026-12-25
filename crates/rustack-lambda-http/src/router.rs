@@ -125,7 +125,7 @@ fn normalize_date_prefix(path: &str) -> Option<String> {
     // route matcher can find the operation.
     let canonical_date = if rest.starts_with("functions") {
         // Function URLs use 2021-10-31, everything else uses 2015-03-31.
-        let is_url_path = rest.contains("/url") || rest.ends_with("/urls");
+        let is_url_path = rest.ends_with("/url") || rest.ends_with("/urls");
         if is_url_path {
             "2021-10-31"
         } else {

@@ -13,6 +13,12 @@ pub fn validate_namespace(namespace: &str) -> Result<(), CloudWatchError> {
             "Namespace must be between 1 and 255 characters.",
         ));
     }
+    if namespace.starts_with(':') {
+        return Err(CloudWatchError::with_message(
+            CloudWatchErrorCode::InvalidParameterValueException,
+            "Namespace must not start with ':'.",
+        ));
+    }
     Ok(())
 }
 

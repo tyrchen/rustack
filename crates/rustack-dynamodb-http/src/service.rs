@@ -150,14 +150,15 @@ async fn process_request<H: DynamoDBHandler>(
     };
 
     // Optional data-plane namespace isolation (`X-Rustack-Namespace: <ns>`).
-    let dispatch_body = if let Some(ns) = parts
+    let isolated_ns_prefix = parts
         .headers
         .get("x-rustack-namespace")
         .and_then(|v| v.to_str().ok())
         .and_then(rustack_core::tenant::normalize_isolated_namespace)
-    {
-        rewrite_dynamodb_namespace_body(&body, &rustack_core::tenant::dynamodb_namespace_prefix(ns))
-            .unwrap_or(body)
+        .map(rustack_core::tenant::dynamodb_namespace_prefix);
+
+    let dispatch_body = if let Some(ref prefix) = isolated_ns_prefix {
+        rewrite_dynamodb_namespace_body(&body, prefix).unwrap_or(body)
     } else {
         body
     };
@@ -167,6 +168,13 @@ async fn process_request<H: DynamoDBHandler>(
         Ok(response) => response,
         Err(err) => error_to_response(&err, request_id),
     };
+
+    if op == rustack_dynamodb_model::operations::DynamoDBOperation::ListTables
+        && response.status().is_success()
+    {
+        response =
+            filter_list_tables_namespace_response(response, isolated_ns_prefix.as_deref()).await;
+    }
 
     if let Some(redacted) = captured_body {
         if let Some(telemetry) = response
@@ -227,6 +235,55 @@ fn rewrite_dynamodb_namespace_body(body: &Bytes, prefix: &str) -> Option<Bytes> 
         return None;
     }
     serde_json::to_vec(&val).ok().map(Bytes::from)
+}
+
+async fn filter_list_tables_namespace_response(
+    response: http::Response<DynamoDBResponseBody>,
+    ns_prefix: Option<&str>,
+) -> http::Response<DynamoDBResponseBody> {
+    use http_body_util::BodyExt;
+
+    let (mut parts, body) = response.into_parts();
+    let Ok(collected) = body.collect().await else {
+        return http::Response::from_parts(parts, DynamoDBResponseBody::empty());
+    };
+    let bytes = collected.to_bytes();
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return http::Response::from_parts(parts, DynamoDBResponseBody::from_bytes(bytes));
+    };
+    if let Some(names) = val
+        .get_mut("TableNames")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        let filtered: Vec<serde_json::Value> = names
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter_map(|name| match ns_prefix {
+                Some(prefix) => name
+                    .strip_prefix(prefix)
+                    .map(|stripped| serde_json::Value::String(stripped.to_owned())),
+                None => (!name.starts_with("__ns__"))
+                    .then(|| serde_json::Value::String(name.to_owned())),
+            })
+            .collect();
+        *names = filtered;
+    }
+    if let Some(last) = val
+        .get("LastEvaluatedTableName")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    {
+        if let Some(prefix) = ns_prefix {
+            if let Some(stripped) = last.strip_prefix(prefix) {
+                val["LastEvaluatedTableName"] = serde_json::Value::String(stripped.to_owned());
+            } else if let Some(obj) = val.as_object_mut() {
+                obj.remove("LastEvaluatedTableName");
+            }
+        }
+    }
+    let out = serde_json::to_vec(&val).unwrap_or_else(|_| bytes.to_vec());
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    http::Response::from_parts(parts, DynamoDBResponseBody::from_json(out))
 }
 
 /// Collect the incoming body into a single `Bytes` buffer.

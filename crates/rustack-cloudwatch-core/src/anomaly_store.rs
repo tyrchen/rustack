@@ -23,21 +23,38 @@ impl AnomalyStore {
         self.detectors.clear();
     }
 
-    /// Generate a key for an anomaly detector.
+    /// Generate a deterministic key for an anomaly detector.
     fn make_key(detector: &AnomalyDetector) -> String {
         if let Some(ref single) = detector.single_metric_anomaly_detector {
-            let dims = single
+            let mut dims: Vec<String> = single
                 .dimensions
                 .iter()
                 .map(|dim| format!("{}={}", dim.name, dim.value))
-                .collect::<Vec<_>>()
-                .join(",");
+                .collect();
+            dims.sort();
             format!(
                 "{}/{}/{}/{}",
                 single.namespace.as_deref().unwrap_or(""),
                 single.metric_name.as_deref().unwrap_or(""),
                 single.stat.as_deref().unwrap_or(""),
-                dims,
+                dims.join(","),
+            )
+        } else if detector.namespace.is_some()
+            || detector.metric_name.is_some()
+            || detector.stat.is_some()
+        {
+            let mut dims: Vec<String> = detector
+                .dimensions
+                .iter()
+                .map(|dim| format!("{}={}", dim.name, dim.value))
+                .collect();
+            dims.sort();
+            format!(
+                "{}/{}/{}/{}",
+                detector.namespace.as_deref().unwrap_or(""),
+                detector.metric_name.as_deref().unwrap_or(""),
+                detector.stat.as_deref().unwrap_or(""),
+                dims.join(","),
             )
         } else {
             uuid::Uuid::new_v4().to_string()

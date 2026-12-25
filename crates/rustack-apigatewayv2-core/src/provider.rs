@@ -438,18 +438,21 @@ impl RustackApiGatewayV2 {
     /// List all APIs.
     pub fn get_apis(
         &self,
-        _input: GetApisInput,
+        input: GetApisInput,
     ) -> Result<GetApisResponse, ApiGatewayV2ServiceError> {
-        let items: Vec<Api> = self
+        let mut all: Vec<Api> = self
             .store
             .apis
             .iter()
             .map(|entry| api_record_to_api(entry.value()))
             .collect();
-        Ok(GetApisResponse {
-            items,
-            next_token: None,
-        })
+        all.sort_by(|a, b| a.api_id.cmp(&b.api_id));
+        let (items, next_token) = paginate_items(
+            all,
+            input.max_results.as_deref(),
+            input.next_token.as_deref(),
+        );
+        Ok(GetApisResponse { items, next_token })
     }
 
     // ---------------------------------------------------------------
@@ -622,11 +625,14 @@ impl RustackApiGatewayV2 {
                 input.api_id
             ))
         })?;
-        let items: Vec<Route> = api.routes.values().map(route_record_to_route).collect();
-        Ok(GetRoutesResponse {
-            items,
-            next_token: None,
-        })
+        let mut all: Vec<Route> = api.routes.values().map(route_record_to_route).collect();
+        all.sort_by(|a, b| a.route_id.cmp(&b.route_id));
+        let (items, next_token) = paginate_items(
+            all,
+            input.max_results.as_deref(),
+            input.next_token.as_deref(),
+        );
+        Ok(GetRoutesResponse { items, next_token })
     }
 
     // ---------------------------------------------------------------
@@ -2508,4 +2514,27 @@ fn vpc_link_record_to_vpc_link(vl: &VpcLinkRecord) -> VpcLink {
         vpc_link_status_message: Some("VPC link is ready".to_owned()),
         vpc_link_version: Some(VpcLinkVersion::V2),
     }
+}
+
+fn paginate_items<T>(
+    items: Vec<T>,
+    max_results: Option<&str>,
+    next_token: Option<&str>,
+) -> (Vec<T>, Option<String>) {
+    let start = next_token
+        .and_then(|t| t.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(items.len());
+    let limit = max_results
+        .and_then(|m| m.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(500);
+    let end = start.saturating_add(limit).min(items.len());
+    let next = (end < items.len()).then(|| end.to_string());
+    let page = items
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
+    (page, next)
 }

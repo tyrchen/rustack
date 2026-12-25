@@ -816,33 +816,164 @@ impl RustackSqs {
         })
     }
 
-    // ---- Permission Operations (store only, no enforcement) ----
+    // ---- Permission Operations ----
 
     /// Handle `AddPermission`.
     pub async fn add_permission(
         &self,
         input: AddPermissionInput,
     ) -> Result<AddPermissionOutput, SqsError> {
-        // Accept and store in Policy attribute, but do not enforce.
+        if input.label.is_empty() || input.label.len() > 80 {
+            return Err(SqsError::invalid_parameter_value(
+                "Value for parameter Label is invalid. Reason: Must be 1-80 characters.",
+            ));
+        }
+        if input.aws_account_ids.is_empty() || input.actions.is_empty() {
+            return Err(SqsError::invalid_parameter_value(
+                "AWSAccountIds and Actions must not be empty.",
+            ));
+        }
+
         let handle = self.get_queue(&input.queue_url)?;
+        let queue_arn = handle.metadata.arn.clone();
         let mut attrs: HashMap<String, String> =
             handle.get_attributes(vec!["Policy".to_owned()]).await?;
-        let _policy = attrs.remove("Policy").unwrap_or_else(|| "{}".to_owned());
-        // Simplified: we accept the call but don't modify the policy in detail.
+
+        let mut doc: serde_json::Value = attrs
+            .remove("Policy")
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "Version": "2012-10-17",
+                    "Id": format!("{queue_arn}/SQSDefaultPolicy"),
+                    "Statement": []
+                })
+            });
+
+        let statements = doc
+            .as_object_mut()
+            .and_then(|obj| {
+                obj.entry("Statement")
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                    .as_array_mut()
+            })
+            .ok_or_else(|| SqsError::invalid_parameter_value("Invalid queue Policy document."))?;
+
+        if statements
+            .iter()
+            .any(|s| s.get("Sid").and_then(serde_json::Value::as_str) == Some(input.label.as_str()))
+        {
+            return Err(SqsError::invalid_parameter_value(format!(
+                "Value {} for parameter Label is invalid. Reason: Already exists.",
+                input.label
+            )));
+        }
+
+        let principals: Vec<serde_json::Value> = input
+            .aws_account_ids
+            .iter()
+            .map(|id| {
+                if id == "*" || id.starts_with("arn:") {
+                    serde_json::Value::String(id.clone())
+                } else {
+                    serde_json::Value::String(format!("arn:aws:iam::{id}:root"))
+                }
+            })
+            .collect();
+        let principal_val = if principals.len() == 1 {
+            principals
+                .into_iter()
+                .next()
+                .unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Array(principals)
+        };
+
+        let actions: Vec<serde_json::Value> = input
+            .actions
+            .iter()
+            .map(|a| {
+                let normalized = if a == "*" {
+                    "SQS:*".to_owned()
+                } else if a.contains(':') {
+                    a.clone()
+                } else {
+                    format!("SQS:{a}")
+                };
+                serde_json::Value::String(normalized)
+            })
+            .collect();
+        let action_val = if actions.len() == 1 {
+            actions
+                .into_iter()
+                .next()
+                .unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Array(actions)
+        };
+
+        statements.push(serde_json::json!({
+            "Sid": input.label,
+            "Effect": "Allow",
+            "Principal": { "AWS": principal_val },
+            "Action": action_val,
+            "Resource": queue_arn,
+        }));
+
+        let serialized = serde_json::to_string(&doc).map_err(|e| {
+            SqsError::invalid_parameter_value(format!("Failed to serialize policy: {e}"))
+        })?;
+        let mut update = HashMap::new();
+        update.insert("Policy".to_owned(), serialized);
+        handle.set_attributes(update).await?;
         Ok(AddPermissionOutput {})
     }
 
     /// Handle `RemovePermission`.
-    #[allow(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "Keep the provider API lazy and awaitable like the async handler interface"
-    )]
     pub async fn remove_permission(
         &self,
         input: RemovePermissionInput,
     ) -> Result<RemovePermissionOutput, SqsError> {
-        let _handle = self.get_queue(&input.queue_url)?;
+        let handle = self.get_queue(&input.queue_url)?;
+        let mut attrs: HashMap<String, String> =
+            handle.get_attributes(vec!["Policy".to_owned()]).await?;
+        let raw = attrs.remove("Policy").unwrap_or_default();
+        let mut doc: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+            SqsError::invalid_parameter_value(format!(
+                "Value {} for parameter Label is invalid. Reason: can't find label on queue.",
+                input.label
+            ))
+        })?;
+        let statements = doc
+            .get_mut("Statement")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| {
+                SqsError::invalid_parameter_value(format!(
+                    "Value {} for parameter Label is invalid. Reason: can't find label on queue.",
+                    input.label
+                ))
+            })?;
+        let before = statements.len();
+        statements.retain(|s| {
+            s.get("Sid").and_then(serde_json::Value::as_str) != Some(input.label.as_str())
+        });
+        if statements.len() == before {
+            return Err(SqsError::invalid_parameter_value(format!(
+                "Value {} for parameter Label is invalid. Reason: can't find label on queue.",
+                input.label
+            )));
+        }
+        let next_policy = if statements.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&doc).map_err(|e| {
+                SqsError::invalid_parameter_value(format!("Failed to serialize policy: {e}"))
+            })?
+        };
+        let mut update = HashMap::new();
+        update.insert("Policy".to_owned(), next_policy);
+        handle.set_attributes(update).await?;
         Ok(RemovePermissionOutput {})
     }
 

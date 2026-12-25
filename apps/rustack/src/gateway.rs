@@ -885,7 +885,7 @@ fn extract_request_meta(
         .headers()
         .get("x-rustack-namespace")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
+        .and_then(rustack_core::tenant::normalize_isolated_namespace)
     {
         control.namespaces.observe(ns);
     }
@@ -945,7 +945,16 @@ fn extract_request_meta(
         .get("x-amz-target")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.rsplit_once('.').map(|(_, op)| op))
-        .unwrap_or(req.method().as_str());
+        .unwrap_or_else(|| {
+            if service == "lambda"
+                && *req.method() == Method::POST
+                && req.uri().path().ends_with("/invocations")
+            {
+                "Invoke"
+            } else {
+                req.method().as_str()
+            }
+        });
     let is_write = matches!(
         op,
         "PutItem"

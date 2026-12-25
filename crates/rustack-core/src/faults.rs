@@ -409,13 +409,40 @@ impl FaultRegistry {
     }
 
     /// Evaluate the request context for gateway-level faults (`Error`, `Delay`,
-    /// `TruncateBody`), leaving `PartialBatch` rules untouched so the service
-    /// provider can consume them.
+    /// `TruncateBody`), leaving `PartialBatch` and `AcceptReset` rules untouched
+    /// so their respective boundaries consume them cleanly.
     #[must_use]
     pub fn evaluate_gateway(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
         self.evaluate_filtered(ctx, |rule| {
-            !matches!(rule.spec.action, FaultAction::PartialBatch { .. })
+            !matches!(
+                rule.spec.action,
+                FaultAction::PartialBatch { .. } | FaultAction::AcceptReset
+            )
         })
+    }
+
+    /// Evaluate only L4 TCP `FaultAction::AcceptReset` rules at connection accept
+    /// time, never touching or consuming `matched`/`hits` on HTTP fault rules
+    /// (including wildcard `service: "*"` rules).
+    #[must_use]
+    pub fn evaluate_accept_reset(&self) -> bool {
+        if !self.has_active_rules() {
+            return false;
+        }
+        let ctx = FaultContext {
+            service: "tcp",
+            operation: Some("Accept"),
+            resource: None,
+            key: None,
+            region: None,
+            az: None,
+        };
+        matches!(
+            self.evaluate_filtered(&ctx, |rule| {
+                matches!(rule.spec.action, FaultAction::AcceptReset)
+            }),
+            Some(FaultAction::AcceptReset)
+        )
     }
 
     /// Evaluate only resource-scoped rules (`rule.spec.resource.is_some()`)

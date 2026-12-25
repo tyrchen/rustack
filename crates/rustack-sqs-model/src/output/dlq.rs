@@ -9,6 +9,7 @@ use crate::types::ListMessageMoveTasksResultEntry;
 #[serde(rename_all = "PascalCase")]
 pub struct ListDeadLetterSourceQueuesOutput {
     /// Queue URLs that have a redrive policy targeting the given DLQ.
+    #[serde(rename = "queueUrls")]
     pub queue_urls: Vec<String>,
     /// Pagination token.
     #[serde(skip_serializing_if = "Option::is_none")]
