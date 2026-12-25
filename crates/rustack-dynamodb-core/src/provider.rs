@@ -2507,34 +2507,26 @@ impl RustackDynamoDB {
         })
     }
 
-    /// Validate all write requests in a `BatchWriteItem` call before acquiring
-    /// locks or mutating any table (atomic validation failure).
-    fn validate_batch_write_requests(
+    /// Validate and parse all write requests in a `BatchWriteItem` call in a
+    /// single pass before mutating any table or consuming fault rules.
+    fn prepare_batch_write_tables(
         &self,
-        request_items: &HashMap<String, Vec<WriteRequest>>,
-    ) -> Result<(), DynamoDBError> {
+        request_items: HashMap<String, Vec<WriteRequest>>,
+    ) -> Result<Vec<ValidatedBatchTable>, DynamoDBError> {
+        let mut tables = Vec::with_capacity(request_items.len());
+
         for (table_name, write_requests) in request_items {
-            let table = self.state.require_table(table_name)?;
+            let table = self.state.require_table(&table_name)?;
+            let mut validated_keys: Vec<(PrimaryKey, u64)> =
+                Vec::with_capacity(write_requests.len());
 
-            // Detect duplicate keys within this table's write requests.
-            let key_items: Vec<&HashMap<String, AttributeValue>> = write_requests
-                .iter()
-                .filter_map(|wr| {
-                    wr.put_request
-                        .as_ref()
-                        .map(|p| &p.item)
-                        .or(wr.delete_request.as_ref().map(|d| &d.key))
-                })
-                .collect();
-            detect_duplicate_keys(&table.key_schema, key_items.into_iter())?;
-
-            for wr in write_requests {
+            for wr in &write_requests {
                 if wr.put_request.is_some() == wr.delete_request.is_some() {
                     return Err(DynamoDBError::validation(
                         "Each batch write must contain exactly one action",
                     ));
                 }
-                if let Some(ref put) = wr.put_request {
+                let (key, size_bytes) = if let Some(ref put) = wr.put_request {
                     validate_numbers_in_item(&put.item)?;
                     validate_item_no_empty_sets(&put.item)?;
                     validate_key_not_empty(&table.key_schema, &put.item)?;
@@ -2545,21 +2537,132 @@ impl RustackDynamoDB {
                              {MAX_ITEM_SIZE_BYTES} bytes"
                         )));
                     }
-                    extract_primary_key(&table.key_schema, &put.item)
+                    let pk = extract_primary_key(&table.key_schema, &put.item)
                         .map_err(storage_error_to_dynamodb)?;
+                    (pk, size)
                 } else if let Some(ref del) = wr.delete_request {
                     validate_key_only_has_key_attrs(&table.key_schema, &del.key)?;
                     validate_key_not_empty(&table.key_schema, &del.key)?;
                     validate_numbers_in_item(&del.key)?;
-                    extract_primary_key(&table.key_schema, &del.key)
+                    let pk = extract_primary_key(&table.key_schema, &del.key)
                         .map_err(storage_error_to_dynamodb)?;
+                    (pk, 0)
+                } else {
+                    return Err(DynamoDBError::validation("Batch write action is missing"));
+                };
+                if validated_keys.iter().any(|(existing, _)| existing == &key) {
+                    return Err(DynamoDBError::validation(
+                        "Provided list of item keys contains duplicates",
+                    ));
                 }
+                validated_keys.push((key, size_bytes));
+            }
+
+            tables.push(ValidatedBatchTable {
+                table_name,
+                table,
+                write_requests,
+                validated_keys,
+            });
+        }
+
+        Ok(tables)
+    }
+
+    fn apply_batch_table_writes(
+        &self,
+        table: &Arc<DynamoDBTable>,
+        write_requests: Vec<WriteRequest>,
+        validated_keys: Vec<(PrimaryKey, u64)>,
+        capacity: &mut BatchCapacityAccumulator,
+        pending_streams: &mut Vec<PreparedChange>,
+    ) {
+        let has_indexes = !table.indexes.is_empty();
+        let has_streams = table
+            .stream_specification
+            .read()
+            .as_ref()
+            .is_some_and(|spec| spec.stream_enabled);
+        let has_ttl = table.active_ttl_attribute().is_some();
+        let need_new_after_put = has_indexes || has_streams || capacity.is_enabled();
+
+        for (wr, (key, size_bytes)) in write_requests.into_iter().zip(validated_keys) {
+            if let Some(put) = wr.put_request {
+                let old_item = {
+                    let _guard = self.key_locks.lock_one(&table.name, &key);
+                    if need_new_after_put {
+                        let new_copy = put.item.clone();
+                        if has_ttl {
+                            Self::sync_ttl_index(table, &key, Some(&new_copy));
+                        }
+                        let old =
+                            table
+                                .storage
+                                .put_prepared_with_size(key.clone(), put.item, size_bytes);
+                        if has_indexes {
+                            table
+                                .indexes
+                                .apply_mutation(&key, old.as_ref(), Some(&new_copy));
+                        }
+                        capacity.add_write(table, old.as_ref(), Some(&new_copy), 1.0);
+                        if has_streams {
+                            pending_streams.push(PreparedChange {
+                                table: Arc::clone(table),
+                                key,
+                                old_image: old,
+                                new_image: Some(new_copy),
+                                mutate: true,
+                            });
+                            None
+                        } else {
+                            old
+                        }
+                    } else {
+                        if has_ttl {
+                            Self::sync_ttl_index(table, &key, Some(&put.item));
+                        }
+                        table
+                            .storage
+                            .put_prepared_with_size(key, put.item, size_bytes)
+                    }
+                };
+                // Drop any replaced item outside the per-key stripe lock.
+                drop(old_item);
+            } else {
+                let old_item = {
+                    let _guard = self.key_locks.lock_one(&table.name, &key);
+                    let old = table.storage.delete_item(&key);
+                    if has_indexes && old.is_some() {
+                        table.indexes.apply_mutation(&key, old.as_ref(), None);
+                    }
+                    if has_ttl {
+                        table.ttl_index.remove(&key);
+                    }
+                    capacity.add_write(table, old.as_ref(), None, 1.0);
+                    if has_streams && old.is_some() {
+                        pending_streams.push(PreparedChange {
+                            table: Arc::clone(table),
+                            key,
+                            old_image: old,
+                            new_image: None,
+                            mutate: true,
+                        });
+                        None
+                    } else {
+                        old
+                    }
+                };
+                drop(old_item);
             }
         }
-        Ok(())
     }
 
     /// Handle `BatchWriteItem`.
+    ///
+    /// Validation is atomic across all tables before any mutation occurs.
+    /// Individual item writes execute under per-key stripe locks (`lock_one`)
+    /// rather than holding 25 stripes at once, matching AWS's non-transactional
+    /// `BatchWriteItem` semantics and preventing multi-stripe lock convoys.
     #[allow(clippy::needless_pass_by_value)]
     pub fn handle_batch_write_item(
         &self,
@@ -2575,30 +2678,13 @@ impl RustackDynamoDB {
             )));
         }
 
-        self.validate_batch_write_requests(&input.request_items)?;
-
-        let mut lock_keys: Vec<(String, PrimaryKey)> = Vec::with_capacity(total_writes);
-        for (table_name, write_requests) in &input.request_items {
-            let table = self.state.require_table(table_name)?;
-            for request in write_requests {
-                let item = if let Some(put) = &request.put_request {
-                    &put.item
-                } else if let Some(delete) = &request.delete_request {
-                    &delete.key
-                } else {
-                    return Err(DynamoDBError::validation("Batch write action is missing"));
-                };
-                let key = extract_primary_key(&table.key_schema, item)
-                    .map_err(storage_error_to_dynamodb)?;
-                lock_keys.push((table_name.clone(), key));
-            }
-        }
-        let _stripe_guards = self
-            .key_locks
-            .lock_many(lock_keys.iter().map(|(t, k)| (t.as_str(), k)));
+        let validated_tables = self.prepare_batch_write_tables(input.request_items)?;
 
         let unprocessed_target = if self.faults.has_active_rules() {
-            let table_names: Vec<&str> = input.request_items.keys().map(String::as_str).collect();
+            let table_names: Vec<&str> = validated_tables
+                .iter()
+                .map(|t| t.table_name.as_str())
+                .collect();
             self.faults
                 .evaluate_partial_batch("BatchWriteItem", &table_names)
                 .unwrap_or(0)
@@ -2607,39 +2693,29 @@ impl RustackDynamoDB {
         };
         let mut remaining_to_process = total_writes.saturating_sub(unprocessed_target);
         let mut unprocessed_items: HashMap<String, Vec<WriteRequest>> = HashMap::new();
-
         let mut capacity = BatchCapacityAccumulator::new(input.return_consumed_capacity.as_ref());
-        let mut prepared = Vec::with_capacity(remaining_to_process);
-        for (table_name, write_requests) in &input.request_items {
-            let table = self.state.require_table(table_name)?;
-            let process_count = remaining_to_process.min(write_requests.len());
+        let mut pending_streams: Vec<PreparedChange> = Vec::new();
+
+        for mut batch_table in validated_tables {
+            let process_count = remaining_to_process.min(batch_table.write_requests.len());
             remaining_to_process -= process_count;
-            for request in &write_requests[..process_count] {
-                let (item, new_image) = if let Some(put) = &request.put_request {
-                    (&put.item, Some(put.item.clone()))
-                } else if let Some(delete) = &request.delete_request {
-                    (&delete.key, None)
-                } else {
-                    return Err(DynamoDBError::validation("Batch write action is missing"));
-                };
-                let key = extract_primary_key(&table.key_schema, item)
-                    .map_err(storage_error_to_dynamodb)?;
-                let old_image = table.storage.get_item(&key);
-                capacity.add_write(&table, old_image.as_ref(), new_image.as_ref(), 1.0);
-                prepared.push(PreparedChange {
-                    table: Arc::clone(&table),
-                    key,
-                    old_image,
-                    new_image,
-                    mutate: true,
-                });
+            if process_count < batch_table.write_requests.len() {
+                let tail = batch_table.write_requests.split_off(process_count);
+                unprocessed_items.insert(batch_table.table_name, tail);
+                batch_table.validated_keys.truncate(process_count);
             }
-            if process_count < write_requests.len() {
-                unprocessed_items
-                    .insert(table_name.clone(), write_requests[process_count..].to_vec());
-            }
+            self.apply_batch_table_writes(
+                &batch_table.table,
+                batch_table.write_requests,
+                batch_table.validated_keys,
+                &mut capacity,
+                &mut pending_streams,
+            );
         }
-        self.commit_prepared(prepared);
+
+        for change in pending_streams {
+            change.emit(self.emitter.as_ref());
+        }
 
         Ok(BatchWriteItemOutput {
             unprocessed_items,
@@ -2647,6 +2723,13 @@ impl RustackDynamoDB {
             consumed_capacity: capacity.finish(),
         })
     }
+}
+
+struct ValidatedBatchTable {
+    table_name: String,
+    table: Arc<DynamoDBTable>,
+    write_requests: Vec<WriteRequest>,
+    validated_keys: Vec<(PrimaryKey, u64)>,
 }
 
 // ---------------------------------------------------------------------------

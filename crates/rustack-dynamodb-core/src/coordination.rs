@@ -25,7 +25,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use crate::storage::PrimaryKey;
 
 const REQUEST_CAPACITY: usize = 512;
-const KEY_LOCK_STRIPES: usize = 512;
+const KEY_LOCK_STRIPES: usize = 2048;
 
 /// Striped lock table providing fine-grained, deadlock-free serialization for
 /// single-key writes and multi-key transactions.
