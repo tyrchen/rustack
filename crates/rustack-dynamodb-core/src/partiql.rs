@@ -220,20 +220,24 @@ fn exec_select(
     let proj_str = stmt["SELECT".len()..from_pos].trim();
     let after_from = stmt[from_pos + "FROM".len()..].trim();
 
-    let (table_spec, where_str) = if let Some(where_pos) = find_keyword_ci(after_from, "WHERE") {
-        let t = after_from[..where_pos].trim();
-        let mut w = after_from[where_pos + "WHERE".len()..].trim();
-        if let Some(order_pos) = find_keyword_ci(w, "ORDER BY") {
-            w = w[..order_pos].trim();
-        }
-        (t, Some(w))
-    } else {
-        let mut t = after_from;
-        if let Some(order_pos) = find_keyword_ci(t, "ORDER BY") {
-            t = t[..order_pos].trim();
-        }
-        (t, None)
-    };
+    let (table_spec, where_str, order_by) =
+        if let Some(where_pos) = find_keyword_ci(after_from, "WHERE") {
+            let t = after_from[..where_pos].trim();
+            let w_full = after_from[where_pos + "WHERE".len()..].trim();
+            if let Some(order_pos) = find_keyword_ci(w_full, "ORDER BY") {
+                let w = w_full[..order_pos].trim();
+                let o = w_full[order_pos + "ORDER BY".len()..].trim();
+                (t, Some(w), parse_order_by(o))
+            } else {
+                (t, Some(w_full), None)
+            }
+        } else if let Some(order_pos) = find_keyword_ci(after_from, "ORDER BY") {
+            let t = after_from[..order_pos].trim();
+            let o = after_from[order_pos + "ORDER BY".len()..].trim();
+            (t, None, parse_order_by(o))
+        } else {
+            (after_from, None, None)
+        };
 
     let (table_name, index_name) = parse_table_and_index(table_spec)?;
     let conds = match where_str {
@@ -285,6 +289,13 @@ fn exec_select(
             .collect()
     };
 
+    if let Some((ref col, desc)) = order_by {
+        items.sort_by(|a, b| {
+            let ord = cmp_attr_opt(a.get(col), b.get(col));
+            if desc { ord.reverse() } else { ord }
+        });
+    }
+
     if let Some(lim) = limit
         && lim >= 0
     {
@@ -306,6 +317,33 @@ fn exec_select(
         items,
         next_token: None,
     })
+}
+
+fn parse_order_by(raw: &str) -> Option<(String, bool)> {
+    let mut parts = raw.split_whitespace();
+    let col = unquote_ident(parts.next()?);
+    if col.is_empty() {
+        return None;
+    }
+    let desc = parts
+        .next()
+        .is_some_and(|dir| dir.eq_ignore_ascii_case("DESC"));
+    Some((col, desc))
+}
+
+fn cmp_attr_opt(a: Option<&AttributeValue>, b: Option<&AttributeValue>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(AttributeValue::N(na)), Some(AttributeValue::N(nb))) => {
+            let fa = na.parse::<f64>().unwrap_or(0.0);
+            let fb = nb.parse::<f64>().unwrap_or(0.0);
+            fa.total_cmp(&fb)
+        }
+        (Some(AttributeValue::S(sa)), Some(AttributeValue::S(sb))) => sa.cmp(sb),
+        (Some(AttributeValue::Bool(ba)), Some(AttributeValue::Bool(bb))) => ba.cmp(bb),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        _ => std::cmp::Ordering::Equal,
+    }
 }
 
 fn exec_insert(

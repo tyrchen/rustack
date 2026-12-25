@@ -1665,6 +1665,7 @@ fn build_services_with_runtime(
         }
         let ssm_provider = Arc::new(ssm);
         providers.register_ssm(Arc::clone(&ssm_provider));
+        workers.ssm = Some(Arc::clone(&ssm_provider));
         let ssm_handler = RustackSsmHandler::new(Arc::clone(&ssm_provider));
         let ssm_http_config = build_ssm_http_config(&ssm_config);
         let ssm_service = SsmHttpService::new(Arc::new(ssm_handler), ssm_http_config);

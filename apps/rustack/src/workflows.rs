@@ -187,7 +187,7 @@ impl WorkflowRuntime {
             } else if let (Some(p), Some(exec)) = (provider, aws_sdk) {
                 let (port, owner) =
                     StepFunctionsLambdaBridge::new_aws_sdk_only(p, scope.clone(), limits, exec)?;
-                (Some(port), Some(owner), TaskSupport::AwsSdkOnly)
+                (Some(port), Some(owner), TaskSupport::Lambda)
             } else {
                 (None, None, TaskSupport::Disabled)
             }

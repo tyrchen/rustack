@@ -22,6 +22,8 @@ struct LambdaResponse {
     #[serde(default)]
     headers: HashMap<String, String>,
     #[serde(default)]
+    cookies: Vec<String>,
+    #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     is_base64_encoded: bool,
@@ -43,6 +45,7 @@ pub async fn handle_lambda_proxy(
     route_key: &str,
     method: &str,
     path: &str,
+    raw_query: Option<&str>,
     path_params: &HashMap<String, String>,
     stage_variables: &HashMap<String, String>,
     authorizer: Option<serde_json::Value>,
@@ -65,6 +68,7 @@ pub async fn handle_lambda_proxy(
         route_key,
         method,
         path,
+        raw_query,
         headers,
         body,
         path_params,
@@ -128,6 +132,9 @@ pub async fn handle_lambda_proxy(
     let mut builder = http::Response::builder().status(lambda_resp.status_code);
     for (k, v) in &lambda_resp.headers {
         builder = builder.header(k.as_str(), v.as_str());
+    }
+    for cookie in &lambda_resp.cookies {
+        builder = builder.header("set-cookie", cookie.as_str());
     }
 
     builder

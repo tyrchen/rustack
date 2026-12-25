@@ -758,7 +758,28 @@ impl RustackCloudWatch {
 
         // Try metric alarm first.
         if let Some(mut alarm) = self.alarm_store.get_metric_alarm_mut(&input.alarm_name) {
-            alarm.state_value = Some(input.state_value.clone());
+            let old_state = alarm
+                .state_value
+                .clone()
+                .unwrap_or(StateValue::InsufficientData);
+            let new_state = input.state_value.clone();
+            let actions_enabled = alarm.actions_enabled.unwrap_or(true);
+            let target_arns = if actions_enabled {
+                match new_state {
+                    StateValue::Alarm => alarm.alarm_actions.clone(),
+                    StateValue::Ok => alarm.ok_actions.clone(),
+                    StateValue::InsufficientData => alarm.insufficient_data_actions.clone(),
+                }
+            } else {
+                Vec::new()
+            };
+            let alarm_desc = alarm.alarm_description.clone().unwrap_or_default();
+            let alarm_arn = alarm.alarm_arn.clone().unwrap_or_default();
+            let metric_name = alarm.metric_name.clone().unwrap_or_default();
+            let namespace = alarm.namespace.clone().unwrap_or_default();
+            let threshold = alarm.threshold.unwrap_or(0.0);
+
+            alarm.state_value = Some(new_state.clone());
             alarm.state_reason = Some(input.state_reason.clone());
             alarm.state_reason_data.clone_from(&input.state_reason_data);
             alarm.state_updated_timestamp = Some(now);
@@ -771,12 +792,40 @@ impl RustackCloudWatch {
                     alarm_name: Some(input.alarm_name.clone()),
                     alarm_type: Some(AlarmType::MetricAlarm),
                     history_item_type: Some(HistoryItemType::StateUpdate),
-                    history_summary: Some(input.state_reason),
+                    history_summary: Some(input.state_reason.clone()),
                     history_data: input.state_reason_data,
                     timestamp: Some(now),
                     ..Default::default()
                 },
             );
+
+            if !target_arns.is_empty() {
+                let region = &self.config.default_region;
+                let account_id = &self.config.account_id;
+                let payload = serde_json::json!({
+                    "AlarmName": input.alarm_name,
+                    "AlarmDescription": alarm_desc,
+                    "AWSAccountId": account_id,
+                    "AlarmArn": alarm_arn,
+                    "NewStateValue": new_state.as_str(),
+                    "NewStateReason": input.state_reason,
+                    "StateChangeTime": now.to_rfc3339(),
+                    "Region": region,
+                    "OldStateValue": old_state.as_str(),
+                    "Trigger": {
+                        "MetricName": metric_name,
+                        "Namespace": namespace,
+                        "Threshold": threshold,
+                    }
+                })
+                .to_string();
+                let subject = format!(
+                    "{}: \"{}\" in {region}",
+                    new_state.as_str(),
+                    input.alarm_name
+                );
+                self.notifier.notify(target_arns, subject, payload);
+            }
             return Ok(());
         }
 

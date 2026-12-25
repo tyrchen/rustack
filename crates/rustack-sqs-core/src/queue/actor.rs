@@ -266,6 +266,8 @@ pub struct QueueActor {
     created_at: u64,
     /// Last modified timestamp (epoch seconds).
     last_modified_at: u64,
+    /// FIFO `ReceiveRequestAttemptId` idempotency cache (`attempt_id -> (expiry_ms, messages)`).
+    fifo_receive_attempts: HashMap<String, (i64, Vec<Message>)>,
     /// Last purge timestamp.
     last_purge_at: Option<Instant>,
     /// Account ID (for sender ID).
@@ -332,6 +334,7 @@ impl QueueActor {
             tags,
             created_at,
             last_modified_at: created_at,
+            fifo_receive_attempts: HashMap::new(),
             last_purge_at: None,
             account_id,
             pending_long_polls: Vec::new(),
@@ -858,6 +861,23 @@ impl QueueActor {
             .visibility_timeout
             .unwrap_or(self.attributes.visibility_timeout);
 
+        // FIFO ReceiveRequestAttemptId deduplication: retrying with the same attempt ID
+        // within the visibility timeout returns the identical batch of messages.
+        if self.is_fifo
+            && let Some(ref attempt_id) = input.receive_request_attempt_id
+            && !attempt_id.is_empty()
+        {
+            let now_ms = rustack_core::clock::global().now_millis();
+            self.fifo_receive_attempts
+                .retain(|_, (expiry_ms, _)| *expiry_ms > now_ms);
+            if let Some((_, cached)) = self.fifo_receive_attempts.get(attempt_id) {
+                let _ = reply.send(Ok(ReceiveMessageOutput {
+                    messages: cached.clone(),
+                }));
+                return;
+            }
+        }
+
         let messages = self.try_receive(
             max_messages,
             visibility_timeout,
@@ -865,6 +885,18 @@ impl QueueActor {
             &input.message_system_attribute_names,
             &input.message_attribute_names,
         );
+
+        if self.is_fifo
+            && !messages.is_empty()
+            && visibility_timeout > 0
+            && let Some(attempt_id) = input.receive_request_attempt_id.filter(|s| !s.is_empty())
+        {
+            let expiry_ms = rustack_core::clock::global()
+                .now_millis()
+                .saturating_add(i64::from(visibility_timeout).saturating_mul(1_000));
+            self.fifo_receive_attempts
+                .insert(attempt_id, (expiry_ms, messages.clone()));
+        }
 
         if !messages.is_empty() || wait_time <= 0 {
             let _ = reply.send(Ok(ReceiveMessageOutput { messages }));

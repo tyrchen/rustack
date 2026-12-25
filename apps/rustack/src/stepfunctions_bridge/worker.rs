@@ -119,6 +119,55 @@ pub(super) async fn invoke(
     if integration_started && responder.started().is_err() {
         relay.send_replace(true);
     }
+    if shared
+        .context
+        .provider
+        .has_hot_reload_endpoint(&plan.function)
+    {
+        if !integration_started && responder.started().is_err() {
+            return WorkerExit {
+                uncertain: None,
+                diagnostic: None,
+            };
+        }
+        let inv = shared.context.provider.invoke_with_logs(
+            &plan.function,
+            plan.qualifier.as_deref(),
+            plan.payload.original_bytes(),
+            rustack_lambda_core::provider::InvokeKind::RequestResponse,
+            false,
+        );
+        let result = match observe(inv, &mut core, &mut manager, &relay).await {
+            Ok(rustack_lambda_core::provider::InvokeOutcome::Sync(resp)) => {
+                if let Some(err_kind) = resp.function_error {
+                    let parsed = serde_json::from_slice::<serde_json::Value>(&resp.payload).ok();
+                    let err_code = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("errorType").and_then(serde_json::Value::as_str))
+                        .unwrap_or(&err_kind);
+                    let cause = String::from_utf8_lossy(&resp.payload);
+                    TaskFailure::new(err_code, Some(cause.as_ref()))
+                        .map_or_else(|_| Err(TaskFailure::service_exception()), Err)
+                } else {
+                    let value = serde_json::from_slice::<serde_json::Value>(&resp.payload)
+                        .unwrap_or_else(|_| {
+                            serde_json::Value::String(
+                                String::from_utf8_lossy(&resp.payload).into_owned(),
+                            )
+                        });
+                    Payload::from_value(&value).map_err(|_| TaskFailure::service_exception())
+                }
+            }
+            Ok(_) => Err(TaskFailure::service_exception()),
+            Err(err) => TaskFailure::new("Lambda.ServiceException", Some(&err.to_string()))
+                .map_or_else(|_| Err(TaskFailure::service_exception()), Err),
+        };
+        responder.finish(result);
+        return WorkerExit {
+            uncertain: None,
+            diagnostic: None,
+        };
+    }
     let start = shared.context.provider.start_invocation_owned(
         &plan.function,
         plan.qualifier.as_deref(),

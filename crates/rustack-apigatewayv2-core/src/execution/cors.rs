@@ -49,6 +49,46 @@ pub fn build_cors_preflight_response(cors: &Cors) -> http::Response<Bytes> {
         .unwrap_or_else(|_| http::Response::new(Bytes::new()))
 }
 
+/// Add CORS headers to an existing response based on the CORS configuration
+/// and incoming `Origin` header (omitting CORS headers if the origin is not permitted).
+pub fn add_cors_headers_for_origin(
+    response: &mut http::Response<Bytes>,
+    cors: &Cors,
+    request_origin: Option<&str>,
+) {
+    let matched_origin = if cors.allow_origins.iter().any(|o| o == "*") {
+        Some("*".to_owned())
+    } else if let Some(origin) = request_origin {
+        if cors.allow_origins.iter().any(|o| o == origin) {
+            Some(origin.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let Some(allowed_origin) = matched_origin else {
+        return;
+    };
+
+    let headers = response.headers_mut();
+    if let Ok(v) = http::HeaderValue::from_str(&allowed_origin) {
+        headers.insert("access-control-allow-origin", v);
+    }
+    if !cors.expose_headers.is_empty()
+        && let Ok(v) = http::HeaderValue::from_str(&cors.expose_headers.join(", "))
+    {
+        headers.insert("access-control-expose-headers", v);
+    }
+    if cors.allow_credentials == Some(true) {
+        headers.insert(
+            "access-control-allow-credentials",
+            http::HeaderValue::from_static("true"),
+        );
+    }
+}
+
 /// Add CORS headers to an existing response based on the CORS configuration.
 pub fn add_cors_headers(response: &mut http::Response<Bytes>, cors: &Cors) {
     let headers = response.headers_mut();

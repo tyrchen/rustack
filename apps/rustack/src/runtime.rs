@@ -159,6 +159,8 @@ pub(crate) struct HotSnapshotEntry {
     dynamodb_streams: Option<rustack_dynamodbstreams_core::storage::StreamStoreSnapshot>,
     #[cfg(feature = "s3")]
     s3: Option<(rustack_s3_core::snapshot::S3Snapshot, tempfile::TempDir)>,
+    #[cfg(feature = "ssm")]
+    ssm: Option<rustack_ssm_core::storage::ParameterStoreSnapshot>,
 }
 
 /// Summary view of one named hot snapshot.
@@ -230,6 +232,8 @@ pub(crate) struct RuntimeWorkers {
     pub(crate) docker: Option<rustack_lambda_core::docker::DockerRuntimeStatus>,
     #[cfg(feature = "sqs")]
     pub(crate) sqs: Option<Arc<rustack_sqs_core::provider::RustackSqs>>,
+    #[cfg(feature = "ssm")]
+    pub(crate) ssm: Option<Arc<rustack_ssm_core::provider::RustackSsm>>,
     #[cfg(feature = "iam")]
     pub(crate) iam: Option<Arc<rustack_iam_core::provider::RustackIam>>,
     #[cfg(feature = "sts")]
@@ -487,6 +491,8 @@ impl RuntimeWorkers {
         } else {
             None
         };
+        #[cfg(feature = "ssm")]
+        let ssm = self.ssm.as_ref().map(|s| s.export_snapshot());
         let info = HotSnapshotInfo {
             name: name.clone(),
             created_at_ms,
@@ -501,6 +507,8 @@ impl RuntimeWorkers {
                 dynamodb_streams,
                 #[cfg(feature = "s3")]
                 s3,
+                #[cfg(feature = "ssm")]
+                ssm,
             },
         );
         Ok(info)
@@ -526,6 +534,10 @@ impl RuntimeWorkers {
             s3.import_snapshot(snap.clone(), dir.path())
                 .await
                 .map_err(|err| anyhow::anyhow!("S3 hot snapshot restore failed: {err}"))?;
+        }
+        #[cfg(feature = "ssm")]
+        if let (Some(ssm), Some(snap)) = (&self.ssm, &entry.ssm) {
+            ssm.import_snapshot(snap.clone());
         }
         Ok(true)
     }
@@ -870,6 +882,16 @@ impl RuntimeWorkers {
         if let Some(s3) = &self.s3 {
             s3.reset();
             reset_services.push("s3");
+        }
+        #[cfg(feature = "sqs")]
+        if let Some(sqs) = &self.sqs {
+            sqs.reset();
+            reset_services.push("sqs");
+        }
+        #[cfg(feature = "ssm")]
+        if let Some(ssm) = &self.ssm {
+            ssm.import_snapshot(rustack_ssm_core::storage::ParameterStoreSnapshot::default());
+            reset_services.push("ssm");
         }
         serde_json::json!({
             "status": "ok",

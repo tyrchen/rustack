@@ -133,6 +133,14 @@ impl RustackSqs {
         }
     }
 
+    /// Clear all in-memory queues, resource policies, and move tasks (used by
+    /// `/_rustack/admin/reset`).
+    pub fn reset(&self) {
+        self.queues.clear();
+        self.queue_policies.clear();
+        self.move_tasks.clear();
+    }
+
     /// Synchronously look up the raw JSON `Policy` attribute for a queue by name
     /// (used by live IAM resource-policy evaluation).
     #[must_use]

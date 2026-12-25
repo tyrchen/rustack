@@ -80,8 +80,13 @@ pub async fn handle_execution(
     headers: &http::HeaderMap,
     body: &[u8],
 ) -> Result<http::Response<Bytes>, ApiGatewayV2ServiceError> {
+    let (clean_path, raw_query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+
     // WebSocket Management API: POST/GET/DELETE /{api_id}/{stage}/@connections/{connectionId}
-    if let Some(conn_id) = path.strip_prefix("/@connections/")
+    if let Some(conn_id) = clean_path.strip_prefix("/@connections/")
         && !conn_id.is_empty()
     {
         return Ok(handle_ws_management_api(provider, method, conn_id, body));
@@ -115,7 +120,7 @@ pub async fn handle_execution(
             stage_name,
             &stage_variables,
             method,
-            path,
+            clean_path,
             headers,
             body,
         )
@@ -123,15 +128,15 @@ pub async fn handle_execution(
     }
 
     // Route the HTTP request
-    let route_key = format!("{method} {path}");
-    let (route, path_params) =
-        router::match_route(&api_clone.routes, method, path).ok_or_else(|| {
+    let route_key = format!("{method} {clean_path}");
+    let (route, path_params) = router::match_route(&api_clone.routes, method, clean_path)
+        .ok_or_else(|| {
             ApiGatewayV2ServiceError::NotFound(format!("No route matches '{route_key}'"))
         })?;
 
     // Evaluate configured JWT or Lambda Authorizer on the matched route.
     let authorizer_ctx = match evaluate_route_authorizer(
-        provider, &api_clone, route, api_id, stage_name, method, path, headers,
+        provider, &api_clone, route, api_id, stage_name, method, clean_path, headers,
     )
     .await
     {
@@ -153,7 +158,7 @@ pub async fn handle_execution(
         ))
     })?;
 
-    match integration.integration_type {
+    let mut resp = match integration.integration_type {
         IntegrationType::AwsProxy => {
             lambda_proxy::handle_lambda_proxy(
                 provider,
@@ -161,7 +166,8 @@ pub async fn handle_execution(
                 stage_name,
                 &route.route_key,
                 method.as_str(),
-                path,
+                clean_path,
+                raw_query,
                 &path_params,
                 &stage_variables,
                 authorizer_ctx,
@@ -171,16 +177,28 @@ pub async fn handle_execution(
                 headers,
                 body,
             )
-            .await
+            .await?
         }
         IntegrationType::HttpProxy | IntegrationType::Http => {
-            http_proxy::handle_http_proxy(provider, integration, method, path, headers, body).await
+            http_proxy::handle_http_proxy(provider, integration, method, clean_path, headers, body)
+                .await?
         }
-        IntegrationType::Mock => mock_integration::handle_mock(integration),
-        IntegrationType::Aws => Err(ApiGatewayV2ServiceError::Internal(
-            "AWS integration type is not supported in local emulation".to_owned(),
-        )),
+        IntegrationType::Mock => mock_integration::handle_mock(integration)?,
+        IntegrationType::Aws => {
+            return Err(ApiGatewayV2ServiceError::Internal(
+                "AWS integration type is not supported in local emulation".to_owned(),
+            ));
+        }
+    };
+
+    if let Some(cors_config) = &api_clone.cors_configuration {
+        let origin = headers
+            .get(http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok());
+        cors::add_cors_headers_for_origin(&mut resp, cors_config, origin);
     }
+
+    Ok(resp)
 }
 
 fn json_status(status: http::StatusCode, body: &serde_json::Value) -> http::Response<Bytes> {
@@ -364,6 +382,7 @@ async fn handle_websocket_execution(
                 &route.route_key,
                 method.as_str(),
                 path,
+                None,
                 &std::collections::HashMap::new(),
                 stage_variables,
                 None,

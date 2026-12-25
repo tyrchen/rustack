@@ -345,6 +345,7 @@ impl RustackS3 {
         self.put_object_body(input, Some(upload)).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn put_object_body(
         &self,
         mut input: PutObjectInput,
@@ -449,10 +450,19 @@ impl RustackS3 {
             real_version_id.clone(),
         );
 
+        let sse_out = input.server_side_encryption.or_else(|| {
+            bucket
+                .encryption
+                .read()
+                .as_ref()
+                .map(|enc| ServerSideEncryption::from(enc.sse_algorithm.as_str()))
+        });
         let cksum = checksum_to_fields(&checksum);
         Ok(PutObjectOutput {
             e_tag: Some(write_result.etag),
             version_id: real_version_id,
+            server_side_encryption: sse_out,
+            ssekms_key_id: input.ssekms_key_id,
             checksum_crc32: cksum.crc32,
             checksum_crc32c: cksum.crc32c,
             checksum_crc64nvme: cksum.crc64nvme,

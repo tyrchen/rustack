@@ -359,23 +359,44 @@ impl RustackS3 {
         let (src_bucket, src_key, src_version_id) =
             parse_copy_source(&input.copy_source).map_err(S3ServiceError::into_s3_error)?;
 
-        // Read source object data.
+        // Parse optional `CopySourceRange` (`bytes=start-end`).
+        let copy_range = input.copy_source_range.as_deref().and_then(|raw| {
+            let spec = raw.trim().strip_prefix("bytes=")?;
+            let (s, e) = spec.split_once('-')?;
+            let start: u64 = s.trim().parse().ok()?;
+            let end: u64 = e.trim().parse().ok()?;
+            (start <= end).then_some(start..=end)
+        });
+
+        // Read source object data (honoring copy_source_range when provided).
         let src_vid = src_version_id.as_deref().unwrap_or("null");
-        let write_result =
-            if let Some(staged) = self.storage.staged_object(&src_bucket, &src_key, src_vid) {
-                self.storage
-                    .write_staged_part(&bucket_name, &upload_id, part_number as u32, staged)
-            } else {
-                let data = self
-                    .storage
-                    .read_object(&src_bucket, &src_key, src_vid, None)
-                    .await
-                    .map_err(S3ServiceError::into_s3_error)?;
-                self.storage
-                    .write_part(&bucket_name, &upload_id, part_number as u32, data)
-                    .await
-                    .map_err(S3ServiceError::into_s3_error)?
-            };
+        let write_result = if copy_range.is_none()
+            && let Some(staged) = self.storage.staged_object(&src_bucket, &src_key, src_vid)
+        {
+            self.storage
+                .write_staged_part(&bucket_name, &upload_id, part_number as u32, staged)
+        } else {
+            let mut data = self
+                .storage
+                .read_object(&src_bucket, &src_key, src_vid, None)
+                .await
+                .map_err(S3ServiceError::into_s3_error)?;
+            if let Some(range) = copy_range {
+                let start = usize::try_from(*range.start()).unwrap_or(usize::MAX);
+                let end = usize::try_from(*range.end()).unwrap_or(usize::MAX);
+                if start >= data.len() || end >= data.len() {
+                    return Err(S3Error::with_message(
+                        S3ErrorCode::InvalidRange,
+                        "The requested copy source range is not satisfiable",
+                    ));
+                }
+                data = data.slice(start..=end);
+            }
+            self.storage
+                .write_part(&bucket_name, &upload_id, part_number as u32, data)
+                .await
+                .map_err(S3ServiceError::into_s3_error)?
+        };
 
         // Record the part metadata.
         let bucket = self
@@ -468,10 +489,17 @@ impl RustackS3 {
                 S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid part number")
             })?;
 
-            // Verify the part exists in our upload record.
-            upload
+            // Verify the part exists in our upload record and ETag matches when supplied.
+            let stored_part = upload
                 .get_part(part_num_u32)
                 .ok_or_else(|| S3ServiceError::InvalidPart.into_s3_error())?;
+            if let Some(req_etag) = cp.e_tag.as_deref() {
+                let norm_req = req_etag.trim().trim_matches('"');
+                let norm_stored = stored_part.etag.trim().trim_matches('"');
+                if norm_req != norm_stored {
+                    return Err(S3ServiceError::InvalidPart.into_s3_error());
+                }
+            }
 
             part_numbers.push(part_num_u32);
         }

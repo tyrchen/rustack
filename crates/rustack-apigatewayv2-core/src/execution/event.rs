@@ -99,6 +99,8 @@ pub struct LambdaEventParams<'a> {
     pub method: &'a str,
     /// Request path.
     pub path: &'a str,
+    /// Optional raw query string (without leading `?`).
+    pub raw_query: Option<&'a str>,
     /// Request headers.
     pub headers: &'a http::HeaderMap,
     /// Request body.
@@ -149,13 +151,22 @@ pub fn build_lambda_event(params: &LambdaEventParams<'_>) -> ApiGatewayV2Event {
         )
     };
 
+    let raw_query_string = params.raw_query.unwrap_or("").to_owned();
+    let mut query_string_parameters = HashMap::new();
+    if !raw_query_string.is_empty() {
+        for pair in raw_query_string.split('&').filter(|s| !s.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            query_string_parameters.insert(decode_query_component(k), decode_query_component(v));
+        }
+    }
+
     ApiGatewayV2Event {
         version: "2.0".to_owned(),
         route_key: params.route_key.to_owned(),
         raw_path: params.path.to_owned(),
-        raw_query_string: String::new(),
+        raw_query_string,
         headers: header_map,
-        query_string_parameters: HashMap::new(),
+        query_string_parameters,
         path_parameters: params.path_params.clone(),
         stage_variables: params.stage_variables.clone(),
         request_context: RequestContext {
@@ -180,6 +191,37 @@ pub fn build_lambda_event(params: &LambdaEventParams<'_>) -> ApiGatewayV2Event {
         },
         body: event_body,
         is_base64_encoded: is_base64,
+    }
+}
+
+fn decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

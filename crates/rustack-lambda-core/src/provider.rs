@@ -1442,6 +1442,22 @@ impl RustackLambda {
     /// Event and `DryRun` calls never capture response logs. The HTTP adapter passes
     /// only its already-validated `LogType` choice; internal adapters default to None.
     ///
+    /// Returns `true` if `function_ref` (or the process environment) has a hot-reload
+    /// dev bridge endpoint configured (`RUSTACK_DEV_ENDPOINT` / `RUSTACK_LAMBDA_HOT_RELOAD_URL`).
+    #[must_use]
+    pub fn has_hot_reload_endpoint(&self, function_ref: &str) -> bool {
+        if std::env::var("RUSTACK_LAMBDA_HOT_RELOAD_URL").is_ok_and(|s| !s.is_empty()) {
+            return true;
+        }
+        self.resolve_invocation(function_ref, None)
+            .is_ok_and(|(rec, _)| {
+                rec.latest
+                    .environment
+                    .get("RUSTACK_DEV_ENDPOINT")
+                    .is_some_and(|s| !s.is_empty())
+            })
+    }
+
     /// # Errors
     /// Returns the same validation, admission and backend errors as `invoke`.
     ///
@@ -1659,6 +1675,8 @@ impl RustackLambda {
         invocation_type: InvokeKind,
     ) -> Result<InvokeOutcome, LambdaServiceError> {
         let request_id = uuid::Uuid::new_v4().to_string();
+        let req_id_outer = request_id.clone();
+        let request_id_return = request_id.clone();
         let uri: http::Uri =
             base_url
                 .parse()
@@ -1752,15 +1770,156 @@ impl RustackLambda {
             )
         };
 
-        if invocation_type == InvokeKind::Event {
-            let req_id = uuid::Uuid::new_v4().to_string();
-            tokio::spawn(async move {
-                let _ = send_fut.await;
+        let fn_name_for_log = record.name.clone();
+        let fn_arn = record.arn.clone();
+        let log_sink = self.log_sink.clone();
+        let dest_sink = self.async_dest_sink.clone();
+        let req_payload_val: serde_json::Value =
+            serde_json::from_slice(payload).unwrap_or_else(|_| {
+                serde_json::Value::String(String::from_utf8_lossy(payload).into_owned())
             });
-            return Ok(InvokeOutcome::Async { request_id: req_id });
+
+        let dest_config = record
+            .event_invoke_configs
+            .get("$LATEST")
+            .and_then(|c| c.destination_config.clone());
+        let on_success_arn = dest_config
+            .as_ref()
+            .and_then(|d| d.on_success.as_ref())
+            .and_then(|d| d.destination.clone());
+        let on_failure_arn = dest_config
+            .as_ref()
+            .and_then(|d| d.on_failure.as_ref())
+            .and_then(|d| d.destination.clone())
+            .or_else(|| {
+                record
+                    .latest
+                    .dead_letter_config
+                    .as_ref()
+                    .and_then(|d| d.target_arn.clone())
+            });
+
+        if invocation_type == InvokeKind::Event {
+            tokio::spawn(async move {
+                let res = send_fut.await;
+                if let Some(sink) = log_sink.as_ref() {
+                    let status_line = match &res {
+                        Ok(o) if o.function_error.is_none() => "OK",
+                        _ => "ERROR",
+                    };
+                    sink.emit_log(
+                        &fn_name_for_log,
+                        &req_id_outer,
+                        &format!(
+                            "START RequestId: {req_id_outer}\nREPORT RequestId: {req_id_outer} \
+                             Status: {status_line}"
+                        ),
+                    );
+                }
+                if let Some(sink) = dest_sink.as_ref() {
+                    match res {
+                        Ok(outcome) => {
+                            let is_err = outcome.function_error.is_some();
+                            let target = if is_err {
+                                on_failure_arn.as_deref()
+                            } else {
+                                on_success_arn.as_deref()
+                            };
+                            if let Some(arn) = target {
+                                let resp_val: serde_json::Value =
+                                    serde_json::from_slice(&outcome.payload).unwrap_or_else(|_| {
+                                        serde_json::Value::String(
+                                            String::from_utf8_lossy(&outcome.payload).into_owned(),
+                                        )
+                                    });
+                                let envelope = serde_json::json!({
+                                    "version": "1.0",
+                                    "timestamp": rustack_core::clock::global()
+                                        .now_utc()
+                                        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                                        .to_string(),
+                                    "requestContext": {
+                                        "requestId": req_id_outer,
+                                        "functionArn": fn_arn,
+                                        "condition": if is_err { "RetriesExhausted" } else { "Success" },
+                                        "approximateInvokeCount": 1,
+                                    },
+                                    "requestPayload": req_payload_val,
+                                    "responseContext": {
+                                        "statusCode": 200,
+                                        "executedVersion": outcome.executed_version,
+                                        "functionError": outcome.function_error,
+                                    },
+                                    "responsePayload": resp_val,
+                                })
+                                .to_string();
+                                if let Err(err) = sink.deliver(arn, &envelope).await {
+                                    tracing::warn!(
+                                        destination = %arn,
+                                        error = %err,
+                                        "Hot-reload Lambda async destination delivery failed"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(arn) = on_failure_arn.as_deref() {
+                                let envelope = serde_json::json!({
+                                    "version": "1.0",
+                                    "timestamp": rustack_core::clock::global()
+                                        .now_utc()
+                                        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                                        .to_string(),
+                                    "requestContext": {
+                                        "requestId": req_id_outer,
+                                        "functionArn": fn_arn,
+                                        "condition": "RetriesExhausted",
+                                        "approximateInvokeCount": 1,
+                                    },
+                                    "requestPayload": req_payload_val,
+                                    "responseContext": {
+                                        "statusCode": 500,
+                                        "executedVersion": "$LATEST",
+                                        "functionError": "Unhandled",
+                                    },
+                                    "responsePayload": {
+                                        "errorMessage": err.to_string(),
+                                    },
+                                })
+                                .to_string();
+                                if let Err(derr) = sink.deliver(arn, &envelope).await {
+                                    tracing::warn!(
+                                        destination = %arn,
+                                        error = %derr,
+                                        "Hot-reload Lambda async failure destination delivery failed"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            return Ok(InvokeOutcome::Async {
+                request_id: request_id_return,
+            });
         }
 
         let response = send_fut.await?;
+        if let Some(sink) = log_sink.as_ref() {
+            let status_line = if response.function_error.is_none() {
+                "OK"
+            } else {
+                "ERROR"
+            };
+            sink.emit_log(
+                &fn_name_for_log,
+                &req_id_outer,
+                &format!(
+                    "START RequestId: {req_id_outer}\nREPORT RequestId: {req_id_outer} Status: \
+                     {status_line}"
+                ),
+            );
+        }
         Ok(InvokeOutcome::Sync(response))
     }
 
