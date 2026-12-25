@@ -1531,7 +1531,9 @@ async fn run_deploy(
                     Some(Bytes::from(payload.to_string())),
                 )
                 .await?;
-                if st.is_success() || resp.windows(23).any(|w| w == b"ResourceInUseException") {
+                if st.is_success()
+                    || String::from_utf8_lossy(&resp).contains("ResourceInUseException")
+                {
                     Ok(serde_json::json!({"tableName": payload["TableName"]}))
                 } else {
                     bail!("HTTP {} {}", st.as_u16(), String::from_utf8_lossy(&resp))
@@ -1786,7 +1788,7 @@ async fn run_deploy(
         let (st, resp) = http_request(
             endpoint,
             Method::POST,
-            &format!("/_rustack/snapshots/{snap_name}"),
+            &format!("/_rustack/snapshots/hot/{snap_name}/take"),
             &hdrs,
             None,
         )
