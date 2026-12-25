@@ -795,7 +795,40 @@ fn generate_ec_pair_raw(
     let kp = EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref()).map_err(|e| {
         KmsError::internal_error(format!("Failed to parse generated EC data key: {e}"))
     })?;
-    Ok((pkcs8.as_ref().to_vec(), kp.public_key().as_ref().to_vec()))
+    let raw_point = kp.public_key().as_ref();
+    let spki_der = wrap_nist_ec_point_as_spki(raw_point);
+    Ok((pkcs8.as_ref().to_vec(), spki_der))
+}
+
+/// Wrap an uncompressed NIST EC SEC1 public key point (`0x04 || x || y`) in a
+/// standard RFC 5480 ASN.1 DER `SubjectPublicKeyInfo` envelope.
+fn wrap_nist_ec_point_as_spki(point: &[u8]) -> Vec<u8> {
+    const P256_PREFIX: &[u8] = &[
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    const P384_PREFIX: &[u8] = &[
+        0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05,
+        0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+    ];
+    const P521_PREFIX: &[u8] = &[
+        0x30, 0x81, 0x9b, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+        0x05, 0x2b, 0x81, 0x04, 0x00, 0x23, 0x03, 0x81, 0x86, 0x00,
+    ];
+    let prefix: Option<&[u8]> = match point.len() {
+        65 => Some(P256_PREFIX),
+        97 => Some(P384_PREFIX),
+        133 => Some(P521_PREFIX),
+        _ => None,
+    };
+    if let Some(p) = prefix {
+        let mut out = Vec::with_capacity(p.len() + point.len());
+        out.extend_from_slice(p);
+        out.extend_from_slice(point);
+        out
+    } else {
+        point.to_vec()
+    }
 }
 
 /// Get the DER-encoded public key from an RSA private key.

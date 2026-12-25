@@ -1316,7 +1316,7 @@ fn build_services_with_runtime(
             "initializing SQS service",
         );
         let mut sqs_raw = RustackSqs::new(sqs_config.clone());
-        sqs_raw.set_faults(Arc::clone(&faults));
+        sqs_raw.set_faults(Arc::clone(faults));
         let sqs_provider = Arc::new(sqs_raw);
         providers.register_sqs(Arc::clone(&sqs_provider));
         workers.register_resettable(
@@ -1498,6 +1498,10 @@ fn build_services_with_runtime(
             "initializing STS service",
         );
         let sts_provider = Arc::new(RustackSts::new(sts_config.clone()));
+        if let Some(ref cog) = cognito_provider {
+            let cog_ref = Arc::clone(cog);
+            sts_provider.set_jwt_verifier(move |token| cog_ref.verify_rs256_jwt(token));
+        }
         workers.register_resettable(
             rustack_core::ServiceId::Sts,
             Arc::clone(&sts_provider),

@@ -1052,14 +1052,36 @@ fn extract_request_meta(
             | "DeleteTable"
             | "UpdateTable"
     );
+    let resource = req
+        .headers()
+        .get("x-rustack-resource")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(Box::from)
+        .or_else(|| {
+            if service == "sqs" {
+                req.uri()
+                    .path()
+                    .trim_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(Box::from)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            req.headers()
+                .get("x-rustack-namespace")
+                .and_then(|v| v.to_str().ok())
+                .and_then(rustack_core::tenant::normalize_isolated_namespace)
+                .map(Box::from)
+        });
     RequestMeta {
         service,
         operation: intern_known_operation(op),
-        resource: req
-            .headers()
-            .get("x-rustack-namespace")
-            .and_then(|v| v.to_str().ok())
-            .map(Box::from),
+        resource,
         key: None,
         is_write,
         recorder,
@@ -1132,6 +1154,10 @@ fn build_resource_arn(meta: &RequestMeta) -> String {
         "dynamodb" => match &meta.resource {
             Some(t) => format!("arn:aws:dynamodb:*:*:table/{t}"),
             None => "arn:aws:dynamodb:*:*:table/*".to_owned(),
+        },
+        "sqs" => match &meta.resource {
+            Some(q) => format!("arn:aws:sqs:*:000000000000:{q}"),
+            None => "arn:aws:sqs:*:*:*".to_owned(),
         },
         other => format!("arn:aws:{other}:*:*:*"),
     }

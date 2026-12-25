@@ -115,6 +115,9 @@ enum WhereCond {
     Ge(String, AttributeValue),
     Between(String, AttributeValue, AttributeValue),
     BeginsWith(String, String),
+    Contains(String, AttributeValue),
+    IsMissing(String),
+    IsNotMissing(String),
     In(String, Vec<AttributeValue>),
 }
 
@@ -623,6 +626,21 @@ fn parse_where_clause(
             let low = parse_value_expr(low_raw, params, param_idx)?;
             let high = parse_value_expr(high_raw, params, param_idx)?;
             conds.push(WhereCond::Between(attr, low, high));
+        } else if upper.starts_with("CONTAINS(") && part.ends_with(')') {
+            let inner = &part["CONTAINS(".len()..part.len() - 1];
+            let args = split_top_level(inner, ',');
+            if args.len() != 2 {
+                return Err(DynamoDBError::validation("CONTAINS requires 2 arguments"));
+            }
+            let attr = unquote_ident(args[0].trim());
+            let val = parse_value_expr(args[1].trim(), params, param_idx)?;
+            conds.push(WhereCond::Contains(attr, val));
+        } else if upper.ends_with(" IS NOT MISSING") {
+            let attr = unquote_ident(part[..part.len() - " IS NOT MISSING".len()].trim());
+            conds.push(WhereCond::IsNotMissing(attr));
+        } else if upper.ends_with(" IS MISSING") {
+            let attr = unquote_ident(part[..part.len() - " IS MISSING".len()].trim());
+            conds.push(WhereCond::IsMissing(attr));
         } else if upper.starts_with("BEGINS_WITH(") && part.ends_with(')') {
             let inner = &part["BEGINS_WITH(".len()..part.len() - 1];
             let args = split_top_level(inner, ',');
@@ -720,6 +738,16 @@ fn eval_where_cond(cond: &WhereCond, item: &HashMap<String, AttributeValue>) -> 
             item.get(attr),
             Some(AttributeValue::S(s)) if s.starts_with(prefix)
         ),
+        WhereCond::Contains(attr, needle) => match (item.get(attr), needle) {
+            (Some(AttributeValue::S(hay)), AttributeValue::S(sub)) => hay.contains(sub.as_str()),
+            (Some(AttributeValue::Ss(set)), AttributeValue::S(s)) => set.contains(s),
+            (Some(AttributeValue::Ns(set)), AttributeValue::N(n)) => set.contains(n),
+            (Some(AttributeValue::Bs(set)), AttributeValue::B(b)) => set.contains(b),
+            (Some(AttributeValue::L(list)), val) => list.iter().any(|e| e == val),
+            _ => false,
+        },
+        WhereCond::IsMissing(attr) => !item.contains_key(attr),
+        WhereCond::IsNotMissing(attr) => item.contains_key(attr),
         WhereCond::In(attr, list) => item
             .get(attr)
             .is_some_and(|actual| list.iter().any(|cand| cand == actual)),

@@ -1,13 +1,16 @@
 //! Main STS provider implementing all operations.
 
-use std::sync::Arc;
+use std::{
+    fmt,
+    sync::{Arc, RwLock},
+};
 
 use rustack_sts_http::request::{
     get_optional_param, get_required_param, parse_policy_arns, parse_session_tags,
     parse_transitive_tag_keys,
 };
 use rustack_sts_model::{
-    error::StsError,
+    error::{StsError, StsErrorCode},
     output::{
         AssumeRoleResponse, AssumeRoleWithSAMLResponse, AssumeRoleWithWebIdentityResponse,
         DecodeAuthorizationMessageResponse, GetAccessKeyInfoResponse, GetCallerIdentityResponse,
@@ -30,11 +33,22 @@ use crate::{
     },
 };
 
+type WebIdentityJwtVerifier = Arc<dyn Fn(&str) -> Result<serde_json::Value, String> + Send + Sync>;
+
 /// Main STS provider implementing all operations.
-#[derive(Debug)]
 pub struct RustackSts {
     pub(crate) state: Arc<StsState>,
     pub(crate) config: Arc<StsConfig>,
+    jwt_verifier: RwLock<Option<WebIdentityJwtVerifier>>,
+}
+
+impl fmt::Debug for RustackSts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RustackSts")
+            .field("state", &self.state)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RustackSts {
@@ -45,6 +59,18 @@ impl RustackSts {
         Self {
             state: Arc::new(state),
             config: Arc::new(config),
+            jwt_verifier: RwLock::new(None),
+        }
+    }
+
+    /// Attach an optional JWT verifier (e.g. local Cognito RS256 JWKS verification)
+    /// used by `AssumeRoleWithWebIdentity` when the token carries a matching `kid`.
+    pub fn set_jwt_verifier<F>(&self, verifier: F)
+    where
+        F: Fn(&str) -> Result<serde_json::Value, String> + Send + Sync + 'static,
+    {
+        if let Ok(mut slot) = self.jwt_verifier.write() {
+            *slot = Some(Arc::new(verifier));
         }
     }
 
@@ -327,8 +353,13 @@ impl RustackSts {
 
         let duration_seconds = parse_duration_seconds(params, 900, 43200, 3600)?;
 
-        // Decode JWT payload (without validation).
-        let (subject, audience, issuer) = decode_jwt_claims(web_identity_token);
+        // Validate JWT structure, expiry against SimClock, and cryptographic RS256 signature
+        // when issued by a registered local OIDC/Cognito provider.
+        let WebIdentityClaims {
+            subject,
+            audience,
+            issuer,
+        } = self.verify_and_decode_web_identity(web_identity_token)?;
 
         let cred_gen = CredentialGenerator::new(account_id.clone());
         let creds = cred_gen.generate_temporary();
@@ -476,41 +507,115 @@ impl RustackSts {
     }
 }
 
-/// Decode JWT claims without signature verification.
-///
-/// Returns (subject, audience, issuer) extracted from the JWT payload.
-fn decode_jwt_claims(token: &str) -> (Option<String>, Option<String>, Option<String>) {
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() < 2 {
-        return (None, None, None);
+struct WebIdentityClaims {
+    subject: Option<String>,
+    audience: Option<String>,
+    issuer: Option<String>,
+}
+
+impl RustackSts {
+    fn verify_and_decode_web_identity(&self, token: &str) -> Result<WebIdentityClaims, StsError> {
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+            return Err(StsError::with_message(
+                StsErrorCode::InvalidIdentityTokenException,
+                "Invalid WebIdentityToken: expected compact 3-part JWT",
+            ));
+        }
+        let Ok(header_bytes) = base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            parts[0].as_bytes(),
+        ) else {
+            return Err(StsError::with_message(
+                StsErrorCode::InvalidIdentityTokenException,
+                "Invalid WebIdentityToken header encoding",
+            ));
+        };
+        let header_json: serde_json::Value =
+            serde_json::from_slice(&header_bytes).map_err(|_| {
+                StsError::with_message(
+                    StsErrorCode::InvalidIdentityTokenException,
+                    "Invalid WebIdentityToken header JSON",
+                )
+            })?;
+
+        let claims: serde_json::Value = if header_json
+            .get("kid")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+            && let Ok(guard) = self.jwt_verifier.read()
+            && let Some(ref verifier) = *guard
+        {
+            match verifier(token) {
+                Ok(verified) => verified,
+                Err(msg) if msg.to_ascii_lowercase().contains("expired") => {
+                    return Err(StsError::with_message(
+                        StsErrorCode::ExpiredTokenException,
+                        format!("WebIdentityToken has expired: {msg}"),
+                    ));
+                }
+                Err(msg) if msg.starts_with("unknown Cognito signing key") => {
+                    decode_jwt_payload_checked(parts[1])?
+                }
+                Err(msg) => {
+                    return Err(StsError::with_message(
+                        StsErrorCode::InvalidIdentityTokenException,
+                        format!("WebIdentityToken verification failed: {msg}"),
+                    ));
+                }
+            }
+        } else {
+            decode_jwt_payload_checked(parts[1])?
+        };
+
+        let now_secs = rustack_core::clock::global().now_secs();
+        if let Some(exp) = claims.get("exp").and_then(serde_json::Value::as_i64)
+            && exp <= now_secs
+        {
+            return Err(StsError::with_message(
+                StsErrorCode::ExpiredTokenException,
+                "WebIdentityToken has expired",
+            ));
+        }
+
+        let subject = claims
+            .get("sub")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let audience = claims
+            .get("aud")
+            .or_else(|| claims.get("client_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let issuer = claims
+            .get("iss")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        Ok(WebIdentityClaims {
+            subject,
+            audience,
+            issuer,
+        })
     }
+}
 
-    let Ok(payload) = base64::Engine::decode(
+fn decode_jwt_payload_checked(payload_b64: &str) -> Result<serde_json::Value, StsError> {
+    let payload = base64::Engine::decode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        parts[1].as_bytes(),
-    ) else {
-        return (None, None, None);
-    };
-
-    let claims: serde_json::Value = match serde_json::from_slice(&payload) {
-        Ok(v) => v,
-        Err(_) => return (None, None, None),
-    };
-
-    let subject = claims
-        .get("sub")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-    let audience = claims
-        .get("aud")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-    let issuer = claims
-        .get("iss")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-
-    (subject, audience, issuer)
+        payload_b64.as_bytes(),
+    )
+    .map_err(|_| {
+        StsError::with_message(
+            StsErrorCode::InvalidIdentityTokenException,
+            "Invalid WebIdentityToken payload encoding",
+        )
+    })?;
+    serde_json::from_slice(&payload).map_err(|_| {
+        StsError::with_message(
+            StsErrorCode::InvalidIdentityTokenException,
+            "Invalid WebIdentityToken payload JSON",
+        )
+    })
 }
 
 /// Parse and validate the DurationSeconds parameter.

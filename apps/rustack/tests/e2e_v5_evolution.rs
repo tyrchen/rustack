@@ -19,4 +19,5 @@ mod harness;
 
 mod e2e_v5_evolution {
     mod suite_01_chaos_v2_semantic;
+    mod suite_02_v5_p1_security_parity;
 }
