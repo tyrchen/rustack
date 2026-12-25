@@ -162,8 +162,18 @@ struct UserRecord {
     sub: String,
     password: String,
     confirmed: bool,
+    enabled: bool,
     attributes: HashMap<String, String>,
     groups: Vec<String>,
+    created_epoch: i64,
+}
+
+#[derive(Debug, Clone)]
+struct GroupRecord {
+    group_name: String,
+    description: Option<String>,
+    precedence: Option<i64>,
+    role_arn: Option<String>,
     created_epoch: i64,
 }
 
@@ -183,6 +193,7 @@ struct UserPoolRecord {
     keys: Arc<PoolKeyMaterial>,
     clients: HashMap<String, ClientRecord>,
     users: HashMap<String, UserRecord>,
+    groups: HashMap<String, GroupRecord>,
 }
 
 /// Pure-Rust in-memory Amazon Cognito User Pools provider.
@@ -367,6 +378,7 @@ impl RustackCognito {
                     keys,
                     clients: HashMap::new(),
                     users: HashMap::new(),
+                    groups: HashMap::new(),
                 };
                 self.pools.insert(id.clone(), pool);
                 Ok(json!({
@@ -379,6 +391,17 @@ impl RustackCognito {
                         "Status": "Enabled",
                     }
                 }))
+            }
+            "UpdateUserPool" => {
+                let id = req_str(body, "UserPoolId")?;
+                let mut pool = self
+                    .pools
+                    .get_mut(id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                if let Some(new_name) = body.get("PoolName").and_then(Value::as_str) {
+                    new_name.clone_into(&mut pool.name);
+                }
+                Ok(json!({}))
             }
             "DeleteUserPool" => {
                 let id = req_str(body, "UserPoolId")?;
@@ -497,6 +520,7 @@ impl RustackCognito {
                         sub: sub.clone(),
                         password: password.to_owned(),
                         confirmed: false,
+                        enabled: true,
                         attributes: attrs,
                         groups: Vec::new(),
                         created_epoch: now,
@@ -547,6 +571,7 @@ impl RustackCognito {
                         sub,
                         password: password.to_owned(),
                         confirmed: true,
+                        enabled: true,
                         attributes: attrs,
                         groups: Vec::new(),
                         created_epoch: now,
@@ -626,6 +651,9 @@ impl RustackCognito {
                         .users
                         .get(&rp_user)
                         .ok_or_else(|| not_authorized("User not found"))?;
+                    if !user.enabled {
+                        return Err(not_authorized("User is disabled."));
+                    }
                     return self.issue_tokens(&pool, client_id, user);
                 }
                 let username = params
@@ -644,6 +672,9 @@ impl RustackCognito {
                     .users
                     .get(username)
                     .ok_or_else(|| not_authorized("Incorrect username or password."))?;
+                if !user.enabled {
+                    return Err(not_authorized("User is disabled."));
+                }
                 if !user.confirmed {
                     return Err((
                         StatusCode::BAD_REQUEST,
@@ -687,6 +718,269 @@ impl RustackCognito {
                 self.revoked_tokens.insert(token.to_owned(), ());
                 Ok(json!({}))
             }
+            "ChangePassword" => {
+                let token = req_str(body, "AccessToken")?;
+                let prev = req_str(body, "PreviousPassword")?;
+                let proposed = req_str(body, "ProposedPassword")?;
+                let claims = self.verify_rs256_jwt(token).map_err(not_authorized)?;
+                let username = claims
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| not_authorized("Invalid access token"))?
+                    .to_owned();
+                for mut pool in self.pools.iter_mut() {
+                    if let Some(user) = pool.users.get_mut(&username) {
+                        if user.password.as_bytes().ct_eq(prev.as_bytes()).unwrap_u8() != 1 {
+                            return Err(not_authorized("Incorrect username or password."));
+                        }
+                        proposed.clone_into(&mut user.password);
+                        return Ok(json!({}));
+                    }
+                }
+                Err(not_found("User does not exist"))
+            }
+            "AdminDisableUser" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let username = req_str(body, "Username")?;
+                let mut pool = self
+                    .pools
+                    .get_mut(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                let user = pool
+                    .users
+                    .get_mut(username)
+                    .ok_or_else(|| not_found("User does not exist"))?;
+                user.enabled = false;
+                Ok(json!({}))
+            }
+            "AdminEnableUser" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let username = req_str(body, "Username")?;
+                let mut pool = self
+                    .pools
+                    .get_mut(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                let user = pool
+                    .users
+                    .get_mut(username)
+                    .ok_or_else(|| not_found("User does not exist"))?;
+                user.enabled = true;
+                Ok(json!({}))
+            }
+            "AdminUpdateUserAttributes" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let username = req_str(body, "Username")?;
+                let mut pool = self
+                    .pools
+                    .get_mut(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                let user = pool
+                    .users
+                    .get_mut(username)
+                    .ok_or_else(|| not_found("User does not exist"))?;
+                if let Some(list) = body.get("UserAttributes").and_then(Value::as_array) {
+                    for entry in list {
+                        if let (Some(k), Some(v)) = (
+                            entry.get("Name").and_then(Value::as_str),
+                            entry.get("Value").and_then(Value::as_str),
+                        ) {
+                            user.attributes.insert(k.to_owned(), v.to_owned());
+                        }
+                    }
+                }
+                Ok(json!({}))
+            }
+            "CreateGroup" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let group_name = req_str(body, "GroupName")?;
+                let description = body
+                    .get("Description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let precedence = body.get("Precedence").and_then(Value::as_i64);
+                let role_arn = body
+                    .get("RoleArn")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let mut pool = self
+                    .pools
+                    .get_mut(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                if pool.groups.contains_key(group_name) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "GroupExistsException".to_owned(),
+                        "A group with the name already exists.".to_owned(),
+                    ));
+                }
+                let rec = GroupRecord {
+                    group_name: group_name.to_owned(),
+                    description: description.clone(),
+                    precedence,
+                    role_arn: role_arn.clone(),
+                    created_epoch: now,
+                };
+                pool.groups.insert(group_name.to_owned(), rec);
+                Ok(json!({
+                    "Group": {
+                        "GroupName": group_name,
+                        "UserPoolId": pool_id,
+                        "Description": description,
+                        "Precedence": precedence,
+                        "RoleArn": role_arn,
+                        "CreationDate": now,
+                        "LastModifiedDate": now,
+                    }
+                }))
+            }
+            "GetGroup" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let group_name = req_str(body, "GroupName")?;
+                let pool = self
+                    .pools
+                    .get(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                let g = pool
+                    .groups
+                    .get(group_name)
+                    .ok_or_else(|| not_found("Group not found"))?;
+                Ok(json!({
+                    "Group": {
+                        "GroupName": g.group_name,
+                        "UserPoolId": pool_id,
+                        "Description": g.description,
+                        "Precedence": g.precedence,
+                        "RoleArn": g.role_arn,
+                        "CreationDate": g.created_epoch,
+                        "LastModifiedDate": g.created_epoch,
+                    }
+                }))
+            }
+            "DeleteGroup" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let group_name = req_str(body, "GroupName")?;
+                let mut pool = self
+                    .pools
+                    .get_mut(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                pool.groups.remove(group_name);
+                for user in pool.users.values_mut() {
+                    user.groups.retain(|g| g != group_name);
+                }
+                Ok(json!({}))
+            }
+            "ListGroups" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let pool = self
+                    .pools
+                    .get(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                let mut groups: Vec<Value> = pool
+                    .groups
+                    .values()
+                    .map(|g| {
+                        json!({
+                            "GroupName": g.group_name,
+                            "UserPoolId": pool_id,
+                            "Description": g.description,
+                            "Precedence": g.precedence,
+                            "RoleArn": g.role_arn,
+                            "CreationDate": g.created_epoch,
+                            "LastModifiedDate": g.created_epoch,
+                        })
+                    })
+                    .collect();
+                groups.sort_by(|a, b| {
+                    a["GroupName"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(b["GroupName"].as_str().unwrap_or(""))
+                });
+                Ok(json!({ "Groups": groups }))
+            }
+            "AdminAddUserToGroup" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let username = req_str(body, "Username")?;
+                let group_name = req_str(body, "GroupName")?;
+                let mut pool = self
+                    .pools
+                    .get_mut(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                if !pool.groups.contains_key(group_name) {
+                    return Err(not_found("Group not found"));
+                }
+                let user = pool
+                    .users
+                    .get_mut(username)
+                    .ok_or_else(|| not_found("User does not exist"))?;
+                if !user.groups.iter().any(|g| g == group_name) {
+                    user.groups.push(group_name.to_owned());
+                }
+                Ok(json!({}))
+            }
+            "AdminRemoveUserFromGroup" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let username = req_str(body, "Username")?;
+                let group_name = req_str(body, "GroupName")?;
+                let mut pool = self
+                    .pools
+                    .get_mut(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                let user = pool
+                    .users
+                    .get_mut(username)
+                    .ok_or_else(|| not_found("User does not exist"))?;
+                user.groups.retain(|g| g != group_name);
+                Ok(json!({}))
+            }
+            "AdminListGroupsForUser" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let username = req_str(body, "Username")?;
+                let pool = self
+                    .pools
+                    .get(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                let user = pool
+                    .users
+                    .get(username)
+                    .ok_or_else(|| not_found("User does not exist"))?;
+                let groups: Vec<Value> = user
+                    .groups
+                    .iter()
+                    .filter_map(|gn| pool.groups.get(gn))
+                    .map(|g| {
+                        json!({
+                            "GroupName": g.group_name,
+                            "UserPoolId": pool_id,
+                            "Description": g.description,
+                            "Precedence": g.precedence,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "Groups": groups }))
+            }
+            "ListUsersInGroup" => {
+                let pool_id = req_str(body, "UserPoolId")?;
+                let group_name = req_str(body, "GroupName")?;
+                let pool = self
+                    .pools
+                    .get(pool_id)
+                    .ok_or_else(|| not_found("User pool not found"))?;
+                let users: Vec<Value> = pool
+                    .users
+                    .values()
+                    .filter(|u| u.groups.iter().any(|g| g == group_name))
+                    .map(|u| {
+                        json!({
+                            "Username": u.username,
+                            "Attributes": format_user_attributes(&u.attributes),
+                            "Enabled": u.enabled,
+                            "UserStatus": if u.confirmed { "CONFIRMED" } else { "UNCONFIRMED" },
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "Users": users }))
+            }
             "ListUsers" => {
                 let pool_id = req_str(body, "UserPoolId")?;
                 let pool = self
@@ -702,7 +996,7 @@ impl RustackCognito {
                             "Attributes": format_user_attributes(&u.attributes),
                             "UserCreateDate": u.created_epoch,
                             "UserLastModifiedDate": u.created_epoch,
-                            "Enabled": true,
+                            "Enabled": u.enabled,
                             "UserStatus": if u.confirmed { "CONFIRMED" } else { "UNCONFIRMED" },
                         })
                     })
@@ -725,7 +1019,7 @@ impl RustackCognito {
                     "UserAttributes": format_user_attributes(&u.attributes),
                     "UserCreateDate": u.created_epoch,
                     "UserLastModifiedDate": u.created_epoch,
-                    "Enabled": true,
+                    "Enabled": u.enabled,
                     "UserStatus": if u.confirmed { "CONFIRMED" } else { "UNCONFIRMED" },
                 }))
             }

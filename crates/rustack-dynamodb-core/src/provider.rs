@@ -56,8 +56,9 @@ use crate::{
     expression::{
         AttributePath, EvalContext, PathElement, UpdateExpr, collect_names_from_expr,
         collect_names_from_projection, collect_names_from_update, collect_paths_from_expr,
-        collect_values_from_expr, collect_values_from_update, parse_condition, parse_projection,
-        parse_update,
+        collect_values_from_expr, collect_values_from_update,
+        parse_condition_cached as parse_condition, parse_projection_cached as parse_projection,
+        parse_update_cached as parse_update,
     },
     index::{SecondaryIndex, SecondaryIndexKind, TableIndexSet},
     state::{DynamoDBServiceState, DynamoDBStats, DynamoDBTable, DynamoDBTableStats},
@@ -805,13 +806,30 @@ impl RustackDynamoDB {
         }
     }
 
+    fn effective_write_lag_ms(&self) -> u64 {
+        let phys = self.physics.ddb_eventual_consistency_ms();
+        if phys > 0 {
+            phys
+        } else {
+            u64::from(self.faults.has_stale_read_rules())
+        }
+    }
+
+    fn effective_read_lag_ms(&self, table_name: &str, consistent_read: bool) -> u64 {
+        if consistent_read {
+            return 0;
+        }
+        let fault_lag = self.faults.evaluate_stale_read(table_name).unwrap_or(0);
+        fault_lag.max(self.physics.ddb_eventual_consistency_ms())
+    }
+
     fn get_visible_item_with_consistency(
         &self,
         table: &DynamoDBTable,
         pk: &PrimaryKey,
         consistent_read: bool,
     ) -> Option<HashMap<String, AttributeValue>> {
-        let lag_ms = self.physics.ddb_eventual_consistency_ms();
+        let lag_ms = self.effective_read_lag_ms(&table.name, consistent_read);
         let item = if !consistent_read && lag_ms > 0 {
             let now_ms = rustack_core::clock::global().now_millis();
             let (maybe_item, stale) =
@@ -820,6 +838,7 @@ impl RustackDynamoDB {
                     .get_item_with_lag(pk, consistent_read, lag_ms, now_ms);
             if stale {
                 self.physics.record_stale_read();
+                self.faults.record_stale_read();
             }
             maybe_item?
         } else {
@@ -1409,7 +1428,7 @@ impl RustackDynamoDB {
                 }
             }
 
-            let lag_ms = self.physics.ddb_eventual_consistency_ms();
+            let lag_ms = self.effective_write_lag_ms();
             if need_new_after_put {
                 let new_item = input.item.clone();
                 if has_ttl {
@@ -2014,7 +2033,7 @@ impl RustackDynamoDB {
             old_for_return.as_ref(),
             &item,
             &table.key_schema,
-            parsed_update.as_ref(),
+            parsed_update.as_deref(),
             &input.expression_attribute_names,
         );
 
@@ -2246,7 +2265,7 @@ impl RustackDynamoDB {
 
         // Branch: base table query (with borrowing TTL + Filter + Projection pushdown)
         // vs. live secondary index (GSI/LSI) query.
-        let lag_ms = self.physics.ddb_eventual_consistency_ms();
+        let lag_ms = self.effective_read_lag_ms(&table.name, consistent);
         let select_count = input.select == Some(Select::Count);
         let eager_ttl_attr = if self.config.ttl_mode == TtlMode::Eager {
             table.active_ttl_attribute()
@@ -2551,7 +2570,7 @@ impl RustackDynamoDB {
         let (segment, total_segments) = validate_parallel_scan(&input, exclusive_start.as_ref())?;
 
         let consistent_read = input.consistent_read.unwrap_or(false);
-        let lag_ms = self.physics.ddb_eventual_consistency_ms();
+        let lag_ms = self.effective_read_lag_ms(&table.name, consistent_read);
         let now_ms = rustack_core::clock::global().now_millis();
         if self.physics.is_active() {
             let scan_key = PrimaryKey {
@@ -2959,7 +2978,7 @@ impl RustackDynamoDB {
             .is_some_and(|spec| spec.stream_enabled);
         let has_ttl = table.active_ttl_attribute().is_some();
         let need_new_after_put = has_indexes || has_streams || capacity.is_enabled();
-        let lag_ms = self.physics.ddb_eventual_consistency_ms();
+        let lag_ms = self.effective_write_lag_ms();
 
         for (wr, (key, size_bytes)) in write_requests.into_iter().zip(validated_keys) {
             if let Some(put) = wr.put_request {
@@ -7210,6 +7229,7 @@ mod tests {
                 probability: None,
                 start_after_ms: None,
                 duration_ms: None,
+                phase: rustack_core::faults::FaultPhase::PreExecution,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 2,
                 },
@@ -7259,6 +7279,7 @@ mod tests {
                 probability: None,
                 start_after_ms: None,
                 duration_ms: None,
+                phase: rustack_core::faults::FaultPhase::PreExecution,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 1,
                 },

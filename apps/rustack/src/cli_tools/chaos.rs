@@ -97,6 +97,7 @@ pub(super) fn golden_chaos_preset(name: &str) -> Result<ChaosScenarioFile> {
             count: None,
             start_after_ms: None,
             duration_ms: None,
+            phase: rustack_core::faults::FaultPhase::PreExecution,
             action,
         };
     match name {

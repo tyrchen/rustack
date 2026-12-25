@@ -79,7 +79,7 @@ impl StringOrVec {
     }
 }
 
-/// One AWS IAM policy statement (with optional `Condition` block).
+/// One AWS IAM policy statement (with optional `NotAction`, `NotResource`, and `Condition` block).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyStatement {
     /// Optional statement ID.
@@ -89,11 +89,21 @@ pub struct PolicyStatement {
     #[serde(rename = "Effect")]
     pub effect: String,
     /// Action pattern(s), e.g., `"dynamodb:GetItem"` or `"s3:*"`.
-    #[serde(rename = "Action")]
-    pub action: StringOrVec,
+    #[serde(rename = "Action", default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<StringOrVec>,
+    /// Negated action pattern(s) matching any action NOT in this list.
+    #[serde(rename = "NotAction", default, skip_serializing_if = "Option::is_none")]
+    pub not_action: Option<StringOrVec>,
     /// Resource ARN pattern(s), e.g., `"arn:aws:s3:::my-bucket/*"` or `"*"`.
-    #[serde(rename = "Resource")]
-    pub resource: StringOrVec,
+    #[serde(rename = "Resource", default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<StringOrVec>,
+    /// Negated resource ARN pattern(s) matching any resource NOT in this list.
+    #[serde(
+        rename = "NotResource",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub not_resource: Option<StringOrVec>,
     /// Optional AWS IAM `Condition` map: `{ operator: { key: value_or_list } }`.
     #[serde(
         rename = "Condition",
@@ -445,8 +455,10 @@ impl IamEvaluator {
             .map(|(idx, (resource, actions))| PolicyStatement {
                 sid: Some(format!("Observed{}", idx + 1)),
                 effect: "Allow".to_owned(),
-                action: StringOrVec::Many(actions.into_iter().collect()),
-                resource: StringOrVec::One(resource),
+                action: Some(StringOrVec::Many(actions.into_iter().collect())),
+                not_action: None,
+                resource: Some(StringOrVec::One(resource)),
+                not_resource: None,
                 condition: BTreeMap::new(),
             })
             .collect();
@@ -474,17 +486,25 @@ fn eval_documents<'a>(
 ) {
     for doc in docs {
         for stmt in &doc.statement {
-            let action_match = stmt
-                .action
-                .iter()
-                .any(|pat| wildcard_match_ci(pat, ctx.action));
+            let action_match = match (&stmt.action, &stmt.not_action) {
+                (Some(actions), _) => actions.iter().any(|pat| wildcard_match_ci(pat, ctx.action)),
+                (None, Some(not_actions)) => !not_actions
+                    .iter()
+                    .any(|pat| wildcard_match_ci(pat, ctx.action)),
+                (None, None) => false,
+            };
             if !action_match {
                 continue;
             }
-            let resource_match = stmt
-                .resource
-                .iter()
-                .any(|pat| wildcard_match(pat, ctx.resource));
+            let resource_match = match (&stmt.resource, &stmt.not_resource) {
+                (Some(resources), _) => resources
+                    .iter()
+                    .any(|pat| wildcard_match(pat, ctx.resource)),
+                (None, Some(not_resources)) => !not_resources
+                    .iter()
+                    .any(|pat| wildcard_match(pat, ctx.resource)),
+                (None, None) => false,
+            };
             if !resource_match {
                 continue;
             }
@@ -512,27 +532,95 @@ fn resolve_condition_key<'a>(key: &str, ctx: &'a IamEvalContext<'a>) -> Option<&
     }
 }
 
+fn ipv4_matches_cidr(ip_str: &str, cidr_or_ip: &str) -> bool {
+    let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    if let Some((net_str, prefix_str)) = cidr_or_ip.split_once('/') {
+        let Ok(net) = net_str.parse::<std::net::Ipv4Addr>() else {
+            return false;
+        };
+        let Ok(prefix) = prefix_str.parse::<u32>() else {
+            return false;
+        };
+        if prefix > 32 {
+            return false;
+        }
+        let mask = if prefix == 0 {
+            0u32
+        } else {
+            u32::MAX.checked_shl(32 - prefix).unwrap_or(0)
+        };
+        (u32::from(ip) & mask) == (u32::from(net) & mask)
+    } else {
+        cidr_or_ip
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|target| target == ip)
+    }
+}
+
 fn conditions_match(
     conditions: &BTreeMap<String, BTreeMap<String, StringOrVec>>,
     ctx: &IamEvalContext<'_>,
 ) -> bool {
     for (op, kv_map) in conditions {
         for (key, expected) in kv_map {
-            let actual = resolve_condition_key(key, ctx).unwrap_or("");
+            let resolved = resolve_condition_key(key, ctx);
+            if op == "Null" {
+                let want_null = expected.iter().any(|v| v.eq_ignore_ascii_case("true"));
+                let is_null = resolved.is_none();
+                if is_null != want_null {
+                    return false;
+                }
+                continue;
+            }
+            let actual = resolved.unwrap_or("");
             let matched = match op.as_str() {
-                "StringEquals" | "ArnEquals" | "Bool" => {
+                "StringEquals" | "ArnEquals" => expected.iter().any(|v| actual == v),
+                "StringEqualsIgnoreCase" | "Bool" => {
                     expected.iter().any(|v| actual.eq_ignore_ascii_case(v))
                 }
-                "StringNotEquals" | "ArnNotEquals" => {
+                "StringNotEquals" | "ArnNotEquals" => expected.iter().all(|v| actual != v),
+                "StringNotEqualsIgnoreCase" => {
                     expected.iter().all(|v| !actual.eq_ignore_ascii_case(v))
                 }
                 "StringLike" | "ArnLike" => expected.iter().any(|v| wildcard_match(v, actual)),
                 "StringNotLike" | "ArnNotLike" => {
                     expected.iter().all(|v| !wildcard_match(v, actual))
                 }
-                "IpAddress" => expected
-                    .iter()
-                    .any(|v| v == actual || v.starts_with(&format!("{actual}/"))),
+                "NumericEquals" => actual.parse::<f64>().is_ok_and(|a| {
+                    expected
+                        .iter()
+                        .any(|v| v.parse::<f64>().is_ok_and(|b| (a - b).abs() < f64::EPSILON))
+                }),
+                "NumericNotEquals" => actual.parse::<f64>().is_ok_and(|a| {
+                    expected.iter().all(|v| {
+                        v.parse::<f64>()
+                            .is_ok_and(|b| (a - b).abs() >= f64::EPSILON)
+                    })
+                }),
+                "NumericLessThan" => actual.parse::<f64>().is_ok_and(|a| {
+                    expected
+                        .iter()
+                        .any(|v| v.parse::<f64>().is_ok_and(|b| a < b))
+                }),
+                "NumericLessThanEquals" => actual.parse::<f64>().is_ok_and(|a| {
+                    expected
+                        .iter()
+                        .any(|v| v.parse::<f64>().is_ok_and(|b| a <= b))
+                }),
+                "NumericGreaterThan" => actual.parse::<f64>().is_ok_and(|a| {
+                    expected
+                        .iter()
+                        .any(|v| v.parse::<f64>().is_ok_and(|b| a > b))
+                }),
+                "NumericGreaterThanEquals" => actual.parse::<f64>().is_ok_and(|a| {
+                    expected
+                        .iter()
+                        .any(|v| v.parse::<f64>().is_ok_and(|b| a >= b))
+                }),
+                "IpAddress" => expected.iter().any(|v| ipv4_matches_cidr(actual, v)),
+                "NotIpAddress" => expected.iter().all(|v| !ipv4_matches_cidr(actual, v)),
                 _ => true,
             };
             if !matched {
@@ -603,15 +691,19 @@ mod tests {
                     PolicyStatement {
                         sid: Some("AllowS3Read".to_owned()),
                         effect: "Allow".to_owned(),
-                        action: StringOrVec::One("s3:Get*".to_owned()),
-                        resource: StringOrVec::One("arn:aws:s3:::docs/*".to_owned()),
+                        action: Some(StringOrVec::One("s3:Get*".to_owned())),
+                        not_action: None,
+                        resource: Some(StringOrVec::One("arn:aws:s3:::docs/*".to_owned())),
+                        not_resource: None,
                         condition: BTreeMap::new(),
                     },
                     PolicyStatement {
                         sid: Some("DenySecrets".to_owned()),
                         effect: "Deny".to_owned(),
-                        action: StringOrVec::One("s3:*".to_owned()),
-                        resource: StringOrVec::One("arn:aws:s3:::docs/secret/*".to_owned()),
+                        action: Some(StringOrVec::One("s3:*".to_owned())),
+                        not_action: None,
+                        resource: Some(StringOrVec::One("arn:aws:s3:::docs/secret/*".to_owned())),
+                        not_resource: None,
                         condition: BTreeMap::new(),
                     },
                 ],

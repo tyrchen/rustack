@@ -97,6 +97,8 @@ pub(crate) struct RuntimeWorkers {
     pub(crate) iam: Option<Arc<rustack_iam_core::provider::RustackIam>>,
     #[cfg(feature = "sts")]
     pub(crate) sts: Option<Arc<rustack_sts_core::provider::RustackSts>>,
+    pub(crate) scheduler: Option<Arc<crate::scheduler::RustackScheduler>>,
+    pub(crate) bedrock: Option<Arc<crate::bedrock::RustackBedrock>>,
     pub(crate) hot_snapshots: tokio::sync::Mutex<BTreeMap<String, HotSnapshotEntry>>,
 }
 
@@ -267,15 +269,17 @@ impl RuntimeWorkers {
             .map(crate::workflows::WorkflowStatus::capabilities)
     }
 
-    /// Trigger an immediate EventBridge scheduled-rule evaluation against `now_ms`.
-    #[cfg_attr(not(feature = "events"), allow(clippy::unused_self))]
-    pub(crate) fn fire_due_events_now(&self, now_ms: i64) -> usize {
+    /// Trigger an immediate EventBridge & Scheduler evaluation against `now_ms`.
+    pub(crate) async fn fire_due_events_now(&self, now_ms: i64) -> usize {
+        let mut fired = 0usize;
         #[cfg(feature = "events")]
         if let Some(events) = &self.events {
-            return events.fire_due_scheduled_rules(now_ms);
+            fired = fired.saturating_add(events.fire_due_scheduled_rules(now_ms));
         }
-        let _ = now_ms;
-        0
+        if let Some(scheduler) = &self.scheduler {
+            fired = fired.saturating_add(scheduler.fire_due_schedules(now_ms).await);
+        }
+        fired
     }
 
     /// Trigger an immediate DynamoDB TTL expiration sweep (used after virtual clock advance).

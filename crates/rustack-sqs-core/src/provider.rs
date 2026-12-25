@@ -77,6 +77,7 @@ pub struct RustackSqs {
     move_tasks: Arc<DashMap<String, Arc<MoveTaskRecord>>>,
     /// Configuration.
     config: Arc<SqsConfig>,
+    faults: Arc<rustack_core::faults::FaultRegistry>,
     quiescing: AtomicBool,
 }
 
@@ -129,8 +130,15 @@ impl RustackSqs {
             queue_policies: Arc::new(DashMap::new()),
             move_tasks: Arc::new(DashMap::new()),
             config: Arc::new(config),
+            faults: Arc::new(rustack_core::faults::FaultRegistry::default()),
             quiescing: AtomicBool::new(false),
         }
+    }
+
+    /// Attach a shared [`rustack_core::faults::FaultRegistry`] for semantic SQS
+    /// chaos injection (such as `SqsReorder` on standard queues).
+    pub fn set_faults(&mut self, faults: Arc<rustack_core::faults::FaultRegistry>) {
+        self.faults = faults;
     }
 
     /// Clear all in-memory queues, resource policies, and move tasks (used by
@@ -585,7 +593,14 @@ impl RustackSqs {
         input: ReceiveMessageInput,
     ) -> Result<ReceiveMessageOutput, SqsError> {
         let handle = self.get_queue(&input.queue_url)?;
-        handle.receive_message(input).await
+        let mut output = handle.receive_message(input).await?;
+        if !handle.metadata.is_fifo
+            && output.messages.len() >= 2
+            && self.faults.evaluate_sqs_reorder(&handle.metadata.name)
+        {
+            output.messages.reverse();
+        }
+        Ok(output)
     }
 
     /// Handle `DeleteMessage`.

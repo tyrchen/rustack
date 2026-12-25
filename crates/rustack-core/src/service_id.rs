@@ -72,6 +72,13 @@ pub enum ServiceId {
     /// Amazon Cognito User Pools (`cognito-idp`).
     #[serde(rename = "cognito-idp")]
     CognitoIdp,
+    /// AWS Fault Injection Service (`fis`).
+    Fis,
+    /// Amazon `EventBridge` Scheduler (`scheduler`).
+    Scheduler,
+    /// Amazon Bedrock Runtime (`bedrock-runtime`).
+    #[serde(rename = "bedrock-runtime")]
+    BedrockRuntime,
 }
 
 /// Wire protocol family spoken by an AWS service.
@@ -140,7 +147,7 @@ pub struct ServiceDescriptor {
 }
 
 impl ServiceId {
-    /// Exhaustive list of all 22 Rustack services in canonical registration order.
+    /// Exhaustive list of all 25 Rustack services in canonical registration order.
     pub const ALL: &'static [Self] = &[
         Self::S3,
         Self::DynamoDb,
@@ -164,6 +171,9 @@ impl ServiceId {
         Self::CloudFront,
         Self::CloudFrontDataPlane,
         Self::CognitoIdp,
+        Self::Fis,
+        Self::Scheduler,
+        Self::BedrockRuntime,
     ];
 
     /// Return the static [`ServiceDescriptor`] for this service.
@@ -570,6 +580,60 @@ impl ServiceId {
                     health_checked: true,
                 },
             },
+            Self::Fis => ServiceDescriptor {
+                id: self,
+                wire_name: "fis",
+                sigv4_name: "fis",
+                protocol: WireProtocol::RestJson,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
+            Self::Scheduler => ServiceDescriptor {
+                id: self,
+                wire_name: "scheduler",
+                sigv4_name: "scheduler",
+                protocol: WireProtocol::RestJson,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
+            Self::BedrockRuntime => ServiceDescriptor {
+                id: self,
+                wire_name: "bedrock-runtime",
+                sigv4_name: "bedrock",
+                protocol: WireProtocol::RestJson,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
         }
     }
 
@@ -619,6 +683,9 @@ impl FromStr for ServiceId {
             "cloudfront" => Ok(Self::CloudFront),
             "cloudfront-dataplane" => Ok(Self::CloudFrontDataPlane),
             "cognito-idp" | "cognito" => Ok(Self::CognitoIdp),
+            "fis" => Ok(Self::Fis),
+            "scheduler" | "eventbridge-scheduler" => Ok(Self::Scheduler),
+            "bedrock-runtime" | "bedrock" => Ok(Self::BedrockRuntime),
             other => Err(RustackError::InvalidServiceId(other.to_owned())),
         }
     }
@@ -654,7 +721,7 @@ mod tests {
             assert!(desc.lifecycle.chaos_aware);
             assert!(desc.lifecycle.iam_enforced);
         }
-        assert_eq!(ServiceId::ALL.len(), 22);
+        assert_eq!(ServiceId::ALL.len(), 25);
     }
 
     #[test]

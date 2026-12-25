@@ -31,6 +31,7 @@
 //! | `RUST_LOG` | *(unset)* | Fine-grained tracing filter (overrides `LOG_LEVEL`) |
 //! | `RUSTACK_SNAPSHOT_DIR` | `.rustack/snapshots` | Snapshot storage root |
 
+mod bedrock;
 mod cli_tools;
 mod cognito;
 mod control_plane;
@@ -38,6 +39,7 @@ mod control_plane;
 mod esm_supervisor;
 #[cfg(feature = "events")]
 mod events_bridge;
+mod fis;
 mod gateway;
 #[cfg(feature = "s3")]
 mod handler;
@@ -47,11 +49,14 @@ mod inspector;
 mod kms_bridge;
 #[cfg(all(feature = "lambda", unix))]
 mod lambda_docker;
+#[cfg(feature = "lambda")]
+mod lambda_fn_url;
 #[cfg(all(feature = "lambda", feature = "s3"))]
 mod lambda_s3_bridge;
 mod runtime;
 #[cfg(feature = "s3")]
 mod s3_event_bridge;
+mod scheduler;
 mod service;
 mod snapshot;
 #[cfg(feature = "sns")]
@@ -1015,7 +1020,10 @@ const fn is_service_compiled_in(id: rustack_core::ServiceId) -> bool {
         ServiceId::Sts => cfg!(feature = "sts"),
         ServiceId::CloudFront => cfg!(feature = "cloudfront"),
         ServiceId::CloudFrontDataPlane => cfg!(feature = "cloudfront-dataplane"),
-        ServiceId::CognitoIdp => true,
+        ServiceId::CognitoIdp
+        | ServiceId::Fis
+        | ServiceId::Scheduler
+        | ServiceId::BedrockRuntime => true,
     }
 }
 
@@ -1315,7 +1323,9 @@ fn build_services_with_runtime(
             sqs_skip_signature_validation = sqs_config.skip_signature_validation,
             "initializing SQS service",
         );
-        let sqs_provider = Arc::new(RustackSqs::new(sqs_config.clone()));
+        let mut sqs_raw = RustackSqs::new(sqs_config.clone());
+        sqs_raw.set_faults(Arc::clone(faults));
+        let sqs_provider = Arc::new(sqs_raw);
         providers.register_sqs(Arc::clone(&sqs_provider));
         workers.register_resettable(
             rustack_core::ServiceId::Sqs,
@@ -1496,6 +1506,10 @@ fn build_services_with_runtime(
             "initializing STS service",
         );
         let sts_provider = Arc::new(RustackSts::new(sts_config.clone()));
+        if let Some(ref cog) = cognito_provider {
+            let cog_ref = Arc::clone(cog);
+            sts_provider.set_jwt_verifier(move |token| cog_ref.verify_rs256_jwt(token));
+        }
         workers.register_resettable(
             rustack_core::ServiceId::Sts,
             Arc::clone(&sts_provider),
@@ -1580,6 +1594,63 @@ fn build_services_with_runtime(
         let events_http_config = build_events_http_config(&events_config);
         let events_service = EventsHttpService::new(Arc::new(events_handler), events_http_config);
         services.push(Box::new(service::EventsServiceRouter::new(events_service)));
+    }
+
+    // ----- AWS FIS (Fault Injection Service, bridges onto FaultRegistry) -----
+    if is_enabled("fis") {
+        let region = settings::var("DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+        let account =
+            settings::var("DEFAULT_ACCOUNT_ID").unwrap_or_else(|_| "000000000000".to_owned());
+        let fis_provider = Arc::new(fis::RustackFis::new(region, account, Arc::clone(faults)));
+        workers.register_resettable(
+            rustack_core::ServiceId::Fis,
+            Arc::clone(&fis_provider),
+            fis::RustackFis::reset,
+        );
+        services.push(Box::new(fis::FisServiceRouter::new(fis_provider)));
+    }
+
+    // ----- Amazon EventBridge Scheduler (SimClock-driven deterministic schedules) -----
+    if is_enabled("scheduler") {
+        let region = settings::var("DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+        let account =
+            settings::var("DEFAULT_ACCOUNT_ID").unwrap_or_else(|_| "000000000000".to_owned());
+        let scheduler_provider = Arc::new(scheduler::RustackScheduler::new(region, account));
+        #[cfg(feature = "sqs")]
+        if let Some(ref sqs) = sqs_provider_arc {
+            scheduler_provider.attach_sqs(Arc::clone(sqs));
+        }
+        #[cfg(feature = "sns")]
+        if let Some(ref sns) = workers.sns {
+            scheduler_provider.attach_sns(Arc::clone(sns));
+        }
+        #[cfg(feature = "events")]
+        if let Some(ref events) = workers.events {
+            scheduler_provider.attach_events(Arc::clone(events));
+        }
+        workers.register_resettable(
+            rustack_core::ServiceId::Scheduler,
+            Arc::clone(&scheduler_provider),
+            scheduler::RustackScheduler::reset,
+        );
+        workers.scheduler = Some(Arc::clone(&scheduler_provider));
+        services.push(Box::new(scheduler::SchedulerServiceRouter::new(
+            scheduler_provider,
+        )));
+    }
+
+    // ----- Amazon Bedrock Runtime (deterministic GenAI mock + chaos runtime) -----
+    if is_enabled("bedrock-runtime") {
+        let bedrock_provider = Arc::new(bedrock::RustackBedrock::new());
+        workers.register_resettable(
+            rustack_core::ServiceId::BedrockRuntime,
+            Arc::clone(&bedrock_provider),
+            bedrock::RustackBedrock::reset,
+        );
+        workers.bedrock = Some(Arc::clone(&bedrock_provider));
+        services.push(Box::new(bedrock::BedrockServiceRouter::new(
+            bedrock_provider,
+        )));
     }
 
     // ----- CloudWatch Logs (register before S3: S3 is the catch-all) -----
@@ -1856,7 +1927,10 @@ fn build_services_with_runtime(
         let lambda_handler = RustackLambdaHandler::new(Arc::clone(&lambda_provider));
         let lambda_http_config = build_lambda_http_config(&lambda_config);
         let lambda_service = LambdaHttpService::new(Arc::new(lambda_handler), lambda_http_config);
-        services.push(Box::new(service::LambdaServiceRouter::new(lambda_service)));
+        services.push(Box::new(service::LambdaServiceRouter::new(
+            lambda_service,
+            Arc::clone(&lambda_provider),
+        )));
     }
 
     #[cfg(feature = "stepfunctions")]

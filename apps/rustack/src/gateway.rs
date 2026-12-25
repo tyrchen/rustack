@@ -475,6 +475,39 @@ impl Service<http::Request<Incoming>> for GatewayService {
             });
         }
 
+        if let Some(FaultAction::ClockSkew { drift_seconds }) = injected_fault {
+            let svc = selected_name.unwrap_or("unknown");
+            let status = if svc == "s3" { 403 } else { 400 };
+            let msg = format!(
+                "The difference between the request time and the current time is too large \
+                 (simulated drift: {drift_seconds}s)"
+            );
+            let response = build_fault_error_response(
+                svc,
+                "RequestTimeTooSkewed",
+                Some(&msg),
+                Some(status),
+                None,
+            );
+            if let Some(ref m) = meta {
+                record_observation(
+                    &self.control,
+                    m,
+                    response.status().as_u16(),
+                    started,
+                    false,
+                    Some("clockSkew"),
+                    None,
+                    0,
+                    None,
+                );
+            }
+            return Box::pin(async move {
+                drop(permit);
+                Ok(response)
+            });
+        }
+
         if let Some(FaultAction::Error {
             code,
             message,
@@ -539,6 +572,53 @@ impl Service<http::Request<Incoming>> for GatewayService {
             let mut response =
                 await_service_response(service_future, owns_deadline, request_seconds).await;
             control.metrics.dec_active();
+            let mut effective_modifier = modifier;
+            let mut effective_fault_label = fault_label;
+
+            // Evaluate PostExecution ambiguous-outcome chaos after the service has already
+            // committed/executed state (tests client idempotency on retry).
+            if let Some(ref m) = meta
+                && control.faults.has_post_execution_rules()
+            {
+                let post_ctx = FaultContext {
+                    service: m.service,
+                    operation: Some(m.operation.as_ref()),
+                    resource: m.resource.as_deref(),
+                    key: m.key.as_deref(),
+                    region: m.region.as_deref(),
+                    az: m.az.as_deref(),
+                };
+                if let Some(post_fault) = control.faults.evaluate_post_execution(&post_ctx) {
+                    control.faults.record_post_execution_fault();
+                    match post_fault {
+                        FaultAction::Error {
+                            code,
+                            message,
+                            status_code,
+                            cancellation_reason,
+                        } => {
+                            response = build_fault_error_response(
+                                m.service,
+                                &code,
+                                message.as_deref(),
+                                status_code,
+                                cancellation_reason.as_deref(),
+                            );
+                            effective_fault_label = Some("postExecError");
+                        }
+                        FaultAction::Delay { delay_ms } => {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            effective_fault_label = Some("postExecDelay");
+                        }
+                        other => {
+                            let (_, post_mod, post_lbl) = classify_fault_effect(Some(&other));
+                            effective_modifier = post_mod;
+                            effective_fault_label = post_lbl.or(Some("postExecFault"));
+                        }
+                    }
+                }
+            }
+
             if let Some(ref m) = meta {
                 if let Some(ref tc) = m.trace {
                     if let Ok(v) = http::HeaderValue::from_str(&tc.to_traceparent()) {
@@ -566,13 +646,18 @@ impl Service<http::Request<Incoming>> for GatewayService {
                     response.status().as_u16(),
                     started,
                     false,
-                    fault_label,
+                    effective_fault_label,
                     phys_tag,
                     bytes_out,
                     telemetry.as_ref(),
                 );
             }
-            Ok(wrap_response_body(response, &budget, modifier, permit))
+            Ok(wrap_response_body(
+                response,
+                &budget,
+                effective_modifier,
+                permit,
+            ))
         })
     }
 }
@@ -736,6 +821,7 @@ fn record_observation(
 ) {
     let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let is_throttled = throttled || status == 429 || (meta.service == "s3" && status == 503);
+    control.faults.record_request(status, fault.is_some());
     control.metrics.observe(
         meta.service,
         &meta.operation,
@@ -966,14 +1052,36 @@ fn extract_request_meta(
             | "DeleteTable"
             | "UpdateTable"
     );
+    let resource = req
+        .headers()
+        .get("x-rustack-resource")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(Box::from)
+        .or_else(|| {
+            if service == "sqs" {
+                req.uri()
+                    .path()
+                    .trim_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(Box::from)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            req.headers()
+                .get("x-rustack-namespace")
+                .and_then(|v| v.to_str().ok())
+                .and_then(rustack_core::tenant::normalize_isolated_namespace)
+                .map(Box::from)
+        });
     RequestMeta {
         service,
         operation: intern_known_operation(op),
-        resource: req
-            .headers()
-            .get("x-rustack-namespace")
-            .and_then(|v| v.to_str().ok())
-            .map(Box::from),
+        resource,
         key: None,
         is_write,
         recorder,
@@ -1046,6 +1154,10 @@ fn build_resource_arn(meta: &RequestMeta) -> String {
         "dynamodb" => match &meta.resource {
             Some(t) => format!("arn:aws:dynamodb:*:*:table/{t}"),
             None => "arn:aws:dynamodb:*:*:table/*".to_owned(),
+        },
+        "sqs" => match &meta.resource {
+            Some(q) => format!("arn:aws:sqs:*:000000000000:{q}"),
+            None => "arn:aws:sqs:*:*:*".to_owned(),
         },
         other => format!("arn:aws:{other}:*:*:*"),
     }
@@ -1524,6 +1636,11 @@ fn capability(name: &'static str) -> Capability {
         }
         "events" => "SQS and Lambda targets supported; target availability validated",
         "sns" => "SQS targets validated",
+        "fis" => "AWS FIS templates and experiments bridged onto live FaultRegistry",
+        "scheduler" => "SimClock-driven at/rate/cron schedules delivering to SQS/SNS/EventBridge",
+        "bedrock-runtime" => {
+            "Deterministic InvokeModel, Converse & ConverseStream mock/chaos runtime"
+        }
         _ => "partial AWS compatibility; see service capability documentation",
     };
     Capability {

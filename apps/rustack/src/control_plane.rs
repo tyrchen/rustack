@@ -191,6 +191,9 @@ impl ControlPlane {
             || path.starts_with("/_rustack/iam/")
             || path == "/_rustack/faults"
             || path.starts_with("/_rustack/faults/")
+            || path == "/_rustack/chaos/scorecard"
+            || path == "/_rustack/chaos/scorecard/reset"
+            || path == "/_rustack/bedrock/rules"
             || path == "/_rustack/snapshots/hot"
             || path.starts_with("/_rustack/snapshots/hot/")
             || path == "/_rustack/admin/stats"
@@ -251,6 +254,12 @@ impl ControlPlane {
             }
             return self.handle_admin_reset(&method);
         }
+        if path == "/_rustack/chaos/scorecard" || path == "/_rustack/chaos/scorecard/reset" {
+            return self.handle_chaos_scorecard(&req, &path);
+        }
+        if path == "/_rustack/bedrock/rules" {
+            return self.handle_bedrock_rules(req).await;
+        }
         if path == "/_rustack/lifecycle" {
             if let Err(resp) = self.security.authorize_read(&req) {
                 return *resp;
@@ -288,6 +297,68 @@ impl ControlPlane {
             StatusCode::NOT_FOUND,
             &serde_json::json!({"error": "unknown control-plane path"}),
         )
+    }
+
+    async fn handle_bedrock_rules(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let Some(ref bedrock) = self.workers.bedrock else {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({ "error": "bedrock-runtime service is not enabled" }),
+            );
+        };
+        let method = req.method().clone();
+        if matches!(method, Method::GET | Method::HEAD) {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            return json_response(StatusCode::OK, &bedrock.snapshot());
+        }
+        if let Err(resp) = self.security.authorize(&req) {
+            return *resp;
+        }
+        match method {
+            Method::POST => {
+                let spec: crate::bedrock::BedrockRuleSpec = match read_json(req).await {
+                    Ok(v) => v,
+                    Err(resp) => return *resp,
+                };
+                let rec = bedrock.add_rule(spec);
+                json_response(StatusCode::CREATED, &rec)
+            }
+            Method::DELETE => {
+                bedrock.reset();
+                json_response(StatusCode::OK, &serde_json::json!({ "status": "cleared" }))
+            }
+            _ => method_not_allowed(
+                "GET, HEAD, POST, DELETE",
+                "bedrock rules require GET, POST, or DELETE",
+            ),
+        }
+    }
+
+    fn handle_chaos_scorecard(
+        &self,
+        req: &http::Request<Incoming>,
+        path: &str,
+    ) -> Response<GatewayBody> {
+        let method = req.method();
+        if path == "/_rustack/chaos/scorecard" {
+            if let Err(resp) = self.security.authorize_read(req) {
+                return *resp;
+            }
+            if !matches!(*method, Method::GET | Method::HEAD) {
+                return method_not_allowed("GET, HEAD", "chaos scorecard requires GET or HEAD");
+            }
+            return json_response(StatusCode::OK, &self.faults.scorecard());
+        }
+        if let Err(resp) = self.security.authorize(req) {
+            return *resp;
+        }
+        if *method != Method::POST {
+            return method_not_allowed("POST", "chaos scorecard reset requires POST");
+        }
+        self.faults.reset_scorecard();
+        json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" }))
     }
 
     fn handle_metrics_prometheus(&self, method: &Method) -> Response<GatewayBody> {
@@ -600,6 +671,7 @@ impl ControlPlane {
             return method_not_allowed("POST", "admin reset requires POST");
         }
         self.metrics.reset();
+        self.faults.reset_scorecard();
         self.physics.reset();
         self.health_guard.reset();
         self.namespaces.reset();
@@ -707,7 +779,7 @@ impl ControlPlane {
                 } else {
                     0
                 };
-                let scheduled_fired = self.workers.fire_due_events_now(clock.now_millis());
+                let scheduled_fired = self.workers.fire_due_events_now(clock.now_millis()).await;
                 json_response(
                     StatusCode::OK,
                     &serde_json::json!({
