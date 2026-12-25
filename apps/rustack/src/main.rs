@@ -2340,6 +2340,8 @@ async fn run() -> Result<()> {
         sts: workers.sts.clone(),
         #[cfg(feature = "s3")]
         s3: workers.s3.clone(),
+        #[cfg(feature = "sqs")]
+        sqs: workers.sqs.clone(),
     }));
     if let Ok(otlp_url) = std::env::var("RUSTACK_OTLP_ENDPOINT")
         && !otlp_url.trim().is_empty()

@@ -87,7 +87,11 @@ impl BenchmarkHealthGuard {
         let stall_us = self.scheduler_stall_us.load(Ordering::Relaxed);
         let max_stall_us = self.max_scheduler_stall_us.load(Ordering::Relaxed);
         let open_fds = self.open_fds.load(Ordering::Relaxed);
-        let spill_active = self.spill_active.load(Ordering::Acquire);
+        let spill_active = self.spill_active.load(Ordering::Acquire)
+            || crate::memory_governor::GlobalMemoryGovernor::global()
+                .snapshot()
+                .spill_events
+                > 0;
 
         let mut reasons = Vec::new();
         if max_stall_us > STALL_THRESHOLD_US {

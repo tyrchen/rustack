@@ -2185,57 +2185,153 @@ impl RustackDynamoDB {
             if consistent { 1.0 } else { 0.5 },
         )?;
 
-        // Branch: base table query vs. live secondary index (GSI/LSI) query.
+        // Branch: base table query (with borrowing TTL + Filter + Projection pushdown)
+        // vs. live secondary index (GSI/LSI) query.
         let lag_ms = self.physics.ddb_eventual_consistency_ms();
-        let (mut items, last_evaluated_key, total_scanned_bytes) = if let Some(ref index) =
-            target_index
-        {
-            index.query(
-                &table.storage,
-                &partition_value,
-                sort_condition.as_ref(),
-                scan_forward,
-                limit,
-                &input.exclusive_start_key,
-            )
+        let select_count = input.select == Some(Select::Count);
+        let eager_ttl_attr = if self.config.ttl_mode == TtlMode::Eager {
+            table.active_ttl_attribute()
         } else {
-            let exclusive_start_sort = if input.exclusive_start_key.is_empty() {
-                None
-            } else {
-                let start_pk = extract_primary_key(&table.key_schema, &input.exclusive_start_key)
-                    .map_err(storage_error_to_dynamodb)?;
-                start_pk.sort_key
-            };
-
-            let now_ms = if !consistent && lag_ms > 0 {
-                rustack_core::clock::global().now_millis()
-            } else {
-                0
-            };
-            let (items, last_key_sort, scanned_bytes, stale_reads) = table.storage.query_with_lag(
-                &partition_value,
-                sort_condition.as_ref(),
-                scan_forward,
-                limit,
-                exclusive_start_sort.as_ref(),
-                consistent,
-                lag_ms,
-                now_ms,
-            );
-            for _ in 0..stale_reads {
-                self.physics.record_stale_read();
-            }
-
-            let last_evaluated_key = last_key_sort.map(|pk| {
-                let sort_av = pk
-                    .sort_key
-                    .as_ref()
-                    .and_then(SortableAttributeValue::to_attribute_value);
-                build_last_evaluated_key(&table.key_schema, &pk.partition_key, sort_av.as_ref())
-            });
-
-            (items, last_evaluated_key, scanned_bytes)
+            None
         };
+        let ttl_now_secs = if eager_ttl_attr.is_some() {
+            rustack_core::clock::global().now_secs()
+        } else {
+            0
+        };
+        let empty_values = HashMap::new();
+
+        let (items, last_evaluated_key, total_scanned_bytes, scanned_count, matched_count) =
+            if let Some(ref index) = target_index {
+                let (mut idx_items, lek, scanned_bytes) = index.query(
+                    &table.storage,
+                    &partition_value,
+                    sort_condition.as_ref(),
+                    scan_forward,
+                    limit,
+                    &input.exclusive_start_key,
+                );
+                if let Some(ref ttl_attr) = eager_ttl_attr {
+                    idx_items.retain(|item| !is_item_expired(item, ttl_attr, ttl_now_secs));
+                }
+                let scanned = i32::try_from(idx_items.len()).unwrap_or(i32::MAX);
+                if let Some(ref filter_expr) = parsed_filter {
+                    idx_items = idx_items
+                        .into_iter()
+                        .map(|item| {
+                            let ctx = EvalContext {
+                                item: &item,
+                                names: &input.expression_attribute_names,
+                                values: &input.expression_attribute_values,
+                            };
+                            let matched = ctx
+                                .evaluate(filter_expr)
+                                .map_err(expression_error_to_dynamodb)?;
+                            Ok((item, matched))
+                        })
+                        .collect::<Result<Vec<_>, DynamoDBError>>()?
+                        .into_iter()
+                        .filter_map(|(item, matched)| matched.then_some(item))
+                        .collect();
+                }
+                if !select_count && let Some(ref paths) = parsed_projection {
+                    idx_items = idx_items
+                        .into_iter()
+                        .map(|item| {
+                            let ctx = EvalContext {
+                                item: &item,
+                                names: &input.expression_attribute_names,
+                                values: &empty_values,
+                            };
+                            ctx.apply_projection(paths)
+                        })
+                        .collect();
+                }
+                let matched = i32::try_from(idx_items.len()).unwrap_or(i32::MAX);
+                (idx_items, lek, scanned_bytes, scanned, matched)
+            } else {
+                let exclusive_start_sort = if input.exclusive_start_key.is_empty() {
+                    None
+                } else {
+                    let start_pk =
+                        extract_primary_key(&table.key_schema, &input.exclusive_start_key)
+                            .map_err(storage_error_to_dynamodb)?;
+                    start_pk.sort_key
+                };
+
+                let now_ms = if !consistent && lag_ms > 0 {
+                    rustack_core::clock::global().now_millis()
+                } else {
+                    0
+                };
+                let mut scanned: i32 = 0;
+                let mut matched: i32 = 0;
+                let (proj_items, last_key_sort, scanned_bytes, stale_reads) =
+                    table.storage.query_projected_with_lag(
+                        &partition_value,
+                        sort_condition.as_ref(),
+                        scan_forward,
+                        limit,
+                        exclusive_start_sort.as_ref(),
+                        consistent,
+                        lag_ms,
+                        now_ms,
+                        |item_ref| {
+                            if let Some(ref ttl_attr) = eager_ttl_attr
+                                && is_item_expired(item_ref, ttl_attr, ttl_now_secs)
+                            {
+                                return Ok(None);
+                            }
+                            scanned = scanned.saturating_add(1);
+                            if let Some(ref filter_expr) = parsed_filter {
+                                let ctx = EvalContext {
+                                    item: item_ref,
+                                    names: &input.expression_attribute_names,
+                                    values: &input.expression_attribute_values,
+                                };
+                                if !ctx
+                                    .evaluate(filter_expr)
+                                    .map_err(expression_error_to_dynamodb)?
+                                {
+                                    return Ok(None);
+                                }
+                            }
+                            matched = matched.saturating_add(1);
+                            if select_count {
+                                return Ok(None);
+                            }
+                            if let Some(ref paths) = parsed_projection {
+                                let ctx = EvalContext {
+                                    item: item_ref,
+                                    names: &input.expression_attribute_names,
+                                    values: &empty_values,
+                                };
+                                Ok(Some(ctx.apply_projection(paths)))
+                            } else {
+                                Ok(Some(item_ref.clone()))
+                            }
+                        },
+                    )?;
+                for _ in 0..stale_reads {
+                    self.physics.record_stale_read();
+                }
+
+                let last_evaluated_key = last_key_sort.map(|pk| {
+                    let sort_av = pk
+                        .sort_key
+                        .as_ref()
+                        .and_then(SortableAttributeValue::to_attribute_value);
+                    build_last_evaluated_key(&table.key_schema, &pk.partition_key, sort_av.as_ref())
+                });
+
+                (
+                    proj_items,
+                    last_evaluated_key,
+                    scanned_bytes,
+                    scanned,
+                    matched,
+                )
+            };
 
         let consumed_capacity = range_read_capacity(
             input.return_consumed_capacity.as_ref(),
@@ -2247,56 +2343,10 @@ impl RustackDynamoDB {
             input.consistent_read.unwrap_or(false),
         );
 
-        if self.config.ttl_mode == TtlMode::Eager {
-            if let Some(ttl_attr) = table.active_ttl_attribute() {
-                let now = rustack_core::clock::global().now_secs();
-                items.retain(|item| !is_item_expired(item, &ttl_attr, now));
-            }
-        }
-
-        let scanned_count = i32::try_from(items.len()).unwrap_or(i32::MAX);
-
-        // Apply filter expression if present (reusing parsed AST).
-        if let Some(ref filter_expr) = parsed_filter {
-            items = items
-                .into_iter()
-                .map(|item| {
-                    let ctx = EvalContext {
-                        item: &item,
-                        names: &input.expression_attribute_names,
-                        values: &input.expression_attribute_values,
-                    };
-                    let matched = ctx
-                        .evaluate(filter_expr)
-                        .map_err(expression_error_to_dynamodb)?;
-                    Ok((item, matched))
-                })
-                .collect::<Result<Vec<_>, DynamoDBError>>()?
-                .into_iter()
-                .filter_map(|(item, matched)| matched.then_some(item))
-                .collect();
-        }
-
-        // Apply projection expression if present (reusing parsed AST).
-        if let Some(ref paths) = parsed_projection {
-            let empty_values = HashMap::new();
-            items = items
-                .into_iter()
-                .map(|item| {
-                    let ctx = EvalContext {
-                        item: &item,
-                        names: &input.expression_attribute_names,
-                        values: &empty_values,
-                    };
-                    ctx.apply_projection(paths)
-                })
-                .collect();
-        }
-
-        let count = i32::try_from(items.len()).unwrap_or(i32::MAX);
+        let count = matched_count;
 
         // If Select=COUNT, return only the count (no items).
-        if input.select == Some(Select::Count) {
+        if select_count {
             return Ok(QueryOutput {
                 items: None,
                 count,
@@ -2446,25 +2496,114 @@ impl RustackDynamoDB {
             )?;
         }
 
-        let (mut items, last_evaluated_key, total_scanned_bytes) =
+        let select_count = input.select == Some(Select::Count);
+        let eager_ttl_attr = if self.config.ttl_mode == TtlMode::Eager {
+            table.active_ttl_attribute()
+        } else {
+            None
+        };
+        let ttl_now_secs = if eager_ttl_attr.is_some() {
+            rustack_core::clock::global().now_secs()
+        } else {
+            0
+        };
+        let empty_values = HashMap::new();
+
+        let (items, last_evaluated_key, total_scanned_bytes, scanned_count, matched_count) =
             if let Some(ref index) = target_index {
-                index.scan(
+                let (mut idx_items, lek, scanned_bytes) = index.scan(
                     &table.storage,
                     limit,
                     &input.exclusive_start_key,
                     segment,
                     total_segments,
-                )
-            } else {
-                let (items, last_key, scanned_bytes, stale_reads) = table.storage.scan_with_lag(
-                    limit,
-                    exclusive_start.as_ref(),
-                    segment,
-                    total_segments,
-                    consistent_read,
-                    lag_ms,
-                    now_ms,
                 );
+                if let Some(ref ttl_attr) = eager_ttl_attr {
+                    idx_items.retain(|item| !is_item_expired(item, ttl_attr, ttl_now_secs));
+                }
+                let scanned = i32::try_from(idx_items.len()).unwrap_or(i32::MAX);
+                if let Some(ref filter_expr) = parsed_filter {
+                    idx_items = idx_items
+                        .into_iter()
+                        .map(|item| {
+                            let ctx = EvalContext {
+                                item: &item,
+                                names: &input.expression_attribute_names,
+                                values: &input.expression_attribute_values,
+                            };
+                            let matched = ctx
+                                .evaluate(filter_expr)
+                                .map_err(expression_error_to_dynamodb)?;
+                            Ok((item, matched))
+                        })
+                        .collect::<Result<Vec<_>, DynamoDBError>>()?
+                        .into_iter()
+                        .filter_map(|(item, matched)| matched.then_some(item))
+                        .collect();
+                }
+                if !select_count && let Some(ref paths) = parsed_projection {
+                    idx_items = idx_items
+                        .into_iter()
+                        .map(|item| {
+                            let ctx = EvalContext {
+                                item: &item,
+                                names: &input.expression_attribute_names,
+                                values: &empty_values,
+                            };
+                            ctx.apply_projection(paths)
+                        })
+                        .collect();
+                }
+                let matched = i32::try_from(idx_items.len()).unwrap_or(i32::MAX);
+                (idx_items, lek, scanned_bytes, scanned, matched)
+            } else {
+                let mut scanned: i32 = 0;
+                let mut matched: i32 = 0;
+                let (proj_items, last_key, scanned_bytes, stale_reads) =
+                    table.storage.scan_projected_with_lag(
+                        limit,
+                        exclusive_start.as_ref(),
+                        segment,
+                        total_segments,
+                        consistent_read,
+                        lag_ms,
+                        now_ms,
+                        |item_ref| {
+                            if let Some(ref ttl_attr) = eager_ttl_attr
+                                && is_item_expired(item_ref, ttl_attr, ttl_now_secs)
+                            {
+                                return Ok(None);
+                            }
+                            scanned = scanned.saturating_add(1);
+                            if let Some(ref filter_expr) = parsed_filter {
+                                let ctx = EvalContext {
+                                    item: item_ref,
+                                    names: &input.expression_attribute_names,
+                                    values: &input.expression_attribute_values,
+                                };
+                                if !ctx
+                                    .evaluate(filter_expr)
+                                    .map_err(expression_error_to_dynamodb)?
+                                {
+                                    return Ok(None);
+                                }
+                            }
+                            matched = matched.saturating_add(1);
+                            if select_count {
+                                return Ok(None);
+                            }
+                            if let Some(ref paths) = parsed_projection {
+                                let ctx = EvalContext {
+                                    item: item_ref,
+                                    names: &input.expression_attribute_names,
+                                    values: &empty_values,
+                                };
+                                Ok(Some(ctx.apply_projection(paths)))
+                            } else {
+                                Ok(Some(item_ref.clone()))
+                            }
+                        },
+                    )?;
                 for _ in 0..stale_reads {
                     self.physics.record_stale_read();
                 }
@@ -2475,7 +2614,7 @@ impl RustackDynamoDB {
                         .and_then(SortableAttributeValue::to_attribute_value);
                     build_last_evaluated_key(&table.key_schema, &pk.partition_key, sort_av.as_ref())
                 });
-                (items, lek, scanned_bytes)
+                (proj_items, lek, scanned_bytes, scanned, matched)
             };
 
         let consumed_capacity = range_read_capacity(
@@ -2488,56 +2627,10 @@ impl RustackDynamoDB {
             input.consistent_read.unwrap_or(false),
         );
 
-        if self.config.ttl_mode == TtlMode::Eager {
-            if let Some(ttl_attr) = table.active_ttl_attribute() {
-                let now = rustack_core::clock::global().now_secs();
-                items.retain(|item| !is_item_expired(item, &ttl_attr, now));
-            }
-        }
-
-        let scanned_count = i32::try_from(items.len()).unwrap_or(i32::MAX);
-
-        // Apply filter expression if present (reusing parsed AST).
-        if let Some(ref filter_expr) = parsed_filter {
-            items = items
-                .into_iter()
-                .map(|item| {
-                    let ctx = EvalContext {
-                        item: &item,
-                        names: &input.expression_attribute_names,
-                        values: &input.expression_attribute_values,
-                    };
-                    let matched = ctx
-                        .evaluate(filter_expr)
-                        .map_err(expression_error_to_dynamodb)?;
-                    Ok((item, matched))
-                })
-                .collect::<Result<Vec<_>, DynamoDBError>>()?
-                .into_iter()
-                .filter_map(|(item, matched)| matched.then_some(item))
-                .collect();
-        }
-
-        // Apply projection expression if present (reusing parsed AST).
-        if let Some(ref paths) = parsed_projection {
-            let empty_values = HashMap::new();
-            items = items
-                .into_iter()
-                .map(|item| {
-                    let ctx = EvalContext {
-                        item: &item,
-                        names: &input.expression_attribute_names,
-                        values: &empty_values,
-                    };
-                    ctx.apply_projection(paths)
-                })
-                .collect();
-        }
-
-        let count = i32::try_from(items.len()).unwrap_or(i32::MAX);
+        let count = matched_count;
 
         // If Select=COUNT, return only the count (no items).
-        if input.select == Some(Select::Count) {
+        if select_count {
             return Ok(ScanOutput {
                 items: None,
                 count,
@@ -7122,10 +7215,17 @@ mod tests {
         assert_eq!(unproc_keys.consistent_read, Some(true));
     }
 
+    static SIM_CLOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn test_should_enforce_per_partition_physics_and_eventual_consistency_lag() {
         use rustack_core::physics::{PhysicsConfig, PhysicsEngine, PhysicsProfile};
+
+        let _clock_guard = SIM_CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rustack_core::clock::global().reset();
 
         let mut cfg = PhysicsConfig::for_profile(PhysicsProfile::AwsRealistic);
         cfg.ddb_partition_wcu_per_sec = 2.0;
@@ -7247,6 +7347,9 @@ mod tests {
     fn test_should_return_unprocessed_items_and_query_scan_stale_reads() {
         use rustack_core::physics::{PhysicsConfig, PhysicsEngine, PhysicsProfile};
 
+        let _clock_guard = SIM_CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let clock = rustack_core::clock::global();
         clock.reset();
         let mut cfg = PhysicsConfig::for_profile(PhysicsProfile::AwsRealistic);
@@ -7367,5 +7470,102 @@ mod tests {
 
         physics.set_config(PhysicsConfig::for_profile(PhysicsProfile::Instant));
         clock.reset();
+    }
+
+    #[test]
+    fn test_should_pushdown_filter_projection_and_select_count_on_query_and_scan() {
+        let ddb = RustackDynamoDB::new(DynamoDBConfig::default());
+        ddb.handle_create_table(CreateTableInput {
+            table_name: "pushdown-tbl".to_owned(),
+            key_schema: vec![
+                KeySchemaElement {
+                    attribute_name: "pk".to_owned(),
+                    key_type: KeyType::Hash,
+                },
+                KeySchemaElement {
+                    attribute_name: "sk".to_owned(),
+                    key_type: KeyType::Range,
+                },
+            ],
+            attribute_definitions: vec![
+                AttributeDefinition {
+                    attribute_name: "pk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                },
+                AttributeDefinition {
+                    attribute_name: "sk".to_owned(),
+                    attribute_type: ScalarAttributeType::N,
+                },
+            ],
+            billing_mode: Some(BillingMode::PayPerRequest),
+            ..Default::default()
+        })
+        .unwrap();
+
+        for i in 0..10 {
+            ddb.handle_put_item(PutItemInput {
+                table_name: "pushdown-tbl".to_owned(),
+                item: HashMap::from([
+                    ("pk".to_owned(), AttributeValue::S("p1".to_owned())),
+                    ("sk".to_owned(), AttributeValue::N(i.to_string())),
+                    (
+                        "status".to_owned(),
+                        AttributeValue::S(if i % 2 == 0 { "OPEN" } else { "CLOSED" }.to_owned()),
+                    ),
+                    ("heavy".to_owned(), AttributeValue::S("x".repeat(2048))),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        // Query with FilterExpression + ProjectionExpression returns only projected fields.
+        let q = ddb
+            .handle_query(QueryInput {
+                table_name: "pushdown-tbl".to_owned(),
+                key_condition_expression: Some("pk = :p".to_owned()),
+                filter_expression: Some("#st = :open".to_owned()),
+                projection_expression: Some("sk, #st".to_owned()),
+                expression_attribute_names: HashMap::from([(
+                    "#st".to_owned(),
+                    "status".to_owned(),
+                )]),
+                expression_attribute_values: HashMap::from([
+                    (":p".to_owned(), AttributeValue::S("p1".to_owned())),
+                    (":open".to_owned(), AttributeValue::S("OPEN".to_owned())),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(q.scanned_count, 10);
+        assert_eq!(q.count, 5);
+        let items = q.items.unwrap();
+        assert_eq!(items.len(), 5);
+        assert!(
+            items
+                .iter()
+                .all(|it| !it.contains_key("heavy") && it.contains_key("status"))
+        );
+
+        // Scan with Select=COUNT + FilterExpression returns Count=5, ScannedCount=10, Items=None.
+        let s = ddb
+            .handle_scan(ScanInput {
+                table_name: "pushdown-tbl".to_owned(),
+                filter_expression: Some("#st = :open".to_owned()),
+                select: Some(Select::Count),
+                expression_attribute_names: HashMap::from([(
+                    "#st".to_owned(),
+                    "status".to_owned(),
+                )]),
+                expression_attribute_values: HashMap::from([(
+                    ":open".to_owned(),
+                    AttributeValue::S("OPEN".to_owned()),
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s.scanned_count, 10);
+        assert_eq!(s.count, 5);
+        assert!(s.items.is_none());
     }
 }

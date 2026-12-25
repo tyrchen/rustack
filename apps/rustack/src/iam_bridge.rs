@@ -10,10 +10,13 @@ use rustack_core::iam_eval::{LivePolicyResolution, LivePolicyResolver, PolicyDoc
 use rustack_iam_core::{provider::RustackIam, store::IamStore};
 #[cfg(feature = "s3")]
 use rustack_s3_core::provider::RustackS3;
+#[cfg(feature = "sqs")]
+use rustack_sqs_core::provider::RustackSqs;
 #[cfg(feature = "sts")]
 use rustack_sts_core::{identity::CallerIdentity, provider::RustackSts};
 
-/// Live resolver reading STS sessions, IAM policies, and S3 bucket policies.
+/// Live resolver reading STS sessions, IAM policies + permissions boundaries,
+/// S3 bucket policies, and SQS queue policies.
 #[derive(Debug, Default)]
 pub(crate) struct LiveAwsPolicyResolver {
     #[cfg(feature = "iam")]
@@ -22,6 +25,8 @@ pub(crate) struct LiveAwsPolicyResolver {
     pub(crate) sts: Option<Arc<RustackSts>>,
     #[cfg(feature = "s3")]
     pub(crate) s3: Option<Arc<RustackS3>>,
+    #[cfg(feature = "sqs")]
+    pub(crate) sqs: Option<Arc<RustackSqs>>,
 }
 
 impl LivePolicyResolver for LiveAwsPolicyResolver {
@@ -75,13 +80,18 @@ impl LivePolicyResolver for LiveAwsPolicyResolver {
             }
         }
 
-        // 2. Resolve IAM identity policies for resolved role/user or access key.
+        // 2. Resolve IAM identity policies + Permissions Boundaries for resolved role/user.
         #[cfg(feature = "iam")]
         if let Some(ref iam) = self.iam {
             let store = iam.store();
             #[cfg(feature = "sts")]
             if let Some(ref role_name) = resolved_role {
-                collect_role_policies(store, role_name, &mut out.identity_policies);
+                collect_role_policies(
+                    store,
+                    role_name,
+                    &mut out.identity_policies,
+                    &mut out.permission_boundaries,
+                );
             }
             #[cfg(feature = "sts")]
             let user_from_sts = resolved_user;
@@ -95,7 +105,12 @@ impl LivePolicyResolver for LiveAwsPolicyResolver {
                     .map(|k| k.user_name.clone())
             });
             if let Some(user_name) = user_name {
-                collect_user_policies(store, &user_name, &mut out.identity_policies);
+                collect_user_policies(
+                    store,
+                    &user_name,
+                    &mut out.identity_policies,
+                    &mut out.permission_boundaries,
+                );
             }
         }
 
@@ -115,7 +130,20 @@ impl LivePolicyResolver for LiveAwsPolicyResolver {
             }
         }
 
-        #[cfg(not(any(feature = "iam", feature = "sts", feature = "s3")))]
+        // 4. Resolve live SQS queue resource policy when targeting an SQS ARN.
+        #[cfg(feature = "sqs")]
+        if let Some(ref sqs) = self.sqs
+            && resource.starts_with("arn:aws:sqs:")
+            && let Some(queue_name) = resource.rsplit(':').next()
+            && !queue_name.is_empty()
+            && queue_name != "*"
+            && let Some(raw_policy) = sqs.queue_policy(queue_name)
+            && let Ok(doc) = serde_json::from_str::<PolicyDocument>(&raw_policy)
+        {
+            out.resource_policies.push(doc);
+        }
+
+        #[cfg(not(any(feature = "iam", feature = "sts", feature = "s3", feature = "sqs")))]
         let _ = (principal, session_token, resource, now_secs);
 
         out
@@ -136,7 +164,12 @@ fn push_managed_policy(store: &IamStore, arn: &str, out: &mut Vec<PolicyDocument
 }
 
 #[cfg(feature = "iam")]
-fn collect_role_policies(store: &IamStore, role_name: &str, out: &mut Vec<PolicyDocument>) {
+fn collect_role_policies(
+    store: &IamStore,
+    role_name: &str,
+    out: &mut Vec<PolicyDocument>,
+    boundaries: &mut Vec<PolicyDocument>,
+) {
     let Some(role) = store.roles.get(role_name) else {
         return;
     };
@@ -148,10 +181,18 @@ fn collect_role_policies(store: &IamStore, role_name: &str, out: &mut Vec<Policy
             out.push(doc);
         }
     }
+    if let Some(ref boundary_arn) = role.permissions_boundary {
+        push_managed_policy(store, boundary_arn, boundaries);
+    }
 }
 
 #[cfg(feature = "iam")]
-fn collect_user_policies(store: &IamStore, user_name: &str, out: &mut Vec<PolicyDocument>) {
+fn collect_user_policies(
+    store: &IamStore,
+    user_name: &str,
+    out: &mut Vec<PolicyDocument>,
+    boundaries: &mut Vec<PolicyDocument>,
+) {
     let Some(user) = store.users.get(user_name) else {
         return;
     };
@@ -162,6 +203,9 @@ fn collect_user_policies(store: &IamStore, user_name: &str, out: &mut Vec<Policy
         if let Ok(doc) = serde_json::from_str::<PolicyDocument>(raw) {
             out.push(doc);
         }
+    }
+    if let Some(ref boundary_arn) = user.permissions_boundary {
+        push_managed_policy(store, boundary_arn, boundaries);
     }
     for group_name in &user.groups {
         if let Some(group) = store.groups.get(group_name) {

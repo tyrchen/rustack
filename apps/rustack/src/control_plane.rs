@@ -982,8 +982,28 @@ impl ControlPlane {
         let path = req.uri().path().to_owned();
         let method = req.method().clone();
         if path == "/_rustack/snapshots/hot" && method == Method::GET {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
             let list = self.workers.list_hot_snapshots().await;
             return json_response(StatusCode::OK, &serde_json::json!({ "snapshots": list }));
+        }
+        if let Some(rest) = path.strip_prefix("/_rustack/snapshots/hot/")
+            && method == Method::GET
+            && let Some((from, to)) = rest.split_once("/diff/")
+            && is_valid_snapshot_name(from)
+            && is_valid_snapshot_name(to)
+        {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            return match self.workers.diff_hot_snapshots(from, to).await {
+                Some(diff) => json_response(StatusCode::OK, &diff),
+                None => json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": "one or both hot snapshots not found" }),
+                ),
+            };
         }
         if let Err(resp) = self.security.authorize(&req) {
             return *resp;
