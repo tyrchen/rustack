@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use rustack_sts_http::request::{
     get_optional_param, get_required_param, parse_policy_arns, parse_session_tags,
     parse_transitive_tag_keys,
@@ -47,6 +46,12 @@ impl RustackSts {
             state: Arc::new(state),
             config: Arc::new(config),
         }
+    }
+
+    /// Return a reference to the underlying STS credential & session state.
+    #[must_use]
+    pub fn state(&self) -> &StsState {
+        &self.state
     }
 
     /// Handle GetCallerIdentity.
@@ -101,7 +106,7 @@ impl RustackSts {
         let creds = cred_gen.generate_temporary();
         let role_id = generate_role_id();
 
-        let now = Utc::now();
+        let now = rustack_core::clock::global().now_utc();
         let expiration = now + chrono::Duration::seconds(i64::from(duration_seconds));
         let now_epoch = now.timestamp();
 
@@ -175,7 +180,7 @@ impl RustackSts {
 
         let cred_gen = CredentialGenerator::new(identity.account_id().to_owned());
         let creds = cred_gen.generate_temporary();
-        let now = Utc::now();
+        let now = rustack_core::clock::global().now_utc();
         let expiration = now + chrono::Duration::seconds(i64::from(duration_seconds));
 
         self.state.credentials.insert(
@@ -241,7 +246,7 @@ impl RustackSts {
         let creds = cred_gen.generate_temporary();
         let role_id = generate_role_id();
 
-        let now = Utc::now();
+        let now = rustack_core::clock::global().now_utc();
         let expiration = now + chrono::Duration::seconds(i64::from(duration_seconds));
 
         self.state.credentials.insert(
@@ -324,7 +329,7 @@ impl RustackSts {
         let creds = cred_gen.generate_temporary();
         let role_id = generate_role_id();
 
-        let now = Utc::now();
+        let now = rustack_core::clock::global().now_utc();
         let expiration = now + chrono::Duration::seconds(i64::from(duration_seconds));
 
         self.state.credentials.insert(
@@ -432,7 +437,7 @@ impl RustackSts {
         let creds = cred_gen.generate_temporary();
         let federated_user_id = generate_federated_user_id(&account_id, name);
 
-        let now = Utc::now();
+        let now = rustack_core::clock::global().now_utc();
         let expiration = now + chrono::Duration::seconds(i64::from(duration_seconds));
 
         self.state.credentials.insert(

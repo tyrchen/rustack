@@ -12,11 +12,15 @@ use hyper::body::Incoming;
 use rustack_core::{
     faults::{FaultRegistry, FaultRuleSpec},
     finops::FinOpsTracker,
+    health_guard::BenchmarkHealthGuard,
     http::{BodyBudget, collect_body},
     iam_eval::{IamEvaluator, IamMode, PolicyDocument},
+    memory_governor::GlobalMemoryGovernor,
     metrics::GatewayMetrics,
     physics::{PhysicsConfig, PhysicsEngine, PhysicsProfile},
     recorder::{RecorderFilter, RequestRecorder},
+    tenant::NamespaceRegistry,
+    trace_ctx::TraceStore,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -28,12 +32,15 @@ use crate::{
     service::{GatewayBody, gateway_body_from_string},
 };
 
-/// Security policy protecting mutating `/_rustack/*` control-plane endpoints.
+/// Security policy protecting `/_rustack/*` control-plane endpoints.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AdminSecurity {
     /// Optional secret token validated in constant time via `X-Rustack-Admin-Token`
-    /// or `Authorization: Bearer <token>`.
+    /// or `Authorization: Bearer <token>` for all control-plane endpoints.
     pub(crate) token: Option<Arc<SecretString>>,
+    /// Optional read-only token granting `GET`/`HEAD` access to observability
+    /// endpoints without permitting mutating actions (`reset`/`faults`/`clock`).
+    pub(crate) readonly_token: Option<Arc<SecretString>>,
     /// Fail closed on mutating control endpoints when bound to a non-loopback address
     /// without a token or dedicated loopback admin listener.
     pub(crate) fail_closed_non_loopback: bool,
@@ -51,27 +58,75 @@ enum PhysicsUpdate {
     Preset { profile: PhysicsProfile },
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReproBundle {
+    seed: Option<u64>,
+    physics: Option<PhysicsConfig>,
+    iam_mode: Option<IamMode>,
+    #[serde(default)]
+    fault_rules: Vec<FaultRuleSpec>,
+}
+
+#[derive(Deserialize, Default)]
+struct BaselineReq {
+    label: Option<String>,
+}
+
 impl AdminSecurity {
+    fn extract_token(req: &http::Request<Incoming>) -> Option<&str> {
+        req.headers()
+            .get("x-rustack-admin-token")
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| {
+                req.headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+            })
+    }
+
+    fn matches_secret(provided: Option<&str>, expected: &SecretString) -> bool {
+        provided.is_some_and(|got| {
+            bool::from(got.as_bytes().ct_eq(expected.expose_secret().as_bytes()))
+        })
+    }
+
+    /// Authorize a read-only observability request (accepts admin OR read-only token
+    /// when `readonly_token` is configured; open when no read-only token is configured).
+    pub(crate) fn authorize_read(
+        &self,
+        req: &http::Request<Incoming>,
+    ) -> Result<(), Box<Response<GatewayBody>>> {
+        let Some(ref ro_expected) = self.readonly_token else {
+            return Ok(());
+        };
+        let provided = Self::extract_token(req);
+        let ok = Self::matches_secret(provided, ro_expected)
+            || self
+                .token
+                .as_ref()
+                .is_some_and(|admin| Self::matches_secret(provided, admin));
+        if ok {
+            Ok(())
+        } else {
+            Err(Box::new(json_response(
+                StatusCode::UNAUTHORIZED,
+                &serde_json::json!({
+                    "error": "missing or invalid X-Rustack-Admin-Token (read-only or admin token required)"
+                }),
+            )))
+        }
+    }
+
     /// Authorize a control-plane mutation request.
     pub(crate) fn authorize(
         &self,
         req: &http::Request<Incoming>,
     ) -> Result<(), Box<Response<GatewayBody>>> {
         if let Some(ref expected) = self.token {
-            let provided = req
-                .headers()
-                .get("x-rustack-admin-token")
-                .and_then(|v| v.to_str().ok())
-                .or_else(|| {
-                    req.headers()
-                        .get(AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "))
-                });
-            let authorized = provided.is_some_and(|got| {
-                bool::from(got.as_bytes().ct_eq(expected.expose_secret().as_bytes()))
-            });
-            if !authorized {
+            let provided = Self::extract_token(req);
+            if !Self::matches_secret(provided, expected) {
                 return Err(Box::new(json_response(
                     StatusCode::UNAUTHORIZED,
                     &serde_json::json!({
@@ -102,6 +157,9 @@ pub(crate) struct ControlPlane {
     pub(crate) physics: Arc<PhysicsEngine>,
     pub(crate) finops: Arc<FinOpsTracker>,
     pub(crate) iam: Arc<IamEvaluator>,
+    pub(crate) health_guard: Arc<BenchmarkHealthGuard>,
+    pub(crate) namespaces: Arc<NamespaceRegistry>,
+    pub(crate) traces: Arc<TraceStore>,
     pub(crate) workers: Arc<RuntimeWorkers>,
     pub(crate) security: AdminSecurity,
 }
@@ -112,6 +170,13 @@ impl ControlPlane {
         path == "/_rustack/ui"
             || path == "/_rustack/metrics"
             || path == "/_rustack/metrics/json"
+            || path == "/_rustack/health/guard"
+            || path == "/_rustack/namespaces"
+            || path.starts_with("/_rustack/namespaces/")
+            || path == "/_rustack/traces"
+            || path == "/_rustack/repro/export"
+            || path == "/_rustack/repro/load"
+            || path == "/_rustack/report/well-architected"
             || path == "/_rustack/recorder"
             || path == "/_rustack/clock"
             || path.starts_with("/_rustack/clock/")
@@ -119,6 +184,8 @@ impl ControlPlane {
             || path.starts_with("/_rustack/physics/")
             || path == "/_rustack/finops/report"
             || path == "/_rustack/finops/reset"
+            || path == "/_rustack/finops/baseline"
+            || path == "/_rustack/finops/diff"
             || path.starts_with("/_rustack/iam/")
             || path == "/_rustack/faults"
             || path.starts_with("/_rustack/faults/")
@@ -137,12 +204,42 @@ impl ControlPlane {
             return handle_ui(&method);
         }
         if path == "/_rustack/metrics" {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
             return self.handle_metrics_prometheus(&method);
         }
         if path == "/_rustack/metrics/json" {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
             return json_response(StatusCode::OK, &self.metrics.snapshot());
         }
+        if path == "/_rustack/health/guard" {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            return self.handle_health_guard(&method);
+        }
+        if path == "/_rustack/namespaces" || path.starts_with("/_rustack/namespaces/") {
+            return self.handle_namespaces(&req);
+        }
+        if path == "/_rustack/traces" {
+            return self.handle_traces(&req);
+        }
+        if path == "/_rustack/repro/export" || path == "/_rustack/repro/load" {
+            return self.handle_repro(req).await;
+        }
+        if path == "/_rustack/report/well-architected" {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            return self.handle_well_architected(&method);
+        }
         if path == "/_rustack/admin/stats" {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
             return self.handle_admin_stats(&method);
         }
         if path == "/_rustack/admin/reset" {
@@ -160,8 +257,8 @@ impl ControlPlane {
         if path == "/_rustack/physics" || path.starts_with("/_rustack/physics/") {
             return self.handle_physics(req).await;
         }
-        if path == "/_rustack/finops/report" || path == "/_rustack/finops/reset" {
-            return self.handle_finops(&req);
+        if path.starts_with("/_rustack/finops/") {
+            return self.handle_finops(req).await;
         }
         if path.starts_with("/_rustack/iam/") {
             return self.handle_iam(req).await;
@@ -182,7 +279,36 @@ impl ControlPlane {
         if !matches!(*method, Method::GET | Method::HEAD) {
             return method_not_allowed("GET, HEAD", "metrics requires GET or HEAD");
         }
-        let gauges = self.workers.prometheus_gauges();
+        let mut gauges = self.workers.prometheus_gauges();
+        let guard_snap = self
+            .health_guard
+            .snapshot(self.metrics.internal_overload_total());
+        let mem_snap = GlobalMemoryGovernor::global().snapshot();
+        gauges.push((
+            "rustack_scheduler_stall_us",
+            "Tokio scheduler timer wake-up overshoot in microseconds.",
+            guard_snap.scheduler_stall_us,
+        ));
+        gauges.push((
+            "rustack_open_fds",
+            "Open file descriptors in the Rustack process.",
+            guard_snap.open_fds,
+        ));
+        gauges.push((
+            "rustack_benchmark_distorted",
+            "1 if emulator self-health indicates benchmark results may be distorted.",
+            u64::from(guard_snap.benchmark_distorted),
+        ));
+        gauges.push((
+            "rustack_memory_used_bytes",
+            "Unified memory governor accounted bytes.",
+            mem_snap.used_bytes,
+        ));
+        gauges.push((
+            "rustack_stale_reads_total",
+            "Total eventually-consistent stale reads served under physics lag.",
+            self.physics.stale_reads_total(),
+        ));
         let body = if *method == Method::HEAD {
             String::new()
         } else {
@@ -197,6 +323,244 @@ impl ControlPlane {
         resp.headers_mut()
             .insert(CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
         resp
+    }
+
+    fn handle_health_guard(&self, method: &Method) -> Response<GatewayBody> {
+        if *method != Method::GET {
+            return method_not_allowed("GET", "health guard requires GET");
+        }
+        let guard = self
+            .health_guard
+            .snapshot(self.metrics.internal_overload_total());
+        let memory = GlobalMemoryGovernor::global().snapshot();
+        json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "schedulerStallUs": guard.scheduler_stall_us,
+                "maxSchedulerStallUs": guard.max_scheduler_stall_us,
+                "openFds": guard.open_fds,
+                "spillActive": guard.spill_active,
+                "internalOverloadTotal": guard.internal_overload_total,
+                "benchmarkDistorted": guard.benchmark_distorted,
+                "reasons": guard.reasons,
+                "memoryGovernor": memory,
+            }),
+        )
+    }
+
+    fn handle_namespaces(&self, req: &http::Request<Incoming>) -> Response<GatewayBody> {
+        let path = req.uri().path();
+        let method = req.method();
+        if path == "/_rustack/namespaces" && *method == Method::GET {
+            if let Err(resp) = self.security.authorize_read(req) {
+                return *resp;
+            }
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "namespaces": self.namespaces.list() }),
+            );
+        }
+        if let Some(ns) = path.strip_prefix("/_rustack/namespaces/")
+            && *method == Method::DELETE
+        {
+            if let Err(resp) = self.security.authorize(req) {
+                return *resp;
+            }
+            let removed = self.namespaces.remove(ns);
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "namespace": ns, "removed": removed }),
+            );
+        }
+        method_not_allowed("GET, DELETE", "namespaces supports GET and DELETE")
+    }
+
+    fn handle_traces(&self, req: &http::Request<Incoming>) -> Response<GatewayBody> {
+        match *req.method() {
+            Method::GET => {
+                if let Err(resp) = self.security.authorize_read(req) {
+                    return *resp;
+                }
+                let params: Vec<(String, String)> = req
+                    .uri()
+                    .query()
+                    .map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect())
+                    .unwrap_or_default();
+                let find = |k: &str| {
+                    params
+                        .iter()
+                        .find(|(key, _)| key == k)
+                        .map(|(_, v)| v.as_str())
+                };
+                let limit = find("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
+                if find("format") == Some("otlp") {
+                    let otlp = self
+                        .traces
+                        .to_otlp_json(find("traceId"), find("service"), limit);
+                    return json_response(StatusCode::OK, &otlp);
+                }
+                let spans = self.traces.query(find("traceId"), find("service"), limit);
+                json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "buffered": self.traces.len(),
+                        "spans": spans,
+                    }),
+                )
+            }
+            Method::DELETE => {
+                if let Err(resp) = self.security.authorize(req) {
+                    return *resp;
+                }
+                self.traces.clear();
+                json_response(StatusCode::OK, &serde_json::json!({ "cleared": true }))
+            }
+            _ => method_not_allowed("GET, DELETE", "traces supports GET and DELETE"),
+        }
+    }
+
+    async fn handle_repro(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+        if path == "/_rustack/repro/export" && method == Method::GET {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            let rules: Vec<FaultRuleSpec> = self
+                .faults
+                .list_rules()
+                .into_iter()
+                .map(|v| v.spec)
+                .collect();
+            let trace = self.recorder.query(&RecorderFilter {
+                limit: 500,
+                service: None,
+                operation: None,
+                min_status: None,
+            });
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "format": "rustack-repro-v1",
+                    "seed": rustack_core::rng::global().seed(),
+                    "clock": rustack_core::clock::global().snapshot(),
+                    "physics": self.physics.config(),
+                    "iamMode": self.iam.mode(),
+                    "faultRules": rules,
+                    "recordedTrace": trace,
+                }),
+            );
+        }
+        if path == "/_rustack/repro/load" && method == Method::POST {
+            if let Err(resp) = self.security.authorize(&req) {
+                return *resp;
+            }
+            let bundle: ReproBundle = match read_json(req).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            if let Some(seed) = bundle.seed {
+                rustack_core::rng::global().reseed(seed);
+                self.faults.set_seed(seed);
+            }
+            if let Some(cfg) = bundle.physics {
+                self.physics.set_config(cfg);
+            }
+            if let Some(mode) = bundle.iam_mode {
+                self.iam.set_mode(mode);
+            }
+            let mut installed_faults = 0usize;
+            if self.faults.is_enabled() && !bundle.fault_rules.is_empty() {
+                self.faults.clear();
+                for rule in bundle.fault_rules {
+                    if self.faults.add_rule(rule).is_ok() {
+                        installed_faults += 1;
+                    }
+                }
+            }
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "loaded": true,
+                    "seed": rustack_core::rng::global().seed(),
+                    "installedFaults": installed_faults,
+                }),
+            );
+        }
+        method_not_allowed("GET, POST", "repro supports GET export and POST load")
+    }
+
+    fn handle_well_architected(&self, method: &Method) -> Response<GatewayBody> {
+        if *method != Method::GET {
+            return method_not_allowed("GET", "well-architected report requires GET");
+        }
+        let now_ms = rustack_core::clock::global().now_millis();
+        let (ddb_bytes, s3_bytes) = self.workers.storage_footprint_bytes();
+        let finops = self.finops.report(now_ms, ddb_bytes, s3_bytes);
+        let finops_diff = self
+            .finops
+            .diff_against_baseline(now_ms, ddb_bytes, s3_bytes);
+        let metrics = self.metrics.snapshot();
+        let iam = self.iam.audit_report();
+        let guard = self
+            .health_guard
+            .snapshot(self.metrics.internal_overload_total());
+        let hot_partitions = self.physics.top_hot_partitions(10);
+        let stale_reads = self.physics.stale_reads_total();
+        let memory = GlobalMemoryGovernor::global().snapshot();
+
+        let mut findings = Vec::new();
+        if guard.benchmark_distorted {
+            findings.push("Benchmark validity warning: emulator resource pressure detected.");
+        }
+        if hot_partitions.iter().any(|p| p.throttled > 0) {
+            findings.push(
+                "Hot partition / prefix throttling detected; consider write sharding or key \
+                 salting.",
+            );
+        }
+        if stale_reads > 0 {
+            findings.push(
+                "Eventually-consistent stale reads occurred; verify ConsistentRead on \
+                 read-after-write flows.",
+            );
+        }
+        if iam.denied > 0 {
+            findings.push(
+                "IAM policy violations detected; inspect recentViolations and \
+                 leastPrivilegePolicy.",
+            );
+        }
+        if finops.top_hotspots.iter().any(|h| h.hint.is_some()) {
+            findings.push("High-cost AWS usage patterns detected in FinOps topHotspots.");
+        }
+
+        json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "generatedAtMs": now_ms,
+                "benchmarkValidity": guard,
+                "memoryGovernor": memory,
+                "findings": findings,
+                "hotPartitions": hot_partitions,
+                "staleReadsTotal": stale_reads,
+                "finops": finops,
+                "finopsDiff": finops_diff,
+                "iamSummary": {
+                    "mode": iam.mode,
+                    "evaluated": iam.total_evaluated,
+                    "allowed": iam.allowed,
+                    "denied": iam.denied,
+                    "leastPrivilegeStatements": iam.least_privilege_policy.statement.len(),
+                },
+                "trafficSummary": {
+                    "totalRequests": metrics.total_requests,
+                    "internalOverloadTotal": metrics.internal_overload_total,
+                    "s3BytesInTotal": metrics.s3_bytes_in_total,
+                    "s3BytesOutTotal": metrics.s3_bytes_out_total,
+                },
+            }),
+        )
     }
 
     fn handle_admin_stats(&self, method: &Method) -> Response<GatewayBody> {
@@ -216,6 +580,9 @@ impl ControlPlane {
         }
         self.metrics.reset();
         self.physics.reset();
+        self.health_guard.reset();
+        self.namespaces.reset();
+        self.traces.clear();
         self.finops
             .reset(rustack_core::clock::global().now_millis());
         let _ = self.recorder.clear();
@@ -359,11 +726,16 @@ impl ControlPlane {
         let path = req.uri().path().to_owned();
         let method = req.method().clone();
         if path == "/_rustack/physics" && method == Method::GET {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
             return json_response(
                 StatusCode::OK,
                 &serde_json::json!({
                     "active": self.physics.is_active(),
                     "throttledTotal": self.physics.throttled_total(),
+                    "staleReadsTotal": self.physics.stale_reads_total(),
+                    "topHotPartitions": self.physics.top_hot_partitions(16),
                     "config": self.physics.config(),
                 }),
             );
@@ -399,10 +771,13 @@ impl ControlPlane {
         method_not_allowed("GET, PUT, POST", "physics supports GET, PUT, POST")
     }
 
-    fn handle_finops(&self, req: &http::Request<Incoming>) -> Response<GatewayBody> {
-        let path = req.uri().path();
-        let method = req.method();
-        if path == "/_rustack/finops/report" && *method == Method::GET {
+    async fn handle_finops(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+        if path == "/_rustack/finops/report" && method == Method::GET {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
             let (ddb_bytes, s3_bytes) = self.workers.storage_footprint_bytes();
             let report = self.finops.report(
                 rustack_core::clock::global().now_millis(),
@@ -411,8 +786,40 @@ impl ControlPlane {
             );
             return json_response(StatusCode::OK, &report);
         }
-        if path == "/_rustack/finops/reset" && *method == Method::POST {
-            if let Err(resp) = self.security.authorize(req) {
+        if path == "/_rustack/finops/diff" && method == Method::GET {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            let (ddb_bytes, s3_bytes) = self.workers.storage_footprint_bytes();
+            return match self.finops.diff_against_baseline(
+                rustack_core::clock::global().now_millis(),
+                ddb_bytes,
+                s3_bytes,
+            ) {
+                Some(diff) => json_response(StatusCode::OK, &diff),
+                None => json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": "no FinOps baseline saved; POST /_rustack/finops/baseline first" }),
+                ),
+            };
+        }
+        if path == "/_rustack/finops/baseline" && method == Method::POST {
+            if let Err(resp) = self.security.authorize(&req) {
+                return *resp;
+            }
+            let body: BaselineReq = read_json(req).await.unwrap_or_default();
+            let label = body.label.unwrap_or_else(|| "baseline".to_owned());
+            let (ddb_bytes, s3_bytes) = self.workers.storage_footprint_bytes();
+            let saved = self.finops.save_baseline(
+                label,
+                rustack_core::clock::global().now_millis(),
+                ddb_bytes,
+                s3_bytes,
+            );
+            return json_response(StatusCode::CREATED, &saved);
+        }
+        if path == "/_rustack/finops/reset" && method == Method::POST {
+            if let Err(resp) = self.security.authorize(&req) {
                 return *resp;
             }
             self.finops

@@ -9,7 +9,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
 };
 
 use dashmap::DashMap;
@@ -76,7 +79,7 @@ impl StringOrVec {
     }
 }
 
-/// One AWS IAM policy statement.
+/// One AWS IAM policy statement (with optional `Condition` block).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyStatement {
     /// Optional statement ID.
@@ -91,6 +94,56 @@ pub struct PolicyStatement {
     /// Resource ARN pattern(s), e.g., `"arn:aws:s3:::my-bucket/*"` or `"*"`.
     #[serde(rename = "Resource")]
     pub resource: StringOrVec,
+    /// Optional AWS IAM `Condition` map: `{ operator: { key: value_or_list } }`.
+    #[serde(
+        rename = "Condition",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub condition: BTreeMap<String, BTreeMap<String, StringOrVec>>,
+}
+
+/// Evaluation context for a single AWS request.
+#[derive(Debug, Clone, Default)]
+pub struct IamEvalContext<'a> {
+    /// Access key ID or caller principal identifier.
+    pub principal: &'a str,
+    /// Optional STS `X-Amz-Security-Token`.
+    pub session_token: Option<&'a str>,
+    /// AWS action (e.g. `"dynamodb:PutItem"`, `"s3:GetObject"`).
+    pub action: &'a str,
+    /// Target resource ARN.
+    pub resource: &'a str,
+    /// Optional caller IP address for `aws:SourceIp` conditions.
+    pub source_ip: Option<&'a str>,
+    /// Optional AWS region for `aws:RequestedRegion` conditions.
+    pub region: Option<&'a str>,
+}
+
+/// Live identity + policy resolution returned by [`LivePolicyResolver`].
+#[derive(Debug, Default)]
+pub struct LivePolicyResolution {
+    /// Whether the supplied STS temporary session token is expired against
+    /// [`crate::clock::SimClock`].
+    pub session_expired: bool,
+    /// Identity-based policies attached to the resolved IAM user/role/session.
+    pub identity_policies: Vec<PolicyDocument>,
+    /// Resource-based policies (e.g. S3 Bucket Policy / SQS Queue Policy) attached to the target.
+    pub resource_policies: Vec<PolicyDocument>,
+}
+
+/// Pluggable bridge connecting [`IamEvaluator`] to live `rustack-iam-core`,
+/// `rustack-sts-core`, and resource-policy providers (S3/SQS) without introducing
+/// cyclic crate dependencies.
+pub trait LivePolicyResolver: Send + Sync + std::fmt::Debug {
+    /// Resolve live identity & resource policies for an incoming request.
+    fn resolve(
+        &self,
+        principal: &str,
+        session_token: Option<&str>,
+        resource: &str,
+        now_secs: i64,
+    ) -> LivePolicyResolution;
 }
 
 /// Standard AWS IAM policy document.
@@ -156,6 +209,8 @@ pub struct IamAuditReport {
 pub struct IamEvaluator {
     mode: AtomicU8,
     policies: RwLock<BTreeMap<String, PolicyDocument>>,
+    resource_policies: RwLock<BTreeMap<String, PolicyDocument>>,
+    live_resolver: RwLock<Option<Arc<dyn LivePolicyResolver>>>,
     total_evaluated: AtomicU64,
     allowed: AtomicU64,
     denied: AtomicU64,
@@ -177,12 +232,26 @@ impl IamEvaluator {
         Self {
             mode: AtomicU8::new(mode.as_u8()),
             policies: RwLock::new(BTreeMap::new()),
+            resource_policies: RwLock::new(BTreeMap::new()),
+            live_resolver: RwLock::new(None),
             total_evaluated: AtomicU64::new(0),
             allowed: AtomicU64::new(0),
             denied: AtomicU64::new(0),
             observed: DashMap::new(),
             violations: Mutex::new(VecDeque::with_capacity(64)),
         }
+    }
+
+    /// Attach a live STS/IAM/resource policy resolver.
+    pub fn set_live_resolver(&self, resolver: Arc<dyn LivePolicyResolver>) {
+        *self.live_resolver.write() = Some(resolver);
+    }
+
+    /// Install or replace a resource-based policy (e.g. S3 Bucket Policy / SQS Queue Policy).
+    pub fn put_resource_policy(&self, resource_arn: String, document: PolicyDocument) {
+        self.resource_policies
+            .write()
+            .insert(resource_arn, document);
     }
 
     /// Active evaluation mode.
@@ -218,6 +287,7 @@ impl IamEvaluator {
     /// Clear all policies, audit counters, and observed actions.
     pub fn reset(&self) {
         self.policies.write().clear();
+        self.resource_policies.write().clear();
         self.observed.clear();
         self.violations.lock().clear();
         self.total_evaluated.store(0, Ordering::Relaxed);
@@ -225,66 +295,113 @@ impl IamEvaluator {
         self.denied.store(0, Ordering::Relaxed);
     }
 
-    /// Evaluate a single request against installed policies.
+    /// Evaluate a single request against installed and live policies.
     #[must_use]
     pub fn evaluate(&self, principal: &str, action: &str, resource: &str) -> IamDecision {
+        self.evaluate_context(&IamEvalContext {
+            principal,
+            session_token: None,
+            action,
+            resource,
+            source_ip: None,
+            region: None,
+        })
+    }
+
+    /// Evaluate a full request context (including STS session token, `Condition`
+    /// blocks, live IAM/STS policies, and resource-based policies).
+    #[must_use]
+    pub fn evaluate_context(&self, ctx: &IamEvalContext<'_>) -> IamDecision {
         let mode = self.mode();
         if mode == IamMode::Off {
             return IamDecision::Allow;
         }
         self.total_evaluated.fetch_add(1, Ordering::Relaxed);
         self.observed
-            .entry((action.to_owned(), resource.to_owned()))
+            .entry((ctx.action.to_owned(), ctx.resource.to_owned()))
             .and_modify(|c| *c += 1)
             .or_insert(1);
 
-        let policies = self.policies.read();
+        let live = self.live_resolver.read().as_ref().map(|resolver| {
+            resolver.resolve(
+                ctx.principal,
+                ctx.session_token,
+                ctx.resource,
+                crate::clock::global().now_secs(),
+            )
+        });
+
+        if live.as_ref().is_some_and(|res| res.session_expired) {
+            return self.record_denial(mode, ctx, "expired_session_token");
+        }
+
         let mut explicitly_allowed = false;
         let mut explicitly_denied = false;
 
-        'outer: for doc in policies.values() {
-            for stmt in &doc.statement {
-                let action_match = stmt.action.iter().any(|pat| wildcard_match_ci(pat, action));
-                if !action_match {
-                    continue;
-                }
-                let resource_match = stmt
-                    .resource
-                    .iter()
-                    .any(|pat| wildcard_match(pat, resource));
-                if !resource_match {
-                    continue;
-                }
-                if stmt.effect.eq_ignore_ascii_case("Deny") {
-                    explicitly_denied = true;
-                    break 'outer;
-                }
-                if stmt.effect.eq_ignore_ascii_case("Allow") {
-                    explicitly_allowed = true;
-                }
+        let policies = self.policies.read();
+        eval_documents(
+            policies.values(),
+            ctx,
+            &mut explicitly_allowed,
+            &mut explicitly_denied,
+        );
+        drop(policies);
+
+        if !explicitly_denied {
+            let res_policies = self.resource_policies.read();
+            eval_documents(
+                res_policies.values(),
+                ctx,
+                &mut explicitly_allowed,
+                &mut explicitly_denied,
+            );
+        }
+
+        if !explicitly_denied && let Some(ref resolved) = live {
+            eval_documents(
+                resolved.identity_policies.iter(),
+                ctx,
+                &mut explicitly_allowed,
+                &mut explicitly_denied,
+            );
+            if !explicitly_denied {
+                eval_documents(
+                    resolved.resource_policies.iter(),
+                    ctx,
+                    &mut explicitly_allowed,
+                    &mut explicitly_denied,
+                );
             }
         }
-        drop(policies);
 
         if !explicitly_denied && explicitly_allowed {
             self.allowed.fetch_add(1, Ordering::Relaxed);
             return IamDecision::Allow;
         }
 
-        self.denied.fetch_add(1, Ordering::Relaxed);
         let reason = if explicitly_denied {
             "explicit_deny"
         } else {
             "implicit_deny"
         };
+        self.record_denial(mode, ctx, reason)
+    }
+
+    fn record_denial(
+        &self,
+        mode: IamMode,
+        ctx: &IamEvalContext<'_>,
+        reason: &'static str,
+    ) -> IamDecision {
+        self.denied.fetch_add(1, Ordering::Relaxed);
         let mut violations = self.violations.lock();
         if violations.len() >= 200 {
             violations.pop_front();
         }
         violations.push_back(IamViolation {
-            principal: principal.to_owned(),
-            action: action.to_owned(),
-            resource: resource.to_owned(),
+            principal: ctx.principal.to_owned(),
+            action: ctx.action.to_owned(),
+            resource: ctx.resource.to_owned(),
             reason,
         });
         drop(violations);
@@ -316,6 +433,7 @@ impl IamEvaluator {
                 effect: "Allow".to_owned(),
                 action: StringOrVec::Many(actions.into_iter().collect()),
                 resource: StringOrVec::One(resource),
+                condition: BTreeMap::new(),
             })
             .collect();
 
@@ -324,7 +442,7 @@ impl IamEvaluator {
             total_evaluated: self.total_evaluated.load(Ordering::Relaxed),
             allowed: self.allowed.load(Ordering::Relaxed),
             denied: self.denied.load(Ordering::Relaxed),
-            policy_count: self.policies.read().len(),
+            policy_count: self.policies.read().len() + self.resource_policies.read().len(),
             recent_violations: self.violations.lock().iter().cloned().collect(),
             least_privilege_policy: PolicyDocument {
                 version: "2012-10-17".to_owned(),
@@ -332,6 +450,83 @@ impl IamEvaluator {
             },
         }
     }
+}
+
+fn eval_documents<'a>(
+    docs: impl Iterator<Item = &'a PolicyDocument>,
+    ctx: &IamEvalContext<'_>,
+    explicitly_allowed: &mut bool,
+    explicitly_denied: &mut bool,
+) {
+    for doc in docs {
+        for stmt in &doc.statement {
+            let action_match = stmt
+                .action
+                .iter()
+                .any(|pat| wildcard_match_ci(pat, ctx.action));
+            if !action_match {
+                continue;
+            }
+            let resource_match = stmt
+                .resource
+                .iter()
+                .any(|pat| wildcard_match(pat, ctx.resource));
+            if !resource_match {
+                continue;
+            }
+            if !conditions_match(&stmt.condition, ctx) {
+                continue;
+            }
+            if stmt.effect.eq_ignore_ascii_case("Deny") {
+                *explicitly_denied = true;
+                return;
+            }
+            if stmt.effect.eq_ignore_ascii_case("Allow") {
+                *explicitly_allowed = true;
+            }
+        }
+    }
+}
+
+fn resolve_condition_key<'a>(key: &str, ctx: &'a IamEvalContext<'a>) -> Option<&'a str> {
+    match key.to_ascii_lowercase().as_str() {
+        "aws:username" | "aws:principalarn" | "aws:userid" => Some(ctx.principal),
+        "aws:requestedregion" => ctx.region,
+        "aws:sourceip" => ctx.source_ip,
+        "aws:securetransport" => Some("true"),
+        _ => None,
+    }
+}
+
+fn conditions_match(
+    conditions: &BTreeMap<String, BTreeMap<String, StringOrVec>>,
+    ctx: &IamEvalContext<'_>,
+) -> bool {
+    for (op, kv_map) in conditions {
+        for (key, expected) in kv_map {
+            let actual = resolve_condition_key(key, ctx).unwrap_or("");
+            let matched = match op.as_str() {
+                "StringEquals" | "ArnEquals" | "Bool" => {
+                    expected.iter().any(|v| actual.eq_ignore_ascii_case(v))
+                }
+                "StringNotEquals" | "ArnNotEquals" => {
+                    expected.iter().all(|v| !actual.eq_ignore_ascii_case(v))
+                }
+                "StringLike" | "ArnLike" => expected.iter().any(|v| wildcard_match(v, actual)),
+                "StringNotLike" | "ArnNotLike" => {
+                    expected.iter().all(|v| !wildcard_match(v, actual))
+                }
+                "IpAddress" => expected
+                    .iter()
+                    .any(|v| v == actual || v.starts_with(&format!("{actual}/"))),
+                _ => true,
+            };
+            if !matched {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Linear-time wildcard matcher supporting `*` and `?` (case-sensitive).
@@ -394,12 +589,14 @@ mod tests {
                         effect: "Allow".to_owned(),
                         action: StringOrVec::One("s3:Get*".to_owned()),
                         resource: StringOrVec::One("arn:aws:s3:::docs/*".to_owned()),
+                        condition: BTreeMap::new(),
                     },
                     PolicyStatement {
                         sid: Some("DenySecrets".to_owned()),
                         effect: "Deny".to_owned(),
                         action: StringOrVec::One("s3:*".to_owned()),
                         resource: StringOrVec::One("arn:aws:s3:::docs/secret/*".to_owned()),
+                        condition: BTreeMap::new(),
                     },
                 ],
             },

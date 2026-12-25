@@ -68,6 +68,16 @@ pub enum FaultAction {
         /// Target streaming rate in bytes per second.
         bytes_per_sec: u64,
     },
+    /// Abruptly reset/abort the HTTP response stream before delivering any body
+    /// bytes (simulates transport-level TCP RST / broken pipe).
+    TcpReset,
+    /// Hold the response stream silent (half-open blackhole) for `duration_ms`
+    /// before failing with `TimedOut` (tests SDK read timeouts & pool recovery).
+    #[serde(rename_all = "camelCase")]
+    Blackhole {
+        /// Milliseconds to stall before terminating the stream.
+        duration_ms: u64,
+    },
 }
 
 /// Request payload for `POST /_rustack/faults`.
@@ -86,6 +96,12 @@ pub struct FaultRuleSpec {
     /// Optional S3 object key prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_prefix: Option<String>,
+    /// Optional AWS region filter for regional gray-failure simulation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Optional availability-zone filter (`X-Rustack-Az`) for AZ gray-failure simulation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub az: Option<String>,
     /// Skip the first `after` matching requests before triggering (default `0`).
     #[serde(default)]
     pub after: u64,
@@ -131,6 +147,10 @@ pub struct FaultContext<'a> {
     pub resource: Option<&'a str>,
     /// Optional S3 object key.
     pub key: Option<&'a str>,
+    /// Optional AWS region (SigV4 credential scope).
+    pub region: Option<&'a str>,
+    /// Optional simulated availability zone (`X-Rustack-Az` header).
+    pub az: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -183,6 +203,19 @@ impl InstalledRule {
         }
         if let Some(ref prefix) = self.spec.key_prefix {
             if !ctx.key.is_some_and(|k| k.starts_with(prefix.as_str())) {
+                return false;
+            }
+        }
+        if let Some(ref region) = self.spec.region {
+            if !ctx
+                .region
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(region))
+            {
+                return false;
+            }
+        }
+        if let Some(ref az) = self.spec.az {
+            if !ctx.az.is_some_and(|actual| actual.eq_ignore_ascii_case(az)) {
                 return false;
             }
         }
@@ -512,6 +545,8 @@ mod tests {
                 operation: Some("TransactWriteItems".to_owned()),
                 resource: None,
                 key_prefix: None,
+                region: None,
+                az: None,
                 after: 1,
                 count: Some(1),
                 probability: None,
@@ -531,6 +566,8 @@ mod tests {
             operation: Some("TransactWriteItems"),
             resource: Some("orders"),
             key: None,
+            region: None,
+            az: None,
         };
         assert!(registry.evaluate(&ctx).is_none());
         assert!(matches!(
@@ -554,6 +591,8 @@ mod tests {
                 operation: Some("BatchWriteItem".to_owned()),
                 resource: Some("items".to_owned()),
                 key_prefix: None,
+                region: None,
+                az: None,
                 after: 0,
                 count: Some(1),
                 probability: None,
@@ -572,6 +611,8 @@ mod tests {
                     operation: Some("BatchWriteItem"),
                     resource: Some("items"),
                     key: None,
+                    region: None,
+                    az: None,
                 })
                 .is_none()
         );

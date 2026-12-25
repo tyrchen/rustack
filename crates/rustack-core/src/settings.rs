@@ -95,6 +95,7 @@ const KEYS: &[&str] = &[
     "RUSTACK_PROFILE",
     "RUSTACK_ADMIN_LISTEN",
     "RUSTACK_ADMIN_TOKEN",
+    "RUSTACK_ADMIN_READONLY_TOKEN",
     "RUSTACK_RECORDER_ENABLED",
     "RUSTACK_RECORDER_CAPACITY",
     "RUSTACK_PHYSICS",
@@ -102,6 +103,9 @@ const KEYS: &[&str] = &[
     "RUSTACK_TLS_CERT",
     "RUSTACK_TLS_KEY",
     "RUSTACK_TLS_SELF_SIGNED",
+    "RUSTACK_MEMORY_BUDGET_BYTES",
+    "RUSTACK_OTLP_ENDPOINT",
+    "RUSTACK_SIM_SEED",
     "EVENTS_HOST",
     "EVENTS_PORT",
     "LOGS_HOST",
@@ -998,6 +1002,7 @@ fn validate_value(key: &str, value: &mut String) -> Result<(), SettingsError> {
             | "RUSTACK_PHYSICS"
             | "RUSTACK_IAM_MODE"
             | "RUSTACK_CHAOS_SEED"
+            | "RUSTACK_SIM_SEED"
             | "RUSTACK_RECORDER_CAPACITY"
     ) {
         validate_simulation_setting(key, value)?;
@@ -1100,7 +1105,7 @@ fn validate_simulation_setting(key: &str, value: &mut String) -> Result<(), Sett
             }
             *value = lower;
         }
-        "RUSTACK_CHAOS_SEED" => {
+        "RUSTACK_CHAOS_SEED" | "RUSTACK_SIM_SEED" => {
             value
                 .parse::<u64>()
                 .map_err(|_| invalid(key, "expected unsigned 64-bit integer seed"))?;
@@ -1125,6 +1130,7 @@ fn validate_bounded_integer(key: &str, value: &str) -> Result<(), SettingsError>
     let zero_allowed = key.contains("PROPAGATION")
         || key == "S3_MAX_MEMORY_OBJECT_SIZE"
         || key == "S3_MEMORY_BUDGET_BYTES"
+        || key == "RUSTACK_MEMORY_BUDGET_BYTES"
         || key == "RUSTACK_TTL_REAP_INTERVAL_MS";
     let max = if key.ends_with("_MS") {
         86_400_000

@@ -11,7 +11,8 @@ use std::{
 };
 
 use dashmap::DashMap;
-use serde::Serialize;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 
 // Standard AWS us-east-1 On-Demand unit rates (USD).
 const DDB_USD_PER_WCU: f64 = 1.25 / 1_000_000.0;
@@ -138,11 +139,44 @@ pub struct FinOpsReport {
 
 type OperationCostMap = DashMap<Box<str>, DashMap<Box<str>, CostAccumulator>>;
 
+/// Saved FinOps baseline snapshot used for CI cost-regression gating.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinOpsBaseline {
+    /// Label identifying the baseline (e.g. `"main"` or `"v0.14.0"`).
+    pub label: String,
+    /// Projected 30-day USD spend at baseline capture time.
+    pub projected_monthly_usd: f64,
+    /// Observed window USD spend at baseline capture time.
+    pub total_observed_usd: f64,
+    /// Per-service projected monthly USD map.
+    pub by_service_monthly_usd: BTreeMap<String, f64>,
+}
+
+/// Cost regression diff comparing the current workload against a saved [`FinOpsBaseline`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinOpsDiffReport {
+    /// Baseline label (or `"none"` if no baseline was saved).
+    pub baseline_label: String,
+    /// Baseline projected 30-day USD spend.
+    pub baseline_monthly_usd: f64,
+    /// Current projected 30-day USD spend.
+    pub current_monthly_usd: f64,
+    /// Absolute monthly USD delta (`current - baseline`).
+    pub delta_monthly_usd: f64,
+    /// Percentage delta (`0.0` when baseline is zero).
+    pub delta_percent: f64,
+    /// Per-service monthly USD delta breakdown.
+    pub by_service_delta_usd: BTreeMap<String, f64>,
+}
+
 /// Lock-free real-time FinOps cost tracker.
 #[derive(Debug)]
 pub struct FinOpsTracker {
     started_at_ms: AtomicI64,
     entries: DashMap<&'static str, OperationCostMap>,
+    baseline: RwLock<Option<FinOpsBaseline>>,
 }
 
 impl Default for FinOpsTracker {
@@ -179,7 +213,67 @@ impl FinOpsTracker {
         Self {
             started_at_ms: AtomicI64::new(now_ms),
             entries: DashMap::new(),
+            baseline: RwLock::new(None),
         }
+    }
+
+    /// Capture the current FinOps report as the CI cost regression baseline.
+    #[must_use]
+    pub fn save_baseline(
+        &self,
+        label: String,
+        now_ms: i64,
+        ddb_storage_bytes: u64,
+        s3_storage_bytes: u64,
+    ) -> FinOpsBaseline {
+        let rep = self.report(now_ms, ddb_storage_bytes, s3_storage_bytes);
+        let by_service_monthly_usd = rep
+            .by_service
+            .into_iter()
+            .map(|(k, v)| (k, v.projected_monthly_usd))
+            .collect();
+        let baseline = FinOpsBaseline {
+            label,
+            projected_monthly_usd: rep.projected_monthly_usd,
+            total_observed_usd: rep.total_observed_usd,
+            by_service_monthly_usd,
+        };
+        *self.baseline.write() = Some(baseline.clone());
+        baseline
+    }
+
+    /// Compare the current FinOps run-rate against the saved baseline.
+    #[must_use]
+    pub fn diff_against_baseline(
+        &self,
+        now_ms: i64,
+        ddb_storage_bytes: u64,
+        s3_storage_bytes: u64,
+    ) -> Option<FinOpsDiffReport> {
+        let base = self.baseline.read().clone()?;
+        let cur = self.report(now_ms, ddb_storage_bytes, s3_storage_bytes);
+        let delta = cur.projected_monthly_usd - base.projected_monthly_usd;
+        let delta_percent = if base.projected_monthly_usd > 0.0 {
+            (delta / base.projected_monthly_usd) * 100.0
+        } else {
+            0.0
+        };
+        let mut by_service_delta_usd = BTreeMap::new();
+        for (svc, val) in &cur.by_service {
+            let prev = base.by_service_monthly_usd.get(svc).copied().unwrap_or(0.0);
+            by_service_delta_usd.insert(svc.clone(), val.projected_monthly_usd - prev);
+        }
+        for (svc, prev) in &base.by_service_monthly_usd {
+            by_service_delta_usd.entry(svc.clone()).or_insert(-*prev);
+        }
+        Some(FinOpsDiffReport {
+            baseline_label: base.label,
+            baseline_monthly_usd: base.projected_monthly_usd,
+            current_monthly_usd: cur.projected_monthly_usd,
+            delta_monthly_usd: delta,
+            delta_percent,
+            by_service_delta_usd,
+        })
     }
 
     /// Record one completed AWS operation (zero-allocation steady-state hot path).

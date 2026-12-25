@@ -31,6 +31,7 @@
 //! | `RUST_LOG` | *(unset)* | Fine-grained tracing filter (overrides `LOG_LEVEL`) |
 //! | `RUSTACK_SNAPSHOT_DIR` | `.rustack/snapshots` | Snapshot storage root |
 
+mod cli_tools;
 mod control_plane;
 #[cfg(feature = "lambda")]
 mod esm_supervisor;
@@ -39,6 +40,7 @@ mod events_bridge;
 mod gateway;
 #[cfg(feature = "s3")]
 mod handler;
+mod iam_bridge;
 mod inspector;
 #[cfg(all(feature = "lambda", unix))]
 mod lambda_docker;
@@ -87,11 +89,14 @@ use rustack_cloudwatch_http::service::{CloudWatchHttpConfig, CloudWatchHttpServi
 use rustack_core::{
     faults::FaultRegistry,
     finops::FinOpsTracker,
+    health_guard::BenchmarkHealthGuard,
     iam_eval::{IamEvaluator, IamMode},
     metrics::GatewayMetrics,
     physics::{PhysicsConfig, PhysicsEngine, PhysicsProfile},
     recorder::{DEFAULT_RECORDER_CAPACITY, RequestRecorder},
     settings::{self, RuntimeBudgets, RuntimeProfile},
+    tenant::NamespaceRegistry,
+    trace_ctx::TraceStore,
 };
 #[cfg(feature = "dynamodb")]
 use rustack_dynamodb_core::config::DynamoDBConfig;
@@ -280,10 +285,12 @@ struct RunFlags {
 ///
 /// Parsed once up front by [`classify_args`] so `main` can dispatch without
 /// scanning argv repeatedly.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum CliAction {
     /// Start the gateway server (the default).
     Run(RunFlags),
+    /// Execute a built-in CLI subcommand (`doctor`, `env`, `bench`, `chaos run`, `replay`).
+    Subcommand(cli_tools::Subcommand),
     /// Print help text to stdout and exit 0.
     Help,
     /// Print version to stdout and exit 0.
@@ -294,6 +301,139 @@ enum CliAction {
     UnknownFlag(String),
     /// A flag that requires a value was supplied without one.
     MissingFlagValue(String),
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
+    let first = tokens.first()?.as_str();
+    let rest = &tokens[1..];
+    match first {
+        "doctor" => Some(CliAction::Subcommand(cli_tools::Subcommand::Doctor)),
+        "env" => {
+            let mut endpoint = "http://127.0.0.1:4566".to_owned();
+            let mut region = "us-east-1".to_owned();
+            let mut tls = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--endpoint" if i + 1 < rest.len() => {
+                        endpoint.clone_from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    "--region" if i + 1 < rest.len() => {
+                        region.clone_from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    "--tls" => {
+                        tls = true;
+                        i += 1;
+                    }
+                    other => return Some(CliAction::UnknownFlag(other.to_owned())),
+                }
+            }
+            Some(CliAction::Subcommand(cli_tools::Subcommand::Env {
+                endpoint,
+                region,
+                tls,
+            }))
+        }
+        "bench" => {
+            let mut workload = "ddb-batch".to_owned();
+            let mut endpoint = "http://127.0.0.1:4566".to_owned();
+            let mut concurrency = 16usize;
+            let mut duration_secs = 10u64;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--workload" if i + 1 < rest.len() => {
+                        workload.clone_from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    "--endpoint" if i + 1 < rest.len() => {
+                        endpoint.clone_from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    "--concurrency" if i + 1 < rest.len() => {
+                        concurrency = rest[i + 1].parse().unwrap_or(16);
+                        i += 2;
+                    }
+                    "--duration" if i + 1 < rest.len() => {
+                        duration_secs = rest[i + 1].parse().unwrap_or(10);
+                        i += 2;
+                    }
+                    other => return Some(CliAction::UnknownFlag(other.to_owned())),
+                }
+            }
+            Some(CliAction::Subcommand(cli_tools::Subcommand::Bench {
+                workload,
+                endpoint,
+                concurrency,
+                duration_secs,
+            }))
+        }
+        "chaos" => {
+            if rest.first().map(String::as_str) != Some("run") {
+                return Some(CliAction::UnknownFlag(
+                    "chaos requires `run <scenario.yaml>`".to_owned(),
+                ));
+            }
+            let Some(scenario) = rest.get(1) else {
+                return Some(CliAction::MissingFlagValue(
+                    "chaos run <scenario.yaml>".to_owned(),
+                ));
+            };
+            let mut endpoint = "http://127.0.0.1:4566".to_owned();
+            let mut admin_token = None;
+            let mut i = 2;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--endpoint" if i + 1 < rest.len() => {
+                        endpoint.clone_from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    "--admin-token" if i + 1 < rest.len() => {
+                        admin_token = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    other => return Some(CliAction::UnknownFlag(other.to_owned())),
+                }
+            }
+            Some(CliAction::Subcommand(cli_tools::Subcommand::ChaosRun {
+                scenario_path: std::path::PathBuf::from(scenario),
+                endpoint,
+                admin_token,
+            }))
+        }
+        "replay" => {
+            let Some(trace) = rest.first() else {
+                return Some(CliAction::MissingFlagValue(
+                    "replay <trace.jsonl>".to_owned(),
+                ));
+            };
+            let mut endpoint = "http://127.0.0.1:4566".to_owned();
+            let mut speed = 1.0f64;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--endpoint" if i + 1 < rest.len() => {
+                        endpoint.clone_from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    "--speed" if i + 1 < rest.len() => {
+                        speed = rest[i + 1].parse().unwrap_or(1.0);
+                        i += 2;
+                    }
+                    other => return Some(CliAction::UnknownFlag(other.to_owned())),
+                }
+            }
+            Some(CliAction::Subcommand(cli_tools::Subcommand::Replay {
+                trace_path: std::path::PathBuf::from(trace),
+                endpoint,
+                speed,
+            }))
+        }
+        _ => None,
+    }
 }
 
 fn next_flag_value(
@@ -335,6 +475,10 @@ where
     }
     if tokens.iter().any(|arg| arg == "-v" || arg == "--version") {
         return CliAction::Version;
+    }
+
+    if let Some(sub) = parse_subcommand(&tokens) {
+        return sub;
     }
 
     let mut action = CliAction::Run(RunFlags::default());
@@ -1124,6 +1268,7 @@ fn build_services(is_enabled: impl Fn(&str) -> bool) -> Result<Runtime> {
     build_services_with_runtime(
         is_enabled,
         &Arc::new(FaultRegistry::default()),
+        &Arc::new(PhysicsEngine::default()),
         #[cfg(all(feature = "lambda", unix))]
         None,
     )
@@ -1134,10 +1279,11 @@ fn build_services(is_enabled: impl Fn(&str) -> bool) -> Result<Runtime> {
 fn build_services_with_runtime(
     is_enabled: impl Fn(&str) -> bool,
     faults: &Arc<FaultRegistry>,
+    physics: &Arc<PhysicsEngine>,
     #[cfg(all(feature = "lambda", unix))] installation: Option<DockerInstallation>,
 ) -> Result<Runtime> {
     #[cfg(not(feature = "dynamodb"))]
-    let _ = faults;
+    let _ = (faults, physics);
     let mut services: Vec<Box<dyn ServiceRouter>> = Vec::new();
     let providers = RuntimeProviders::default();
     #[cfg(any(
@@ -1166,6 +1312,7 @@ fn build_services_with_runtime(
         );
         let mut dynamodb_provider = RustackDynamoDB::new(dynamodb_config.clone());
         dynamodb_provider.set_faults(Arc::clone(faults));
+        dynamodb_provider.set_physics(Arc::clone(physics));
 
         // Wire in DynamoDB Streams emitter and lifecycle manager whenever
         // DynamoDB is enabled (unless explicitly disabled via env), so
@@ -1277,6 +1424,7 @@ fn build_services_with_runtime(
         let iam_store = Arc::new(IamStore::new());
         let iam_provider = Arc::new(RustackIam::new(iam_store, Arc::new(iam_config.clone())));
         providers.register_iam(Arc::clone(&iam_provider));
+        workers.iam = Some(Arc::clone(&iam_provider));
         let iam_handler = RustackIamHandler::new(Arc::clone(&iam_provider));
         let iam_http_config = build_iam_http_config(&iam_config);
         let iam_service = IamHttpService::new(Arc::new(iam_handler), iam_http_config);
@@ -1328,8 +1476,9 @@ fn build_services_with_runtime(
             sts_skip_signature_validation = sts_config.skip_signature_validation,
             "initializing STS service",
         );
-        let sts_provider = RustackSts::new(sts_config.clone());
-        let sts_handler = RustackStsHandler::new(Arc::new(sts_provider));
+        let sts_provider = Arc::new(RustackSts::new(sts_config.clone()));
+        workers.sts = Some(Arc::clone(&sts_provider));
+        let sts_handler = RustackStsHandler::new(sts_provider);
         let sts_http_config = build_sts_http_config(&sts_config);
         let sts_service = StsHttpService::new(Arc::new(sts_handler), sts_http_config);
         services.push(Box::new(service::StsServiceRouter::new(sts_service)));
@@ -1738,6 +1887,9 @@ async fn run() -> Result<()> {
             }
             return Ok(());
         }
+        CliAction::Subcommand(cmd) => {
+            return cli_tools::run_subcommand(cmd).await;
+        }
         CliAction::Run(flags) => flags,
     };
 
@@ -1800,6 +1952,10 @@ async fn run() -> Result<()> {
     let recorder = Arc::new(RequestRecorder::new(recorder_enabled, recorder_capacity));
     let metrics = Arc::new(GatewayMetrics::new());
     let finops = Arc::new(FinOpsTracker::default());
+    let health_guard = Arc::new(BenchmarkHealthGuard::new());
+    let _health_guard_task = health_guard.spawn_monitor();
+    let namespaces = Arc::new(NamespaceRegistry::new());
+    let traces = Arc::new(TraceStore::default());
 
     let tls_acceptor = resolve_tls_acceptor(run_flags.tls_self_signed).await?;
     let admin_listen_addr = run_flags
@@ -1809,6 +1965,13 @@ async fn run() -> Result<()> {
         .ok()
         .filter(|v| !v.is_empty())
         .map(|v| Arc::new(SecretString::from(v)));
+    let admin_readonly_token = settings::var("RUSTACK_ADMIN_READONLY_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| Arc::new(SecretString::from(v)));
+    if let Some(seed) = chaos_seed {
+        rustack_core::rng::global().reseed(seed);
+    }
 
     let snapshot_config = run_flags
         .snapshot
@@ -1893,6 +2056,7 @@ async fn run() -> Result<()> {
     let construction = build_services_with_runtime(
         |name| enabled.iter().any(|s| s == name),
         &faults,
+        &physics,
         #[cfg(all(feature = "lambda", unix))]
         installation,
     );
@@ -2024,6 +2188,14 @@ async fn run() -> Result<()> {
         mut workflows,
     } = runtime;
     let workers = Arc::new(workers);
+    iam.set_live_resolver(Arc::new(crate::iam_bridge::LiveAwsPolicyResolver {
+        #[cfg(feature = "iam")]
+        iam: workers.iam.clone(),
+        #[cfg(feature = "sts")]
+        sts: workers.sts.clone(),
+        #[cfg(feature = "s3")]
+        s3: workers.s3.clone(),
+    }));
     let non_loopback = !addr.ip().is_loopback();
     let control = Arc::new(ControlPlane {
         faults: Arc::clone(&faults),
@@ -2032,9 +2204,13 @@ async fn run() -> Result<()> {
         physics,
         finops,
         iam,
+        health_guard,
+        namespaces,
+        traces,
         workers: Arc::clone(&workers),
         security: AdminSecurity {
             token: admin_token,
+            readonly_token: admin_readonly_token,
             fail_closed_non_loopback: non_loopback && admin_listener.is_none(),
         },
     });

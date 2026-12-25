@@ -27,4 +27,5 @@ uuid = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }

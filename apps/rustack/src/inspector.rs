@@ -1,182 +1,346 @@
 //! Single-file embedded Web Inspector UI (`GET /_rustack/ui`).
 //!
 //! Zero external CDN dependencies, full-viewport-width (`w-full min-w-0`)
-//! layout for inspecting live Stats, Prometheus Metrics, FinOps USD attribution,
-//! IAM Audit & Least-Privilege Policy, Virtual Clock time-travel, AWS Physics
-//! profiles, Chaos Faults, Hot Snapshots, and Request Recorder.
+//! engineering workbench featuring:
+//! - Live Benchmark Validity Guard banner (Tokio stall, FDs, memory governor)
+//! - Inline SVG real-time time-series sparklines (QPS, P99 latency, throttles)
+//! - Interactive Chaos Rule & Gray-Failure Authoring form
+//! - Virtual Clock time-travel, AWS Physics & Hot Partitions panel
+//! - FinOps USD Cost Attribution + CI Cost Baseline/Diff Gate
+//! - IAM Audit + Least-Privilege Policy Copy + Distributed Trace & Namespace browser
+//! - Well-Architected Diagnostic Report + One-click `.rustack-repro` Export
 
-/// Embedded HTML5 Inspector page served at `GET /_rustack/ui`.
-pub(crate) const INSPECTOR_HTML: &str = r#"<!doctype html>
+/// Embedded HTML5 Inspector workbench served at `GET /_rustack/ui`.
+pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Rustack Simulation &amp; Chaos Inspector</title>
+<title>Rustack v2.0 Digital Twin &amp; Chaos Workbench</title>
 <style>
   :root {
-    --bg: #0b0f14; --panel: #121821; --border: #232d3b;
-    --text: #e5edf5; --muted: #8b9bb0; --accent: #38bdf8;
+    --bg: #090d12; --panel: #111722; --panel-2: #161f2e; --border: #233044;
+    --text: #e6eef8; --muted: #8b9db5; --accent: #38bdf8;
     --ok: #34d399; --warn: #fbbf24; --err: #f87171;
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; padding: 16px 24px; width: 100%; min-width: 0;
+    margin: 0; padding: 14px 20px; width: 100%; min-width: 0;
     background: var(--bg); color: var(--text);
     font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   }
   header {
-    display: flex; align-items: center; justify-content: space-between;
-    padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--border);
   }
   header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
-  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; background: #1e293b; color: var(--accent); margin-left: 8px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; width: 100%; min-width: 0; }
-  .card {
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #1c2839; color: var(--accent); margin-left: 6px; }
+  .pill-ok { background: rgba(52, 211, 153, 0.16); color: var(--ok); }
+  .pill-err { background: rgba(248, 113, 113, 0.18); color: var(--err); }
+  .pill-warn { background: rgba(251, 191, 36, 0.16); color: var(--warn); }
+  .banner {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
     background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-    padding: 14px; min-width: 0; overflow: hidden;
+    padding: 10px 14px; margin-bottom: 12px; width: 100%; min-width: 0;
   }
-  .card h2 { margin: 0 0 10px 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; margin-bottom: 12px; width: 100%; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .kpi .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi .val { font-size: 19px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 12px; width: 100%; min-width: 0; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; min-width: 0; overflow: hidden; }
+  .card h2 {
+    margin: 0 0 8px 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em;
+    color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
   button, select, input {
-    background: #1b2432; color: var(--text); border: 1px solid var(--border);
-    border-radius: 5px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 4px 9px; font-size: 12px;
   }
+  button { cursor: pointer; }
   button:hover { border-color: var(--accent); }
   pre {
-    margin: 0; padding: 10px; background: #080b10; border-radius: 6px;
-    overflow: auto; max-height: 240px; font: 11.5px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
-    color: #cbd5e1;
+    margin: 0; padding: 9px; background: #070a0f; border: 1px solid #182230; border-radius: 6px;
+    overflow: auto; max-height: 210px; font: 11.5px/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: #cbd5e1;
   }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--border); }
+  th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 500; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
+  svg.spark { width: 100%; height: 74px; background: #070a0f; border: 1px solid #182230; border-radius: 6px; display: block; }
   .ok { color: var(--ok); } .warn { color: var(--warn); } .err { color: var(--err); }
 </style>
 </head>
 <body>
 <header>
   <div>
-    <h1>Rustack Simulation &amp; Chaos Inspector <span id="ver" class="pill">loading...</span></h1>
+    <h1>Rustack v2.0 Digital Twin &amp; Chaos Workbench <span id="ver" class="pill">loading...</span></h1>
   </div>
   <div class="row" style="margin:0">
-    <input id="token" type="password" placeholder="Admin Token (optional)" style="width:180px"/>
+    <input id="token" type="password" placeholder="Admin / Read-Only Token" style="width:170px"/>
+    <button onclick="exportRepro()">Export .rustack-repro</button>
     <button onclick="refreshAll()">Refresh</button>
     <button onclick="post('/_rustack/admin/reset', {})" style="color:var(--err)">Reset All</button>
   </div>
 </header>
 
+<div class="banner">
+  <div>
+    <strong>Benchmark Validity Guard:</strong>
+    <span id="guard-badge" class="pill pill-ok">VALID</span>
+    <span id="guard-meta" style="color:var(--muted);margin-left:8px;font-size:12px">loading...</span>
+  </div>
+  <div id="mem-meta" style="color:var(--muted);font-size:12px">Memory Governor: —</div>
+</div>
+
+<div class="kpi-strip">
+  <div class="kpi"><div class="label">Total Requests</div><div id="kpi-reqs" class="val">0</div></div>
+  <div class="kpi"><div class="label">Live QPS</div><div id="kpi-qps" class="val">0.0</div></div>
+  <div class="kpi"><div class="label">Simulated Throttles</div><div id="kpi-thr" class="val warn">0</div></div>
+  <div class="kpi"><div class="label">Stale Reads (Lag)</div><div id="kpi-stale" class="val">0</div></div>
+  <div class="kpi"><div class="label">Projected 30d USD</div><div id="kpi-usd" class="val ok">USD 0.00</div></div>
+  <div class="kpi"><div class="label">Internal Overloads</div><div id="kpi-ov" class="val">0</div></div>
+</div>
+
 <div class="grid">
   <section class="card">
-    <h2>Runtime Stats</h2>
-    <pre id="stats">Loading...</pre>
-  </section>
-
-  <section class="card">
-    <h2>Virtual Clock <span id="clock-status" class="pill">live</span></h2>
-    <div class="row">
-      <button onclick="post('/_rustack/clock/advance', {seconds: 3600})">+1h</button>
-      <button onclick="post('/_rustack/clock/advance', {seconds: 86400})">+24h</button>
-      <button onclick="post('/_rustack/clock/advance', {seconds: 86400, reapTtl: true})">+24h + Reap TTL</button>
-      <button onclick="post('/_rustack/clock/freeze', {})">Freeze</button>
-      <button onclick="post('/_rustack/clock/resume', {})">Resume</button>
-      <button onclick="post('/_rustack/clock/reset', {})">Reset</button>
+    <h2>Live QPS &amp; Latency Trend (SVG) <span class="pill" id="chart-hint">2s poll</span></h2>
+    <svg id="qps-chart" class="spark" viewBox="0 0 400 74" preserveAspectRatio="none"></svg>
+    <div style="margin-top:8px;overflow:auto;max-height:170px">
+      <table>
+        <thead><tr><th>Service</th><th>Operation</th><th class="num">Total</th><th class="num">P50 us</th><th class="num">P99 us</th><th class="num">Throttled</th></tr></thead>
+        <tbody id="ops-body"></tbody>
+      </table>
     </div>
-    <pre id="clock">Loading...</pre>
   </section>
 
   <section class="card">
-    <h2>AWS Physics Engine</h2>
+    <h2>Interactive Chaos &amp; Gray-Failure Injector <button onclick="del('/_rustack/faults')">Clear Faults</button></h2>
+    <div class="row">
+      <select id="f-svc"><option value="dynamodb">dynamodb</option><option value="s3">s3</option><option value="*">* (all)</option></select>
+      <input id="f-op" placeholder="Operation (e.g. GetObject)" style="width:140px"/>
+      <input id="f-res" placeholder="Table / Bucket" style="width:110px"/>
+      <input id="f-az" placeholder="AZ (optional)" style="width:90px"/>
+    </div>
+    <div class="row">
+      <select id="f-type">
+        <option value="error">Error (503/400)</option>
+        <option value="delay">Delay (ms)</option>
+        <option value="tcpReset">TCP Reset</option>
+        <option value="blackhole">Blackhole (ms)</option>
+        <option value="truncateBody">TruncateBody (bytes)</option>
+        <option value="corruptBody">CorruptBody (offset)</option>
+        <option value="partialBatch">PartialBatch (count)</option>
+      </select>
+      <input id="f-val" value="250" style="width:80px"/>
+      <input id="f-prob" value="1.0" placeholder="Prob" style="width:55px"/>
+      <button onclick="addChaosRule()">Inject Rule</button>
+    </div>
+    <pre id="faults">Loading...</pre>
+  </section>
+
+  <section class="card">
+    <h2>AWS Physics &amp; Hot Partitions <span id="phys-pill" class="pill">instant</span></h2>
     <div class="row">
       <button onclick="put('/_rustack/physics', {profile: 'instant'})">Instant</button>
       <button onclick="put('/_rustack/physics', {profile: 'aws_realistic'})">AWS Realistic</button>
       <button onclick="put('/_rustack/physics', {profile: 'aws_stressed'})">AWS Stressed</button>
+      <button onclick="post('/_rustack/physics/reset', {})">Reset Buckets</button>
     </div>
     <pre id="physics">Loading...</pre>
   </section>
 
   <section class="card">
-    <h2>FinOps AWS Cost Attribution (USD) <button onclick="post('/_rustack/finops/reset', {})">Reset</button></h2>
+    <h2>Virtual Clock &amp; Hot Snapshots <span id="clock-status" class="pill">live</span></h2>
+    <div class="row">
+      <button onclick="post('/_rustack/clock/advance', {seconds: 3600})">+1h</button>
+      <button onclick="post('/_rustack/clock/advance', {seconds: 86400, reapTtl: true})">+24h + TTL</button>
+      <button onclick="post('/_rustack/clock/freeze', {})">Freeze</button>
+      <button onclick="post('/_rustack/clock/resume', {})">Resume</button>
+      <button onclick="post('/_rustack/clock/reset', {})">Reset</button>
+    </div>
+    <div class="row">
+      <input id="snap-name" value="baseline" style="width:110px"/>
+      <button onclick="snapAction('take')">Take Hot Snapshot</button>
+      <button onclick="snapAction('restore')">Restore</button>
+    </div>
+    <pre id="clock">Loading...</pre>
+  </section>
+
+  <section class="card">
+    <h2>FinOps USD Attribution &amp; CI Cost Gate</h2>
+    <div class="row">
+      <button onclick="post('/_rustack/finops/baseline', {label: 'ui-baseline'})">Save Baseline</button>
+      <button onclick="post('/_rustack/finops/reset', {})">Reset FinOps</button>
+    </div>
     <pre id="finops">Loading...</pre>
   </section>
 
   <section class="card">
-    <h2>IAM Policy Audit &amp; Least Privilege</h2>
+    <h2>Well-Architected Findings &amp; IAM Least-Privilege</h2>
     <div class="row">
-      <button onclick="put('/_rustack/iam/mode', {mode: 'off'})">Off</button>
-      <button onclick="put('/_rustack/iam/mode', {mode: 'audit'})">Audit</button>
-      <button onclick="put('/_rustack/iam/mode', {mode: 'enforce'})">Enforce</button>
+      <button onclick="put('/_rustack/iam/mode', {mode: 'off'})">IAM Off</button>
+      <button onclick="put('/_rustack/iam/mode', {mode: 'audit'})">IAM Audit</button>
+      <button onclick="put('/_rustack/iam/mode', {mode: 'enforce'})">IAM Enforce</button>
+      <button onclick="copyLeastPriv()">Copy Least-Privilege JSON</button>
     </div>
-    <pre id="iam">Loading...</pre>
+    <pre id="wa-report">Loading...</pre>
   </section>
 
-  <section class="card">
-    <h2>Hot Snapshots &amp; Chaos Faults</h2>
-    <div class="row">
-      <input id="snap-name" value="baseline" style="width:120px"/>
-      <button onclick="snapAction('take')">Take Hot Snapshot</button>
-      <button onclick="snapAction('restore')">Restore</button>
-    </div>
-    <pre id="faults">Loading...</pre>
+  <section class="card" style="grid-column: 1 / -1">
+    <h2>Distributed Traces (W3C / X-Ray) &amp; Namespaces
+      <span>
+        <button onclick="post('/_rustack/recorder', {enabled: true})">Enable Recorder</button>
+        <button onclick="post('/_rustack/recorder', {enabled: false})">Pause Recorder</button>
+        <button onclick="del('/_rustack/traces')">Clear Traces</button>
+      </span>
+    </h2>
+    <pre id="traces">Loading...</pre>
   </section>
 </div>
 
-<section class="card" style="margin-top:14px">
-  <h2>Request Recorder <div class="row" style="margin:0"><button onclick="post('/_rustack/recorder', {enabled: true})">Start</button><button onclick="post('/_rustack/recorder', {enabled: false})">Stop</button><button onclick="del('/_rustack/recorder')">Clear</button></div></h2>
-  <pre id="recorder">Loading...</pre>
-</section>
-
 <script>
+const qpsHist = [];
+let lastReqs = null, lastTs = null, lastIam = null;
 function headers() {
   const h = {'Content-Type': 'application/json'};
   const t = document.getElementById('token').value.trim();
   if (t) h['X-Rustack-Admin-Token'] = t;
   return h;
 }
-async function getJson(url) {
-  const r = await fetch(url, {headers: headers()});
+async function getJson(path) {
+  const r = await fetch(path, {headers: headers()});
+  if (!r.ok) return {status: r.status, error: await r.text()};
   return r.json();
 }
-async function post(url, body) {
-  await fetch(url, {method: 'POST', headers: headers(), body: JSON.stringify(body)});
-  refreshAll();
+async function post(path, body) {
+  await fetch(path, {method: 'POST', headers: headers(), body: JSON.stringify(body)});
+  await refreshAll();
 }
-async function put(url, body) {
-  await fetch(url, {method: 'PUT', headers: headers(), body: JSON.stringify(body)});
-  refreshAll();
+async function put(path, body) {
+  await fetch(path, {method: 'PUT', headers: headers(), body: JSON.stringify(body)});
+  await refreshAll();
 }
-async function del(url) {
-  await fetch(url, {method: 'DELETE', headers: headers()});
-  refreshAll();
+async function del(path) {
+  await fetch(path, {method: 'DELETE', headers: headers()});
+  await refreshAll();
 }
-function snapAction(act) {
-  const name = encodeURIComponent(document.getElementById('snap-name').value.trim() || 'baseline');
-  post(`/_rustack/snapshots/hot/${name}/${act}`, {});
+async function snapAction(act) {
+  const name = encodeURIComponent(document.getElementById('snap-name').value || 'baseline');
+  await post(`/_rustack/snapshots/hot/${name}/${act}`, {});
+}
+async function addChaosRule() {
+  const svc = document.getElementById('f-svc').value;
+  const op = document.getElementById('f-op').value.trim() || null;
+  const res = document.getElementById('f-res').value.trim() || null;
+  const az = document.getElementById('f-az').value.trim() || null;
+  const typ = document.getElementById('f-type').value;
+  const num = Number(document.getElementById('f-val').value || 100);
+  const prob = Number(document.getElementById('f-prob').value || 1.0);
+  let action = {type: typ};
+  if (typ === 'error') action = {type: 'error', code: svc === 's3' ? 'SlowDown' : 'InternalServerError', statusCode: 503};
+  else if (typ === 'delay') action = {type: 'delay', delayMs: num};
+  else if (typ === 'blackhole') action = {type: 'blackhole', durationMs: num};
+  else if (typ === 'truncateBody') action = {type: 'truncateBody', afterBytes: num};
+  else if (typ === 'corruptBody') action = {type: 'corruptBody', offset: num};
+  else if (typ === 'partialBatch') action = {type: 'partialBatch', unprocessedCount: num};
+  await post('/_rustack/faults', {service: svc, operation: op, resource: res, az: az, probability: prob, action});
+}
+async function exportRepro() {
+  const bundle = await getJson('/_rustack/repro/export');
+  const blob = new Blob([JSON.stringify(bundle, null, 2)], {type: 'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `rustack-repro-${Date.now()}.json`;
+  a.click();
+}
+async function copyLeastPriv() {
+  if (lastIam && lastIam.leastPrivilegePolicy && navigator.clipboard) {
+    await navigator.clipboard.writeText(JSON.stringify(lastIam.leastPrivilegePolicy, null, 2));
+  }
+}
+function renderSpark(values) {
+  const svg = document.getElementById('qps-chart');
+  if (!values.length) { svg.innerHTML = ''; return; }
+  const max = Math.max(1, ...values);
+  const pts = values.map((v, i) => {
+    const x = values.length === 1 ? 400 : (i / (values.length - 1)) * 400;
+    const y = 68 - (v / max) * 60;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  svg.innerHTML = `<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${pts}" />`;
 }
 async function refreshAll() {
-  const endpoints = [
-    ['stats', '/_rustack/admin/stats'],
-    ['clock', '/_rustack/clock'],
-    ['physics', '/_rustack/physics'],
-    ['finops', '/_rustack/finops/report'],
-    ['iam', '/_rustack/iam/audit'],
-    ['faults', '/_rustack/faults'],
-    ['recorder', '/_rustack/recorder?limit=25'],
-  ];
-  await Promise.all(endpoints.map(async ([id, url]) => {
-    try {
-      const data = await getJson(url);
-      if (id === 'stats' && data.version) document.getElementById('ver').textContent = 'v' + data.version;
-      if (id === 'clock') document.getElementById('clock-status').textContent = data.frozen ? 'frozen' : 'running';
-      document.getElementById(id).textContent = JSON.stringify(data, null, 2);
-    } catch (e) {
-      document.getElementById(id).textContent = 'Error: ' + e;
-    }
-  }));
+  const [health, guard, metrics, clock, physics, finops, iam, faults, wa, traces, ns] = await Promise.all([
+    getJson('/_health/ready'),
+    getJson('/_rustack/health/guard'),
+    getJson('/_rustack/metrics/json'),
+    getJson('/_rustack/clock'),
+    getJson('/_rustack/physics'),
+    getJson('/_rustack/finops/report'),
+    getJson('/_rustack/iam/audit'),
+    getJson('/_rustack/faults'),
+    getJson('/_rustack/report/well-architected'),
+    getJson('/_rustack/traces?limit=25'),
+    getJson('/_rustack/namespaces'),
+  ]);
+  lastIam = iam;
+  document.getElementById('ver').textContent = health.version ? `v${health.version}` : 'offline';
+  const gb = document.getElementById('guard-badge');
+  gb.textContent = guard.benchmarkDistorted ? 'DISTORTED' : 'VALID';
+  gb.className = 'pill ' + (guard.benchmarkDistorted ? 'pill-err' : 'pill-ok');
+  document.getElementById('guard-meta').textContent =
+    `stall=${guard.schedulerStallUs || 0}us (max ${guard.maxSchedulerStallUs || 0}us) · fds=${guard.openFds || 0}` +
+    (guard.reasons && guard.reasons.length ? ` · ${guard.reasons.join(', ')}` : '');
+  const mg = guard.memoryGovernor || {};
+  document.getElementById('mem-meta').textContent =
+    `Memory Governor: ${((mg.usedBytes || 0) / 1048576).toFixed(1)} / ${((mg.limitBytes || 0) / 1048576).toFixed(0)} MiB (spills=${mg.spillEvents || 0})`;
+
+  const now = performance.now();
+  const reqs = metrics.totalRequests || 0;
+  let qps = 0;
+  if (lastReqs !== null && lastTs !== null && now > lastTs) {
+    qps = Math.max(0, (reqs - lastReqs) / ((now - lastTs) / 1000));
+  }
+  lastReqs = reqs; lastTs = now;
+  qpsHist.push(qps); if (qpsHist.length > 40) qpsHist.shift();
+  renderSpark(qpsHist);
+
+  document.getElementById('kpi-reqs').textContent = reqs.toLocaleString();
+  document.getElementById('kpi-qps').textContent = qps.toFixed(1);
+  document.getElementById('kpi-thr').textContent = (physics.throttledTotal || 0).toLocaleString();
+  document.getElementById('kpi-stale').textContent = (physics.staleReadsTotal || 0).toLocaleString();
+  document.getElementById('kpi-usd').textContent = `USD ${(finops.projectedMonthlyUsd || 0).toFixed(2)}`;
+  document.getElementById('kpi-ov').textContent = (metrics.internalOverloadTotal || 0).toLocaleString();
+
+  document.getElementById('clock-status').textContent = clock.frozen ? 'frozen' : (clock.offsetMs ? `+${clock.offsetMs}ms` : 'live');
+  document.getElementById('phys-pill').textContent = physics.config ? physics.config.profile : 'instant';
+  document.getElementById('clock').textContent = JSON.stringify(clock, null, 2);
+  document.getElementById('physics').textContent = JSON.stringify({
+    active: physics.active, throttledTotal: physics.throttledTotal, staleReadsTotal: physics.staleReadsTotal,
+    topHotPartitions: physics.topHotPartitions || [],
+  }, null, 2);
+  document.getElementById('finops').textContent = JSON.stringify({
+    projectedMonthlyUsd: finops.projectedMonthlyUsd, monthlyStorageUsd: finops.monthlyStorageUsd,
+    finopsDiff: wa.finopsDiff || null, topHotspots: finops.topHotspots || [],
+  }, null, 2);
+  document.getElementById('faults').textContent = JSON.stringify(faults, null, 2);
+  document.getElementById('wa-report').textContent = JSON.stringify({
+    findings: wa.findings || [], iamSummary: wa.iamSummary || {}, leastPrivilegePolicy: iam.leastPrivilegePolicy || {},
+  }, null, 2);
+  document.getElementById('traces').textContent = JSON.stringify({
+    namespaces: ns.namespaces || [], bufferedSpans: traces.buffered || 0, recentSpans: traces.spans || [],
+  }, null, 2);
+
+  const tbody = document.getElementById('ops-body');
+  tbody.innerHTML = (metrics.operations || []).map(o =>
+    `<tr><td>${o.service}</td><td>${o.operation}</td><td class="num">${o.total}</td><td class="num">${o.p50Us}</td><td class="num">${o.p99Us}</td><td class="num">${o.throttled}</td></tr>`
+  ).join('');
 }
 refreshAll();
-setInterval(refreshAll, 5000);
+setInterval(refreshAll, 2000);
 </script>
 </body>
 </html>
-"#;
+"##;
