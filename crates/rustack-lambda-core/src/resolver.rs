@@ -358,6 +358,7 @@ mod tests {
             tags: HashMap::new(),
             code_signing_config_arn: None,
             url_config: None,
+            alias_url_configs: std::collections::BTreeMap::new(),
             reserved_concurrent_executions: None,
             event_invoke_configs: HashMap::new(),
             created_at: "2024-01-01T00:00:00.000+0000".to_owned(),

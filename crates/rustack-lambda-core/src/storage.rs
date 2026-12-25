@@ -122,8 +122,11 @@ pub struct FunctionRecord {
     pub tags: HashMap<String, String>,
     /// Associated code signing config ARN.
     pub code_signing_config_arn: Option<String>,
-    /// Function URL configuration.
+    /// Function URL configuration for `$LATEST` / unqualified function.
     pub url_config: Option<FunctionUrlConfigRecord>,
+    /// Function URL configurations keyed by alias qualifier.
+    #[serde(default)]
+    pub alias_url_configs: BTreeMap<String, FunctionUrlConfigRecord>,
     /// Reserved concurrent executions.
     pub reserved_concurrent_executions: Option<i32>,
     /// Event invoke configurations keyed by qualifier.
@@ -694,8 +697,11 @@ pub struct FunctionRecordSnapshot {
     pub tags: HashMap<String, String>,
     /// Associated code signing config ARN.
     pub code_signing_config_arn: Option<String>,
-    /// Function URL configuration.
+    /// Function URL configuration for `$LATEST` / unqualified function.
     pub url_config: Option<FunctionUrlConfigRecord>,
+    /// Function URL configurations keyed by alias qualifier.
+    #[serde(default)]
+    pub alias_url_configs: BTreeMap<String, FunctionUrlConfigRecord>,
     /// Reserved concurrent executions.
     pub reserved_concurrent_executions: Option<i32>,
     /// Event invoke configurations keyed by qualifier.
@@ -784,6 +790,7 @@ impl FunctionRecordSnapshot {
             tags: record.tags,
             code_signing_config_arn: record.code_signing_config_arn,
             url_config: record.url_config,
+            alias_url_configs: record.alias_url_configs,
             reserved_concurrent_executions: record.reserved_concurrent_executions,
             event_invoke_configs: record.event_invoke_configs,
             created_at: record.created_at,
@@ -820,6 +827,7 @@ impl FunctionRecordSnapshot {
                 tags: self.tags,
                 code_signing_config_arn: self.code_signing_config_arn,
                 url_config: self.url_config,
+                alias_url_configs: self.alias_url_configs,
                 reserved_concurrent_executions: self.reserved_concurrent_executions,
                 event_invoke_configs: self.event_invoke_configs,
                 created_at: self.created_at,
@@ -1195,6 +1203,20 @@ impl FunctionStore {
     #[must_use]
     pub fn len(&self) -> usize {
         self.functions.len()
+    }
+
+    /// Returns the aggregate code size in bytes across all stored functions and published versions.
+    #[must_use]
+    pub fn total_code_size(&self) -> u64 {
+        self.functions.iter().fold(0u64, |acc, entry| {
+            let record = entry.value();
+            let versions_size = record
+                .versions
+                .values()
+                .fold(0u64, |v_acc, ver| v_acc.saturating_add(ver.code_size));
+            acc.saturating_add(record.latest.code_size)
+                .saturating_add(versions_size)
+        })
     }
 
     /// Returns `true` if the store is empty.
@@ -2085,6 +2107,7 @@ pub(crate) mod tests {
             tags: HashMap::new(),
             code_signing_config_arn: None,
             url_config: None,
+            alias_url_configs: BTreeMap::new(),
             reserved_concurrent_executions: None,
             event_invoke_configs: HashMap::new(),
             created_at: "2024-01-01T00:00:00.000+0000".to_owned(),

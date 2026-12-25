@@ -105,12 +105,21 @@ impl DataPlaneBuilder {
             )
             .build()
             .map_err(|_| "failed to build reqwest client")?;
+        let cache = self.cache.unwrap_or_else(|| Arc::new(ResponseCache::new()));
+        let hook_cache = Arc::clone(&cache);
+        cf.set_invalidation_hook(move |dist_id, paths| {
+            if dist_id == "*" {
+                hook_cache.clear();
+            } else {
+                hook_cache.invalidate(dist_id, paths);
+            }
+        });
         Ok(DataPlane {
             cloudfront: cf,
             s3: self.s3,
             config: Arc::new(self.config),
             divergence,
-            cache: self.cache.unwrap_or_else(|| Arc::new(ResponseCache::new())),
+            cache,
             #[cfg(feature = "http-origin")]
             http_client,
         })
@@ -239,7 +248,8 @@ impl DataPlane {
             return error_response(&e);
         }
 
-        let cacheable = method_is_cacheable(&method, &behavior.cached_methods);
+        let cacheable = method_is_cacheable(&method, &behavior.cached_methods)
+            && !headers.contains_key(http::header::RANGE);
         let cache_key = cache_key(&id, &method, &effective_path, uri.query());
         if cacheable {
             if let Some(mut response) = self.cache.get(&cache_key) {

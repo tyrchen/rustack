@@ -45,7 +45,7 @@ impl TestServer {
     /// Spawn a fresh `rustack` server with custom CLI arguments and environment variables.
     /// Retries on transient ephemeral port collisions (`EADDRINUSE`) under heavy test parallelism.
     pub async fn spawn_with(args: &[&str], env_vars: &[(&str, &str)]) -> Self {
-        for attempt in 0..4 {
+        for attempt in 0..8 {
             let port = pick_free_port();
             let host_port = format!("127.0.0.1:{port}");
             let endpoint = format!("http://{host_port}");
@@ -73,8 +73,8 @@ impl TestServer {
                 return server;
             }
             assert!(
-                attempt != 3,
-                "rustack test server failed to become healthy at {} after 4 attempts",
+                attempt != 7,
+                "rustack test server failed to become healthy at {} after 8 attempts",
                 server.endpoint
             );
         }
@@ -231,6 +231,81 @@ impl TestServer {
             )
             .await
             .expect("json_rpc transport");
+        let parsed = serde_json::from_slice(&bytes).unwrap_or_else(
+            |_| serde_json::json!({ "_raw": String::from_utf8_lossy(&bytes).into_owned() }),
+        );
+        (st, parsed)
+    }
+
+    /// Send an AWS JSON 1.0/1.1 target RPC (`x-amz-target`) with extra headers and parse JSON.
+    pub async fn json_rpc_with_headers(
+        &self,
+        target: &str,
+        payload: &Value,
+        extra_headers: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut hdrs = Vec::with_capacity(extra_headers.len() + 2);
+        hdrs.push(("x-amz-target", target));
+        hdrs.push(("content-type", "application/x-amz-json-1.1"));
+        hdrs.extend_from_slice(extra_headers);
+        let (st, bytes) = self
+            .raw_http(
+                Method::POST,
+                "/",
+                &hdrs,
+                Some(Bytes::from(payload.to_string())),
+            )
+            .await
+            .expect("json_rpc_with_headers transport");
+        let parsed = serde_json::from_slice(&bytes).unwrap_or_else(
+            |_| serde_json::json!({ "_raw": String::from_utf8_lossy(&bytes).into_owned() }),
+        );
+        (st, parsed)
+    }
+
+    /// Send a REST-JSON request signed for `service` (e.g. `"apigateway"`, `"lambda"`).
+    pub async fn rest_json(
+        &self,
+        service: &str,
+        method: Method,
+        path: &str,
+        payload: Option<&Value>,
+    ) -> (StatusCode, Value) {
+        let auth = format!(
+            "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/{service}/aws4_request, \
+             SignedHeaders=host, Signature=00"
+        );
+        let body = payload.map(|v| Bytes::from(v.to_string()));
+        let (st, bytes) = self
+            .raw_http(
+                method,
+                path,
+                &[
+                    ("content-type", "application/json"),
+                    ("authorization", &auth),
+                ],
+                body,
+            )
+            .await
+            .expect("rest_json transport");
+        let parsed = serde_json::from_slice(&bytes).unwrap_or_else(
+            |_| serde_json::json!({ "_raw": String::from_utf8_lossy(&bytes).into_owned() }),
+        );
+        (st, parsed)
+    }
+
+    /// Send a JSON request to a Rustack control-plane endpoint (`/_rustack/...`).
+    pub async fn control_json(
+        &self,
+        method: Method,
+        path: &str,
+        payload: Option<&Value>,
+    ) -> (StatusCode, Value) {
+        let body = payload.map(|v| Bytes::from(v.to_string()));
+        let (st, bytes) = self
+            .raw_http(method, path, &[("content-type", "application/json")], body)
+            .await
+            .expect("control_json transport");
         let parsed = serde_json::from_slice(&bytes).unwrap_or_else(
             |_| serde_json::json!({ "_raw": String::from_utf8_lossy(&bytes).into_owned() }),
         );

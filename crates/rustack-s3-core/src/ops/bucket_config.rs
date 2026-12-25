@@ -555,14 +555,27 @@ impl RustackS3 {
     ) -> Result<GetBucketLoggingOutput, S3Error> {
         let bucket_name = input.bucket;
 
-        let _bucket = self
+        let bucket = self
             .state
             .get_bucket(&bucket_name)
             .map_err(S3ServiceError::into_s3_error)?;
 
-        Ok(GetBucketLoggingOutput {
-            logging_enabled: None,
-        })
+        let logging_enabled = bucket.logging.read().as_ref().and_then(|val| {
+            let target_bucket = val.get("targetBucket")?.as_str()?.to_owned();
+            let target_prefix = val
+                .get("targetPrefix")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Some(rustack_s3_model::types::LoggingEnabled {
+                target_bucket,
+                target_grants: Vec::new(),
+                target_object_key_format: None,
+                target_prefix,
+            })
+        });
+
+        Ok(GetBucketLoggingOutput { logging_enabled })
     }
 
     /// Set logging configuration for a bucket.
@@ -577,7 +590,12 @@ impl RustackS3 {
             .get_bucket(&bucket_name)
             .map_err(S3ServiceError::into_s3_error)?;
 
-        *bucket.logging.write() = Some(serde_json::json!({"status": "configured"}));
+        *bucket.logging.write() = input.bucket_logging_status.logging_enabled.map(|enabled| {
+            serde_json::json!({
+                "targetBucket": enabled.target_bucket,
+                "targetPrefix": enabled.target_prefix,
+            })
+        });
 
         debug!(bucket = %bucket_name, "put_bucket_logging completed");
         Ok(())

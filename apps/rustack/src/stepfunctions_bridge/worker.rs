@@ -137,35 +137,49 @@ pub(super) async fn invoke(
             rustack_lambda_core::provider::InvokeKind::RequestResponse,
             false,
         );
-        let result = match observe(inv, &mut core, &mut manager, &relay).await {
-            Ok(rustack_lambda_core::provider::InvokeOutcome::Sync(resp)) => {
-                if let Some(err_kind) = resp.function_error {
-                    let parsed = serde_json::from_slice::<serde_json::Value>(&resp.payload).ok();
-                    let err_code = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("errorType").and_then(serde_json::Value::as_str))
-                        .unwrap_or(&err_kind);
-                    let cause = String::from_utf8_lossy(&resp.payload);
-                    TaskFailure::new(err_code, Some(cause.as_ref()))
-                        .map_or_else(|_| Err(TaskFailure::service_exception()), Err)
-                } else {
-                    let value = serde_json::from_slice::<serde_json::Value>(&resp.payload)
-                        .unwrap_or_else(|_| {
-                            serde_json::Value::String(
-                                String::from_utf8_lossy(&resp.payload).into_owned(),
-                            )
-                        });
-                    Payload::from_value(&value).map_err(|_| TaskFailure::service_exception())
+        let (mut mapped, metadata, observed) =
+            match observe(inv, &mut core, &mut manager, &relay).await {
+                Ok(rustack_lambda_core::provider::InvokeOutcome::Sync(resp)) => {
+                    let observed = Instant::now();
+                    let request_id = uuid::Uuid::new_v4();
+                    let (mapped, metadata) = map_response(
+                        CallbackInvocationMetadata::new(request_id, &resp.executed_version),
+                        resp,
+                        plan.mode,
+                        request_id.to_string(),
+                        &mut core,
+                        &mut manager,
+                        &relay,
+                    )
+                    .await;
+                    (mapped, metadata, observed)
                 }
-            }
-            Ok(_) => Err(TaskFailure::service_exception()),
-            Err(err) => TaskFailure::new("Lambda.ServiceException", Some(&err.to_string()))
-                .map_or_else(|_| Err(TaskFailure::service_exception()), Err),
-        };
-        responder.finish(result);
+                Ok(_) => (
+                    Mapped {
+                        result: Err(TaskFailure::service_exception()),
+                        diagnostic: None,
+                    },
+                    None,
+                    Instant::now(),
+                ),
+                Err(error) => (
+                    map_service(
+                        error,
+                        ServiceTarget::new(&plan, command.machine().scope()),
+                        &mut core,
+                        &mut manager,
+                        &relay,
+                    )
+                    .await,
+                    None,
+                    Instant::now(),
+                ),
+            };
+        report(&mut reporter, &mut mapped, metadata, observed);
+        responder.finish(mapped.result);
         return WorkerExit {
             uncertain: None,
-            diagnostic: None,
+            diagnostic: mapped.diagnostic.map(Arc::new),
         };
     }
     let start = shared.context.provider.start_invocation_owned(

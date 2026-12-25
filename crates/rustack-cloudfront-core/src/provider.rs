@@ -14,9 +14,10 @@
 #![allow(clippy::too_many_lines)]
 #![allow(clippy::too_many_arguments)]
 
-use std::{cmp::Reverse, sync::Arc};
+use std::{cmp::Reverse, fmt, sync::Arc};
 
 use chrono::Utc;
+use parking_lot::RwLock;
 use rustack_cloudfront_model::{
     CachePolicy, CachePolicyConfig, CloudFrontError, CloudFrontFunction,
     CloudFrontOriginAccessIdentity, CloudFrontOriginAccessIdentityConfig, Distribution,
@@ -46,11 +47,22 @@ use crate::{
     store::{CloudFrontStore, CloudFrontStoreSnapshot},
 };
 
+type InvalidationHook = Arc<dyn Fn(&str, &[String]) + Send + Sync>;
+
 /// Main provider.
-#[derive(Debug)]
 pub struct RustackCloudFront {
     store: Arc<CloudFrontStore>,
     config: Arc<CloudFrontConfig>,
+    invalidation_hook: RwLock<Option<InvalidationHook>>,
+}
+
+impl fmt::Debug for RustackCloudFront {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RustackCloudFront")
+            .field("store", &self.store)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RustackCloudFront {
@@ -70,7 +82,17 @@ impl RustackCloudFront {
         Self {
             store,
             config: Arc::new(config),
+            invalidation_hook: RwLock::new(None),
         }
+    }
+
+    /// Register a callback invoked whenever `create_invalidation` runs (used by
+    /// the data plane to purge matching `ResponseCache` entries immediately).
+    pub fn set_invalidation_hook<F>(&self, hook: F)
+    where
+        F: Fn(&str, &[String]) + Send + Sync + 'static,
+    {
+        *self.invalidation_hook.write() = Some(Arc::new(hook));
     }
 
     /// Shared store handle.
@@ -100,6 +122,9 @@ impl RustackCloudFront {
     pub fn reset(&self) {
         self.store
             .import_snapshot(CloudFrontStoreSnapshot::default());
+        if let Some(hook) = self.invalidation_hook.read().as_ref() {
+            hook("*", &["/*".to_owned()]);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -265,11 +290,15 @@ impl RustackCloudFront {
             distribution_id: distribution_id.to_owned(),
             batch,
         };
+        let paths = inv.batch.paths.clone();
         self.store
             .invalidations
             .insert((distribution_id.to_owned(), id.clone()), inv.clone());
         if let Some(mut d) = self.store.distributions.get_mut(distribution_id) {
             d.in_progress_invalidation_batches += 1;
+        }
+        if let Some(hook) = self.invalidation_hook.read().as_ref() {
+            hook(distribution_id, &paths);
         }
         self.spawn_invalidation_completion(distribution_id, &id);
         Ok(inv)

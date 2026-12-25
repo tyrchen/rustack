@@ -1397,20 +1397,26 @@ impl RustackKinesis {
         let ending_seq1 = Self::close_shard(&handle_first).await;
         let ending_seq2 = Self::close_shard(&handle_second).await;
 
-        let shard1_id = handle_first.info.shard_id.clone();
-        let shard2_id = handle_second.info.shard_id.clone();
+        let first_id = handle_first.info.shard_id.clone();
+        let second_id = handle_second.info.shard_id.clone();
 
-        Self::mark_shard_closed(&mut stream, &shard1_id, ending_seq1);
-        Self::mark_shard_closed(&mut stream, &shard2_id, ending_seq2);
+        Self::mark_shard_closed(&mut stream, &first_id, ending_seq1);
+        Self::mark_shard_closed(&mut stream, &second_id, ending_seq2);
 
         // Move closed handles for continued read access
         stream.closed_shard_handles.push(handle_first);
         stream.closed_shard_handles.push(handle_second);
 
-        let (parent, adjacent_parent) = if range1.start < range2.start {
-            (shard1_id, shard2_id)
+        // Map removed handles back to the original `(shard1, range1)` and `(shard2, range2)` pair.
+        let (orig_shard1_id, orig_shard2_id) = if shard1_idx > shard2_idx {
+            (first_id, second_id)
         } else {
-            (shard2_id, shard1_id)
+            (second_id, first_id)
+        };
+        let (parent, adjacent_parent) = if range1.start < range2.start {
+            (orig_shard1_id, orig_shard2_id)
+        } else {
+            (orig_shard2_id, orig_shard1_id)
         };
 
         let creation_millis = now_epoch_millis();

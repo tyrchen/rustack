@@ -106,13 +106,21 @@ async fn process_request<H: LambdaHandler>(
 
     // 1. Route: extract operation from method + path.
     let path = parts.uri.path();
-    let (op, path_params, success_status) = match resolve_operation(&parts.method, path) {
+    let (mut op, path_params, success_status) = match resolve_operation(&parts.method, path) {
         Ok(result) => result,
         Err(err) => return wrap_error_response(&err, request_id),
     };
 
     // 2. Extract query string.
     let query = parts.uri.query().unwrap_or("").to_owned();
+
+    // Disambiguate `GetLayerVersionByArn`: AWS SDK sends
+    // `GET /2018-10-31/layers?find=LayerVersion&Arn=...`.
+    if op == rustack_lambda_model::operations::LambdaOperation::ListLayers
+        && query.split('&').any(|kv| kv == "find=LayerVersion")
+    {
+        op = rustack_lambda_model::operations::LambdaOperation::GetLayerVersionByArn;
+    }
 
     // 3. Collect body.
     let budget = match op {

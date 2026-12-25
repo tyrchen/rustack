@@ -1179,6 +1179,9 @@ mod apigatewayv2_router {
                             rustack_apigatewayv2_core::error::ApiGatewayV2ServiceError::BadRequest(_) => {
                                 http::StatusCode::BAD_REQUEST
                             }
+                            rustack_apigatewayv2_core::error::ApiGatewayV2ServiceError::IntegrationError(_) => {
+                                http::StatusCode::BAD_GATEWAY
+                            }
                             _ => http::StatusCode::INTERNAL_SERVER_ERROR,
                         };
                         let body = serde_json::json!({"message": e.to_string()});

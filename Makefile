@@ -65,7 +65,14 @@ test:
 	@cargo nextest run --all-features
 
 test-e2e:
-	@cargo test -p rustack-cli --test full_runtime_e2e -- --test-threads=8
+	@cargo test -p rustack-cli \
+		--test full_runtime_e2e \
+		--test e2e_data_storage \
+		--test e2e_messaging_workflows \
+		--test e2e_compute_network_obs \
+		--test e2e_security_identity_crypto \
+		--test e2e_control_chaos_production \
+		-- --test-threads=8
 
 check-lifecycle:
 	@cargo test -p rustack-core --lib service_id

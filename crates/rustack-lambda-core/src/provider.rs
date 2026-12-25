@@ -5,7 +5,12 @@
 //! implemented; later phases (versions, aliases, permissions, tags, URLs)
 //! return appropriate errors until implemented.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -994,6 +999,7 @@ impl RustackLambda {
             tags: input.tags.clone().unwrap_or_default(),
             code_signing_config_arn: input.code_signing_config_arn.clone(),
             url_config: None,
+            alias_url_configs: BTreeMap::new(),
             reserved_concurrent_executions: None,
             event_invoke_configs: HashMap::new(),
             created_at: now,
@@ -2850,6 +2856,7 @@ impl RustackLambda {
     pub fn get_account_settings(&self) -> GetAccountSettingsOutput {
         #[allow(clippy::cast_possible_wrap)]
         let function_count = self.store.len() as i64;
+        let total_code_size = i64::try_from(self.store.total_code_size()).unwrap_or(i64::MAX);
 
         GetAccountSettingsOutput {
             account_limit: Some(AccountLimit {
@@ -2860,7 +2867,7 @@ impl RustackLambda {
                 unreserved_concurrent_executions: Some(1000),
             }),
             account_usage: Some(AccountUsage {
-                total_code_size: Some(0),
+                total_code_size: Some(total_code_size),
                 function_count: Some(function_count),
             }),
         }
@@ -2884,9 +2891,13 @@ impl RustackLambda {
     ) -> Result<FunctionUrlConfig, LambdaServiceError> {
         let (name, ref_qualifier) = resolve_function_ref(function_ref)?;
         let selected_qualifier = qualifier.or(ref_qualifier.as_deref());
-        if let Some(value) = selected_qualifier {
-            crate::resolver::Qualifier::parse(value)?;
-        }
+        let alias_key = match selected_qualifier {
+            None | Some("$LATEST") => None,
+            Some(value) => {
+                crate::resolver::Qualifier::parse(value)?;
+                Some(value.to_owned())
+            }
+        };
 
         let now = now_iso8601();
         // Use local URL format for development: http://{host}:{port}/lambda-url/{name}/
@@ -2901,10 +2912,19 @@ impl RustackLambda {
             },
             str::to_owned,
         );
-        let function_url = format!("{}/lambda-url/{name}/", endpoint.trim_end_matches('/'));
+        let function_url = match alias_key.as_deref() {
+            Some(alias) => format!(
+                "{}/lambda-url/{name}/{alias}/",
+                endpoint.trim_end_matches('/')
+            ),
+            None => format!("{}/lambda-url/{name}/", endpoint.trim_end_matches('/')),
+        };
 
-        let function_arn_str =
-            function_arn(&self.config.default_region, &self.config.account_id, &name);
+        let base_arn = function_arn(&self.config.default_region, &self.config.account_id, &name);
+        let function_arn_str = match alias_key.as_deref() {
+            Some(alias) => format!("{base_arn}:{alias}"),
+            None => base_arn,
+        };
 
         let invoke_mode = input
             .invoke_mode
@@ -2922,12 +2942,25 @@ impl RustackLambda {
 
         self.store
             .update(&name, |record| -> Result<(), LambdaServiceError> {
-                if record.url_config.is_some() {
-                    return Err(LambdaServiceError::ResourceConflict {
-                        message: format!("Function URL config already exists for: {name}"),
-                    });
+                if let Some(alias) = alias_key.as_deref() {
+                    if record.alias_url_configs.contains_key(alias) {
+                        return Err(LambdaServiceError::ResourceConflict {
+                            message: format!(
+                                "Function URL config already exists for: {name}:{alias}"
+                            ),
+                        });
+                    }
+                    record
+                        .alias_url_configs
+                        .insert(alias.to_owned(), url_record);
+                } else {
+                    if record.url_config.is_some() {
+                        return Err(LambdaServiceError::ResourceConflict {
+                            message: format!("Function URL config already exists for: {name}"),
+                        });
+                    }
+                    record.url_config = Some(url_record);
                 }
-                record.url_config = Some(url_record);
                 Ok(())
             })??;
 
@@ -2954,21 +2987,28 @@ impl RustackLambda {
     ) -> Result<FunctionUrlConfig, LambdaServiceError> {
         let (name, ref_qualifier) = resolve_function_ref(function_ref)?;
         let selected_qualifier = qualifier.or(ref_qualifier.as_deref());
-        if let Some(value) = selected_qualifier {
-            crate::resolver::Qualifier::parse(value)?;
-        }
+        let alias_key = match selected_qualifier {
+            None | Some("$LATEST") => None,
+            Some(value) => {
+                crate::resolver::Qualifier::parse(value)?;
+                Some(value.to_owned())
+            }
+        };
 
         let record = self.get_record(&name)?;
-        let url_config =
-            record
-                .url_config
-                .as_ref()
-                .ok_or(LambdaServiceError::FunctionNotFound {
-                    name: format!("{name} (no URL config)"),
-                })?;
+        let url_config = match alias_key.as_deref() {
+            Some(alias) => record.alias_url_configs.get(alias),
+            None => record.url_config.as_ref(),
+        }
+        .ok_or(LambdaServiceError::FunctionNotFound {
+            name: format!("{name} (no URL config)"),
+        })?;
 
-        let function_arn_str =
-            function_arn(&self.config.default_region, &self.config.account_id, &name);
+        let base_arn = function_arn(&self.config.default_region, &self.config.account_id, &name);
+        let function_arn_str = match alias_key.as_deref() {
+            Some(alias) => format!("{base_arn}:{alias}"),
+            None => base_arn,
+        };
 
         Ok(FunctionUrlConfig {
             function_url: Some(url_config.function_url.clone()),
@@ -2995,23 +3035,30 @@ impl RustackLambda {
     ) -> Result<FunctionUrlConfig, LambdaServiceError> {
         let (name, ref_qualifier) = resolve_function_ref(function_ref)?;
         let selected_qualifier = qualifier.or(ref_qualifier.as_deref());
-        if let Some(value) = selected_qualifier {
-            crate::resolver::Qualifier::parse(value)?;
-        }
+        let alias_key = match selected_qualifier {
+            None | Some("$LATEST") => None,
+            Some(value) => {
+                crate::resolver::Qualifier::parse(value)?;
+                Some(value.to_owned())
+            }
+        };
 
-        let function_arn_str =
-            function_arn(&self.config.default_region, &self.config.account_id, &name);
+        let base_arn = function_arn(&self.config.default_region, &self.config.account_id, &name);
+        let function_arn_str = match alias_key.as_deref() {
+            Some(alias) => format!("{base_arn}:{alias}"),
+            None => base_arn,
+        };
 
         let config = self.store.update(
             &name,
             |record| -> Result<FunctionUrlConfig, LambdaServiceError> {
-                let url_config =
-                    record
-                        .url_config
-                        .as_mut()
-                        .ok_or(LambdaServiceError::FunctionNotFound {
-                            name: format!("{name} (no URL config)"),
-                        })?;
+                let url_config = match alias_key.as_deref() {
+                    Some(alias) => record.alias_url_configs.get_mut(alias),
+                    None => record.url_config.as_mut(),
+                }
+                .ok_or(LambdaServiceError::FunctionNotFound {
+                    name: format!("{name} (no URL config)"),
+                })?;
 
                 if let Some(auth_type) = &input.auth_type {
                     url_config.auth_type.clone_from(auth_type);
@@ -3051,18 +3098,25 @@ impl RustackLambda {
     ) -> Result<(), LambdaServiceError> {
         let (name, ref_qualifier) = resolve_function_ref(function_ref)?;
         let selected_qualifier = qualifier.or(ref_qualifier.as_deref());
-        if let Some(value) = selected_qualifier {
-            crate::resolver::Qualifier::parse(value)?;
-        }
+        let alias_key = match selected_qualifier {
+            None | Some("$LATEST") => None,
+            Some(value) => {
+                crate::resolver::Qualifier::parse(value)?;
+                Some(value.to_owned())
+            }
+        };
 
         self.store
             .update(&name, |record| -> Result<(), LambdaServiceError> {
-                if record.url_config.is_none() {
+                let removed = match alias_key.as_deref() {
+                    Some(alias) => record.alias_url_configs.remove(alias).is_some(),
+                    None => record.url_config.take().is_some(),
+                };
+                if !removed {
                     return Err(LambdaServiceError::FunctionNotFound {
                         name: format!("{name} (no URL config)"),
                     });
                 }
-                record.url_config = None;
                 Ok(())
             })??;
 
@@ -3081,21 +3135,31 @@ impl RustackLambda {
         let (name, _) = resolve_function_ref(function_ref)?;
         let record = self.get_record(&name)?;
 
-        let function_arn_str =
-            function_arn(&self.config.default_region, &self.config.account_id, &name);
+        let base_arn = function_arn(&self.config.default_region, &self.config.account_id, &name);
 
-        let configs = match &record.url_config {
-            Some(url_config) => vec![FunctionUrlConfig {
+        let mut configs = Vec::new();
+        if let Some(url_config) = &record.url_config {
+            configs.push(FunctionUrlConfig {
                 function_url: Some(url_config.function_url.clone()),
-                function_arn: Some(function_arn_str),
+                function_arn: Some(base_arn.clone()),
                 auth_type: Some(url_config.auth_type.clone()),
                 cors: url_config.cors.clone(),
                 creation_time: Some(url_config.creation_time.clone()),
                 last_modified_time: Some(url_config.last_modified_time.clone()),
                 invoke_mode: Some(url_config.invoke_mode.clone()),
-            }],
-            None => Vec::new(),
-        };
+            });
+        }
+        for (alias, url_config) in &record.alias_url_configs {
+            configs.push(FunctionUrlConfig {
+                function_url: Some(url_config.function_url.clone()),
+                function_arn: Some(format!("{base_arn}:{alias}")),
+                auth_type: Some(url_config.auth_type.clone()),
+                cors: url_config.cors.clone(),
+                creation_time: Some(url_config.creation_time.clone()),
+                last_modified_time: Some(url_config.last_modified_time.clone()),
+                invoke_mode: Some(url_config.invoke_mode.clone()),
+            });
+        }
 
         Ok(ListFunctionUrlConfigsOutput {
             function_url_configs: Some(configs),

@@ -7,8 +7,10 @@ use std::{
 };
 
 use base64::Engine as _;
+use md5::Md5;
 use serde::Serialize;
 use serde_json::Value;
+use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use uuid::{Variant, Version};
 
@@ -253,6 +255,8 @@ fn call<S: UuidSource + ?Sized>(
             let alg = arg(args, 1)?.as_str().ok_or(AslError::IntrinsicValue)?;
             budget.text(data_str.len())?;
             let digest = match alg {
+                "MD5" => hex::encode(Md5::digest(data_str.as_bytes())),
+                "SHA-1" => hex::encode(Sha1::digest(data_str.as_bytes())),
                 "SHA-256" => hex::encode(Sha256::digest(data_str.as_bytes())),
                 "SHA-384" => hex::encode(Sha384::digest(data_str.as_bytes())),
                 "SHA-512" => hex::encode(Sha512::digest(data_str.as_bytes())),

@@ -457,12 +457,19 @@ pub fn parse_realtime_log_config(n: &Node) -> RealtimeLogConfig {
     }
 }
 
-/// Parse a tagging payload: `<Tagging><TagSet><Tag>...</Tag></TagSet></Tagging>`.
+/// Parse a tagging payload supporting both `<Tags><Items><Tag>...</Tag></Items></Tags>`
+/// (standard CloudFront wire format) and `<TagSet><Tag>...</Tag></TagSet>`.
 pub fn parse_tag_set(n: &Node) -> TagSet {
-    n.child("TagSet")
-        .or_else(|| n.child("Tags"))
+    let container = if n.name == "Tags" || n.name == "TagSet" {
+        Some(n)
+    } else {
+        n.child("Tags").or_else(|| n.child("TagSet"))
+    };
+    container
         .map(|ts| {
-            ts.children_named("Tag")
+            let holder = ts.child("Items").unwrap_or(ts);
+            holder
+                .children_named("Tag")
                 .map(|t| Tag {
                     key: t.child_text("Key").to_owned(),
                     value: t.child_text("Value").to_owned(),
@@ -472,7 +479,12 @@ pub fn parse_tag_set(n: &Node) -> TagSet {
         .unwrap_or_default()
 }
 
-/// Parse a list of tag keys: `<TagKeys><Key>foo</Key></TagKeys>`.
+/// Parse a list of tag keys supporting both `<TagKeys><Items><Key>foo</Key></Items></TagKeys>`
+/// and `<TagKeys><Key>foo</Key></TagKeys>`.
 pub fn parse_tag_keys(n: &Node) -> Vec<String> {
-    n.children_named("Key").map(|k| k.text.clone()).collect()
+    let holder = n.child("Items").unwrap_or(n);
+    holder
+        .children_named("Key")
+        .map(|k| k.text.clone())
+        .collect()
 }

@@ -142,7 +142,15 @@ pub async fn dispatch_s3_origin(
                 }
                 body
             };
-            let mut builder = Response::builder().status(StatusCode::OK);
+            let status = if out.content_range.is_some() {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            };
+            let mut builder = Response::builder().status(status);
+            if let Some(cr) = out.content_range {
+                builder = builder.header(http::header::CONTENT_RANGE, cr);
+            }
             if let Some(ct) = out.content_type {
                 builder = builder.header(http::header::CONTENT_TYPE, ct);
             }
@@ -182,7 +190,15 @@ pub async fn dispatch_s3_origin(
                 ..HeadObjectInput::default()
             };
             let out = s3.handle_head_object(input).await.map_err(to_dp_error)?;
-            let mut builder = Response::builder().status(StatusCode::OK);
+            let status = if out.content_range.is_some() {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            };
+            let mut builder = Response::builder().status(status);
+            if let Some(cr) = out.content_range {
+                builder = builder.header(http::header::CONTENT_RANGE, cr);
+            }
             if let Some(ct) = out.content_type {
                 builder = builder.header(http::header::CONTENT_TYPE, ct);
             }
