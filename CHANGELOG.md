@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.15.1](https://github.com/tyrchen/rustack/compare/v0.15.0...v0.15.1) - 2026-12-25
+
+### Features
+
+- **AWS Application Runtime Parity (#122)**:
+  - Live Cognito User Pool provider with RS256 JWT issuance, JWKS/OIDC discovery, `SimClock`-aware expiry, refresh tokens, and API Gateway v2 live JWT authorizer verification.
+  - DynamoDB PartiQL `ExecuteStatement` & `BatchExecuteStatement` with duplicate-key enforcement on `INSERT`, range predicates (`>=`/`<=`/`>`/`<`/`BETWEEN`), `ORDER BY ASC/DESC`, and `UPDATE ... SET ... REMOVE`.
+  - Step Functions AWS SDK optimized integrations (`dynamodb`, `sqs`, `sns`, `s3`, `events`, `lambda`), hot-reload Lambda fallback, and 6 new ASL v2 intrinsics (`States.ArrayRange`, `States.ArrayUnique`, `States.MathRandom`, `States.Base64Encode`, `States.Base64Decode`, `States.Hash`).
+  - Lambda hot-reload dev bridge (`RUSTACK_DEV_ENDPOINT`) with `/aws/lambda/{fn}` CloudWatch Logs capture and async `EventInvokeConfig` (`OnSuccess`/`OnFailure`) destinations.
+  - Declarative `rustack deploy` IaC provisioning with automatic `--snapshot` capture, KMS-backed envelope sealing for SSM/Secrets Manager, and full 22-service runtime parity.
+- **504 Orthogonal Black-Box E2E Tests**: 35 suites (`e2e_01`..`e2e_504`) spawning real isolated `rustack` binaries covering all 22 services, concurrency races, deterministic `SimClock` time-travel, chaos/physics, IAM enforce, TLS, and 18 full production architecture pipelines (~5s total runtime).
+
+### Bug Fixes
+
+- **DynamoDB & Chaos**: Evaluate table-scoped (`resource`) fault rules inside DynamoDB table operations (`PutItem`, `GetItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan`).
+- **S3**: Enforce Glacier/Deep Archive restore checks even on buckets without lifecycle configs, parse self-closing `<EventBridgeConfiguration/>`, slice `UploadPartCopy` `CopySourceRange`, validate multipart ETags, return `x-amz-server-side-encryption` on `PutObject`, and honor per-bucket CORS on `OPTIONS`.
+- **SQS**: Accept wire-lowercase `tags` on `CreateQueue`, validate `ReceiptHandle` syntax on `DeleteMessage`/`DeleteMessageBatch`, implement FIFO `ReceiveRequestAttemptId` idempotency cache with `SimClock`, and reset SQS state on `/_rustack/admin/reset`.
+- **KMS, SSM & Secrets Manager**: Implement `Limit`/`Marker` pagination in `KMS.ListKeys`, emit empty `"Grants": []` in `ListGrants`, support `GrantToken` in `RetireGrant`, wrap NIST EC keys in RFC 5480 DER SPKI in `GetPublicKey`, decrypt `SecureString` in `SSM.GetParametersByPath`/`GetParameterHistory` and `SecretsManager.BatchGetSecretValue`, fix `SecretsManager.PutSecretValue` `ClientRequestToken` idempotency against unsealed plaintext, eliminate concurrent `SSM.PutParameter` version-1 TOCTOU races via `DashMap::entry()`, and include SSM in admin reset & hot snapshots.
+- **CloudWatch, Kinesis & API Gateway v2**: Fire SNS actions from `CloudWatch.SetAlarmState`, always emit `"Records": []` in `Kinesis.GetRecords`, and propagate query strings, `Set-Cookie` headers, and origin-checked CORS headers in API Gateway v2.
+
 ## [0.13.0](https://github.com/tyrchen/rustack/compare/v0.12.2...v0.13.0) - 2026-12-24
 
 ### Features

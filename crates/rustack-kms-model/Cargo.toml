@@ -1,7 +1,7 @@
 [package]
 name = "rustack-kms-model"
 description = "KMS model types for Rustack (auto-generated from Smithy)"
-version = "0.10.0"
+version = "0.10.1"
 edition.workspace = true
 license-file.workspace = true
 authors.workspace = true
