@@ -78,6 +78,27 @@ pub enum FaultAction {
         /// Milliseconds to stall before terminating the stream.
         duration_ms: u64,
     },
+    /// Layer-4 transport fault: abruptly drop TCP connection immediately after accept
+    /// before HTTP/TLS handshake completes.
+    AcceptReset,
+    /// Mid-request upload fault: reject request before invoking the backend service.
+    RequestBodyReset,
+    /// Async Event-Mesh chaos: deliver `copies` duplicate SQS messages (tests idempotency).
+    #[serde(rename_all = "camelCase")]
+    SqsDuplicate {
+        /// Total copies to deliver (default `2`).
+        copies: u8,
+    },
+    /// Async Event-Mesh chaos: silently drop an EventBridge target delivery.
+    EventBridgeDrop,
+    /// Async Lambda chaos: inject simulated cold-start initialization latency.
+    #[serde(rename_all = "camelCase")]
+    LambdaColdStart {
+        /// Cold-start latency in milliseconds.
+        delay_ms: u64,
+    },
+    /// Async Lambda chaos: reject invocation with `429 TooManyRequestsException`.
+    LambdaThrottle429,
 }
 
 /// Request payload for `POST /_rustack/faults`.

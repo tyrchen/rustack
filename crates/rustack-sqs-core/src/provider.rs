@@ -55,9 +55,32 @@ mod redrive_tests;
 pub struct RustackSqs {
     /// Queue registry: queue_name -> QueueHandle.
     queues: Arc<DashMap<String, Arc<QueueHandle>>>,
+    /// Mirrored SQS resource policies (`queue_name -> Policy JSON`) for lock-free
+    /// synchronous IAM resource-policy resolution.
+    queue_policies: Arc<DashMap<String, String>>,
     /// Configuration.
     config: Arc<SqsConfig>,
     quiescing: AtomicBool,
+}
+
+/// Summary entry for the Data Browser (`GET /_rustack/browse/sqs`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqsQueueBrowseEntry {
+    /// Queue name.
+    pub name: String,
+    /// Queue URL.
+    pub url: String,
+    /// Queue ARN.
+    pub arn: String,
+    /// Whether this is a FIFO queue.
+    pub is_fifo: bool,
+    /// Approximate visible messages.
+    pub approximate_messages: u64,
+    /// Approximate in-flight messages.
+    pub approximate_not_visible: u64,
+    /// Approximate delayed messages.
+    pub approximate_delayed: u64,
 }
 
 /// Serializable SQS provider snapshot.
@@ -86,9 +109,49 @@ impl RustackSqs {
     pub fn new(config: SqsConfig) -> Self {
         Self {
             queues: Arc::new(DashMap::new()),
+            queue_policies: Arc::new(DashMap::new()),
             config: Arc::new(config),
             quiescing: AtomicBool::new(false),
         }
+    }
+
+    /// Synchronously look up the raw JSON `Policy` attribute for a queue by name
+    /// (used by live IAM resource-policy evaluation).
+    #[must_use]
+    pub fn queue_policy(&self, queue_name: &str) -> Option<String> {
+        self.queue_policies
+            .get(queue_name)
+            .map(|entry| entry.value().clone())
+    }
+
+    /// Return live summaries (name, ARN, URL, depth counters) for all queues.
+    pub async fn browse_queues(&self) -> Vec<SqsQueueBrowseEntry> {
+        let handles: Vec<Arc<QueueHandle>> =
+            self.queues.iter().map(|e| Arc::clone(e.value())).collect();
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let attrs = handle
+                .get_attributes(vec!["All".to_owned()])
+                .await
+                .unwrap_or_default();
+            let parse_u64 = |k: &str| {
+                attrs
+                    .get(k)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            out.push(SqsQueueBrowseEntry {
+                name: handle.metadata.name.clone(),
+                url: handle.metadata.url.clone(),
+                arn: handle.metadata.arn.clone(),
+                is_fifo: handle.metadata.is_fifo,
+                approximate_messages: parse_u64("ApproximateNumberOfMessages"),
+                approximate_not_visible: parse_u64("ApproximateNumberOfMessagesNotVisible"),
+                approximate_delayed: parse_u64("ApproximateNumberOfMessagesDelayed"),
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
 
     /// Whether the provider and every currently registered queue actor are healthy.
@@ -323,6 +386,7 @@ impl RustackSqs {
         let (sender, receiver) = mpsc::channel(256);
         let now = now_epoch_seconds();
 
+        let initial_policy = attributes.policy.clone();
         let actor = QueueActor::new(
             queue_name.clone(),
             arn.clone(),
@@ -357,6 +421,9 @@ impl RustackSqs {
             shutdown: Arc::new(AtomicBool::new(false)),
         });
 
+        if let Some(policy) = initial_policy {
+            self.queue_policies.insert(queue_name.clone(), policy);
+        }
         self.queues.insert(queue_name.clone(), handle);
         tracing::info!(queue = %queue_name, "created SQS queue");
 
@@ -371,6 +438,7 @@ impl RustackSqs {
         input: DeleteQueueInput,
     ) -> Result<DeleteQueueOutput, SqsError> {
         let name = Self::resolve_queue_name(&input.queue_url)?;
+        self.queue_policies.remove(&name);
         if let Some((_, handle)) = self.queues.remove(&name) {
             handle.shutdown().await;
             tracing::info!(queue = %name, "deleted SQS queue");
@@ -460,8 +528,17 @@ impl RustackSqs {
         &self,
         input: SetQueueAttributesInput,
     ) -> Result<SetQueueAttributesOutput, SqsError> {
+        let name = Self::resolve_queue_name(&input.queue_url)?;
+        let policy_update = input.attributes.get("Policy").cloned();
         let handle = self.get_queue(&input.queue_url)?;
         handle.set_attributes(input.attributes).await?;
+        if let Some(policy) = policy_update {
+            if policy.trim().is_empty() {
+                self.queue_policies.remove(&name);
+            } else {
+                self.queue_policies.insert(name, policy);
+            }
+        }
         Ok(SetQueueAttributesOutput {})
     }
 

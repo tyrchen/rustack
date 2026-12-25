@@ -342,6 +342,7 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
             let mut endpoint = "http://127.0.0.1:4566".to_owned();
             let mut concurrency = 16usize;
             let mut duration_secs = 10u64;
+            let mut target_rps = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -361,6 +362,10 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                         duration_secs = rest[i + 1].parse().unwrap_or(10);
                         i += 2;
                     }
+                    "--rate" if i + 1 < rest.len() => {
+                        target_rps = rest[i + 1].parse::<u64>().ok().filter(|&r| r > 0);
+                        i += 2;
+                    }
                     other => return Some(CliAction::UnknownFlag(other.to_owned())),
                 }
             }
@@ -369,24 +374,28 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                 endpoint,
                 concurrency,
                 duration_secs,
+                target_rps,
             }))
         }
         "chaos" => {
             if rest.first().map(String::as_str) != Some("run") {
                 return Some(CliAction::UnknownFlag(
-                    "chaos requires `run <scenario.yaml>`".to_owned(),
+                    "chaos requires `run <scenario.yaml>` or `run --preset <name>`".to_owned(),
                 ));
             }
-            let Some(scenario) = rest.get(1) else {
-                return Some(CliAction::MissingFlagValue(
-                    "chaos run <scenario.yaml>".to_owned(),
-                ));
-            };
+            let mut scenario_path = None;
+            let mut preset = None;
             let mut endpoint = "http://127.0.0.1:4566".to_owned();
             let mut admin_token = None;
-            let mut i = 2;
+            let mut junit_path = None;
+            let mut markdown_path = None;
+            let mut i = 1;
             while i < rest.len() {
                 match rest[i].as_str() {
+                    "--preset" if i + 1 < rest.len() => {
+                        preset = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
                     "--endpoint" if i + 1 < rest.len() => {
                         endpoint.clone_from(&rest[i + 1]);
                         i += 2;
@@ -395,13 +404,54 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                         admin_token = Some(rest[i + 1].clone());
                         i += 2;
                     }
+                    "--junit" if i + 1 < rest.len() => {
+                        junit_path = Some(std::path::PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    "--markdown" if i + 1 < rest.len() => {
+                        markdown_path = Some(std::path::PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    other if !other.starts_with('-') && scenario_path.is_none() => {
+                        scenario_path = Some(std::path::PathBuf::from(other));
+                        i += 1;
+                    }
                     other => return Some(CliAction::UnknownFlag(other.to_owned())),
                 }
             }
+            if scenario_path.is_none() && preset.is_none() {
+                return Some(CliAction::MissingFlagValue(
+                    "chaos run requires <scenario.yaml> or --preset <name>".to_owned(),
+                ));
+            }
             Some(CliAction::Subcommand(cli_tools::Subcommand::ChaosRun {
-                scenario_path: std::path::PathBuf::from(scenario),
+                scenario_path,
+                preset,
                 endpoint,
                 admin_token,
+                junit_path,
+                markdown_path,
+            }))
+        }
+        "tls" => {
+            if rest.first().map(String::as_str) != Some("trust") {
+                return Some(CliAction::UnknownFlag(
+                    "tls requires `trust [--dir <path>]`".to_owned(),
+                ));
+            }
+            let mut dir = std::path::PathBuf::from(".rustack/tls");
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--dir" if i + 1 < rest.len() => {
+                        dir = std::path::PathBuf::from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    other => return Some(CliAction::UnknownFlag(other.to_owned())),
+                }
+            }
+            Some(CliAction::Subcommand(cli_tools::Subcommand::TlsTrust {
+                dir,
             }))
         }
         "replay" => {
@@ -436,6 +486,7 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn next_flag_value(
     flag: &str,
     inline: Option<&str>,
@@ -977,6 +1028,23 @@ async fn serve(
             }
             result = listener.accept() => {
                 let (stream, peer_addr) = result.context("accept gateway connection")?;
+                // L4 AcceptReset chaos (never applies to --admin-listen).
+                if service.faults().has_active_rules()
+                    && matches!(
+                        service.faults().evaluate_gateway(&rustack_core::faults::FaultContext {
+                            service: "tcp",
+                            operation: Some("Accept"),
+                            resource: None,
+                            key: None,
+                            region: None,
+                            az: None,
+                        }),
+                        Some(rustack_core::faults::FaultAction::AcceptReset)
+                    )
+                {
+                    drop(stream);
+                    continue;
+                }
                 let (permit, svc) = if let Ok(permit) = Arc::clone(&connections).try_acquire_owned() {
                     (permit, service.clone())
                 } else if let Ok(permit) = Arc::clone(&diagnostics).try_acquire_owned() {
@@ -1032,6 +1100,79 @@ async fn serve(
         }
     }
     Ok((deadline, drained))
+}
+
+/// Spawn a non-blocking background worker that batches spans from `TraceStore`
+/// and POSTs OTLP/HTTP JSON payloads to `RUSTACK_OTLP_ENDPOINT`.
+fn spawn_otlp_pusher(
+    endpoint: String,
+    mut rx: tokio::sync::mpsc::Receiver<rustack_core::trace_ctx::TraceSpan>,
+) {
+    tokio::spawn(async move {
+        let stripped = endpoint
+            .strip_prefix("http://")
+            .unwrap_or(endpoint.as_str());
+        let (host_port, raw_path) = match stripped.split_once('/') {
+            Some((hp, p)) => (hp.to_owned(), format!("/{p}")),
+            None => (stripped.to_owned(), "/v1/traces".to_owned()),
+        };
+        let path = if raw_path == "/" {
+            "/v1/traces".to_owned()
+        } else {
+            raw_path
+        };
+        let mut batch = Vec::with_capacity(64);
+        let mut flush = tokio::time::interval(Duration::from_millis(500));
+        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                maybe = rx.recv() => {
+                    let Some(span) = maybe else {
+                        if !batch.is_empty() {
+                            push_otlp_batch(&host_port, &path, &batch).await;
+                        }
+                        break;
+                    };
+                    batch.push(span);
+                    if batch.len() >= 64 {
+                        push_otlp_batch(&host_port, &path, &batch).await;
+                        batch.clear();
+                    }
+                }
+                _ = flush.tick(), if !batch.is_empty() => {
+                    push_otlp_batch(&host_port, &path, &batch).await;
+                    batch.clear();
+                }
+            }
+        }
+    });
+}
+
+async fn push_otlp_batch(
+    host_port: &str,
+    path: &str,
+    batch: &[rustack_core::trace_ctx::TraceSpan],
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let payload = rustack_core::trace_ctx::spans_to_otlp_json(batch);
+    let Ok(body) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let req_bytes = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: \
+         application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        if let Ok(mut stream) = tokio::net::TcpStream::connect(host_port).await {
+            let _ = stream.write_all(req_bytes.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let mut drain = [0u8; 256];
+            let _ = stream.read(&mut drain).await;
+        }
+    })
+    .await;
 }
 
 /// Check whether a service name was compiled into this binary.
@@ -1518,7 +1659,9 @@ fn build_services_with_runtime(
         );
         let delivery: Arc<dyn rustack_events_core::delivery::TargetDelivery> =
             if let Some(ref sqs) = sqs_provider_arc {
-                let local = Arc::new(LocalTargetDelivery::new(Arc::clone(sqs)));
+                let local = Arc::new(
+                    LocalTargetDelivery::new(Arc::clone(sqs)).with_faults(Arc::clone(faults)),
+                );
                 events_delivery_handle = Some(Arc::clone(&local));
                 local
             } else {
@@ -1632,6 +1775,7 @@ fn build_services_with_runtime(
             events: workers.events.clone(),
             #[cfg(feature = "lambda")]
             lambda: std::sync::OnceLock::new(),
+            faults: Some(Arc::clone(faults)),
         }))
     } else {
         None
@@ -1704,6 +1848,7 @@ fn build_services_with_runtime(
         providers.register_lambda(Arc::clone(&lambda_provider));
         workers.esm_supervisor = crate::esm_supervisor::EsmSupervisorHandle::start(
             Arc::clone(&lambda_provider),
+            Arc::clone(faults),
             #[cfg(feature = "sqs")]
             sqs_provider_arc.clone(),
             #[cfg(feature = "dynamodbstreams")]
@@ -2195,7 +2340,17 @@ async fn run() -> Result<()> {
         sts: workers.sts.clone(),
         #[cfg(feature = "s3")]
         s3: workers.s3.clone(),
+        #[cfg(feature = "sqs")]
+        sqs: workers.sqs.clone(),
     }));
+    if let Ok(otlp_url) = std::env::var("RUSTACK_OTLP_ENDPOINT")
+        && !otlp_url.trim().is_empty()
+    {
+        let (tx, rx) = tokio::sync::mpsc::channel(4096);
+        traces.set_otlp_sender(tx);
+        spawn_otlp_pusher(otlp_url, rx);
+    }
+
     let non_loopback = !addr.ip().is_loopback();
     let control = Arc::new(ControlPlane {
         faults: Arc::clone(&faults),

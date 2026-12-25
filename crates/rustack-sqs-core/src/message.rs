@@ -105,12 +105,9 @@ pub fn md5_of_message_attributes(attrs: &HashMap<String, MessageAttributeValue>)
 #[must_use]
 pub fn generate_receipt_handle(message_id: &str) -> String {
     use base64::Engine;
-    let nonce = uuid::Uuid::new_v4();
-    let epoch_nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let raw = format!("{message_id}:{epoch_nanos}:{nonce}");
+    let nonce = rustack_core::rng::global().next_uuid_v4();
+    let epoch_ms = now_epoch_millis();
+    let raw = format!("{message_id}:{epoch_ms}:{nonce}");
     base64::engine::general_purpose::STANDARD.encode(raw)
 }
 

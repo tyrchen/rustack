@@ -186,6 +186,8 @@ impl ControlPlane {
             || path == "/_rustack/finops/reset"
             || path == "/_rustack/finops/baseline"
             || path == "/_rustack/finops/diff"
+            || path == "/_rustack/finops/what-if"
+            || path.starts_with("/_rustack/browse/")
             || path.starts_with("/_rustack/iam/")
             || path == "/_rustack/faults"
             || path.starts_with("/_rustack/faults/")
@@ -259,6 +261,9 @@ impl ControlPlane {
         }
         if path.starts_with("/_rustack/finops/") {
             return self.handle_finops(req).await;
+        }
+        if path.starts_with("/_rustack/browse/") {
+            return self.handle_browse(&req).await;
         }
         if path.starts_with("/_rustack/iam/") {
             return self.handle_iam(req).await;
@@ -367,9 +372,15 @@ impl ControlPlane {
                 return *resp;
             }
             let removed = self.namespaces.remove(ns);
+            let (deleted_tables, deleted_buckets) = self.workers.cleanup_namespace(ns);
             return json_response(
                 StatusCode::OK,
-                &serde_json::json!({ "namespace": ns, "removed": removed }),
+                &serde_json::json!({
+                    "namespace": ns,
+                    "removed": removed,
+                    "deletedTables": deleted_tables,
+                    "deletedBuckets": deleted_buckets,
+                }),
             );
         }
         method_not_allowed("GET, DELETE", "namespaces supports GET and DELETE")
@@ -786,6 +797,18 @@ impl ControlPlane {
             );
             return json_response(StatusCode::OK, &report);
         }
+        if path == "/_rustack/finops/what-if" && method == Method::GET {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            let (ddb_bytes, s3_bytes) = self.workers.storage_footprint_bytes();
+            let report = self.finops.what_if_report(
+                rustack_core::clock::global().now_millis(),
+                ddb_bytes,
+                s3_bytes,
+            );
+            return json_response(StatusCode::OK, &report);
+        }
         if path == "/_rustack/finops/diff" && method == Method::GET {
             if let Err(resp) = self.security.authorize_read(&req) {
                 return *resp;
@@ -827,6 +850,66 @@ impl ControlPlane {
             return json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" }));
         }
         method_not_allowed("GET, POST", "invalid finops method")
+    }
+
+    async fn handle_browse(&self, req: &http::Request<Incoming>) -> Response<GatewayBody> {
+        if *req.method() != Method::GET {
+            return method_not_allowed("GET", "data browser endpoints require GET");
+        }
+        if let Err(resp) = self.security.authorize_read(req) {
+            return *resp;
+        }
+        let path = req.uri().path();
+        let params: Vec<(String, String)> = req
+            .uri()
+            .query()
+            .map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect())
+            .unwrap_or_default();
+        let find = |k: &str| {
+            params
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        let limit = find("limit").and_then(|v| v.parse().ok()).unwrap_or(50);
+
+        if path == "/_rustack/browse/dynamodb" {
+            return json_response(StatusCode::OK, &self.workers.browse_dynamodb_tables());
+        }
+        if let Some(table) = path.strip_prefix("/_rustack/browse/dynamodb/")
+            && !table.is_empty()
+        {
+            return match self.workers.browse_dynamodb_table(table, limit) {
+                Some(data) => json_response(StatusCode::OK, &data),
+                None => json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": format!("table '{table}' not found") }),
+                ),
+            };
+        }
+        if path == "/_rustack/browse/s3" {
+            return json_response(StatusCode::OK, &self.workers.browse_s3_buckets());
+        }
+        if let Some(bucket) = path.strip_prefix("/_rustack/browse/s3/")
+            && !bucket.is_empty()
+        {
+            let prefix = find("prefix").unwrap_or("");
+            return match self.workers.browse_s3_bucket(bucket, prefix, limit) {
+                Some(data) => json_response(StatusCode::OK, &data),
+                None => json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": format!("bucket '{bucket}' not found") }),
+                ),
+            };
+        }
+        if path == "/_rustack/browse/sqs" {
+            let data = self.workers.browse_sqs_queues().await;
+            return json_response(StatusCode::OK, &data);
+        }
+        json_response(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({ "error": "unknown browse resource; use dynamodb, s3, or sqs" }),
+        )
     }
 
     async fn handle_iam(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
@@ -976,8 +1059,28 @@ impl ControlPlane {
         let path = req.uri().path().to_owned();
         let method = req.method().clone();
         if path == "/_rustack/snapshots/hot" && method == Method::GET {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
             let list = self.workers.list_hot_snapshots().await;
             return json_response(StatusCode::OK, &serde_json::json!({ "snapshots": list }));
+        }
+        if let Some(rest) = path.strip_prefix("/_rustack/snapshots/hot/")
+            && method == Method::GET
+            && let Some((from, to)) = rest.split_once("/diff/")
+            && is_valid_snapshot_name(from)
+            && is_valid_snapshot_name(to)
+        {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            return match self.workers.diff_hot_snapshots(from, to).await {
+                Some(diff) => json_response(StatusCode::OK, &diff),
+                None => json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": "one or both hot snapshots not found" }),
+                ),
+            };
         }
         if let Err(resp) = self.security.authorize(&req) {
             return *resp;

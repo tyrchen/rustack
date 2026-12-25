@@ -4,9 +4,11 @@
 //! engineering workbench featuring:
 //! - Live Benchmark Validity Guard banner (Tokio stall, FDs, memory governor)
 //! - Inline SVG real-time time-series sparklines (QPS, P99 latency, throttles)
-//! - Interactive Chaos Rule & Gray-Failure Authoring form
+//! - Interactive Chaos & Async-Mesh Fault Authoring form
 //! - Virtual Clock time-travel, AWS Physics & Hot Partitions panel
-//! - FinOps USD Cost Attribution + CI Cost Baseline/Diff Gate
+//! - Hot Snapshot Manager + Live State Diff Viewer (`/{a}/diff/{b}`)
+//! - Interactive Data Browser (DynamoDB tables/items, S3 buckets/objects, SQS queues)
+//! - FinOps USD Attribution + What-If AWS Bill Optimizer
 //! - IAM Audit + Least-Privilege Policy Copy + Distributed Trace & Namespace browser
 //! - Well-Architected Diagnostic Report + One-click `.rustack-repro` Export
 
@@ -16,7 +18,7 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Rustack v2.0 Digital Twin &amp; Chaos Workbench</title>
+<title>Rustack v3.0 Digital Twin, Data Browser &amp; Chaos Workbench</title>
 <style>
   :root {
     --bg: #090d12; --panel: #111722; --panel-2: #161f2e; --border: #233044;
@@ -60,9 +62,10 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
   }
   button { cursor: pointer; }
   button:hover { border-color: var(--accent); }
+  button.active { border-color: var(--accent); color: var(--accent); }
   pre {
     margin: 0; padding: 9px; background: #070a0f; border: 1px solid #182230; border-radius: 6px;
-    overflow: auto; max-height: 210px; font: 11.5px/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: #cbd5e1;
+    overflow: auto; max-height: 220px; font: 11.5px/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: #cbd5e1;
   }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border); }
@@ -75,7 +78,7 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
 <body>
 <header>
   <div>
-    <h1>Rustack v2.0 Digital Twin &amp; Chaos Workbench <span id="ver" class="pill">loading...</span></h1>
+    <h1>Rustack v3.0 Digital Twin, Data Browser &amp; Chaos Workbench <span id="ver" class="pill">loading...</span></h1>
   </div>
   <div class="row" style="margin:0">
     <input id="token" type="password" placeholder="Admin / Read-Only Token" style="width:170px"/>
@@ -116,25 +119,36 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
   </section>
 
   <section class="card">
-    <h2>Interactive Chaos &amp; Gray-Failure Injector <button onclick="del('/_rustack/faults')">Clear Faults</button></h2>
+    <h2>Interactive Chaos, L4 &amp; Async-Mesh Injector <button onclick="del('/_rustack/faults')">Clear Faults</button></h2>
     <div class="row">
-      <select id="f-svc"><option value="dynamodb">dynamodb</option><option value="s3">s3</option><option value="*">* (all)</option></select>
-      <input id="f-op" placeholder="Operation (e.g. GetObject)" style="width:140px"/>
-      <input id="f-res" placeholder="Table / Bucket" style="width:110px"/>
-      <input id="f-az" placeholder="AZ (optional)" style="width:90px"/>
+      <select id="f-svc">
+        <option value="dynamodb">dynamodb</option><option value="s3">s3</option>
+        <option value="sqs">sqs</option><option value="events">events</option>
+        <option value="lambda">lambda</option><option value="tcp">tcp (L4)</option>
+        <option value="*">* (all)</option>
+      </select>
+      <input id="f-op" placeholder="Operation (e.g. GetObject)" style="width:130px"/>
+      <input id="f-res" placeholder="Table / Bucket / ARN" style="width:120px"/>
+      <input id="f-az" placeholder="AZ (optional)" style="width:85px"/>
     </div>
     <div class="row">
       <select id="f-type">
         <option value="error">Error (503/400)</option>
         <option value="delay">Delay (ms)</option>
         <option value="tcpReset">TCP Reset</option>
+        <option value="requestBodyReset">RequestBodyReset</option>
+        <option value="acceptReset">AcceptReset (L4)</option>
         <option value="blackhole">Blackhole (ms)</option>
         <option value="truncateBody">TruncateBody (bytes)</option>
         <option value="corruptBody">CorruptBody (offset)</option>
         <option value="partialBatch">PartialBatch (count)</option>
+        <option value="sqsDuplicate">SqsDuplicate (copies)</option>
+        <option value="eventBridgeDrop">EventBridgeDrop</option>
+        <option value="lambdaColdStart">LambdaColdStart (ms)</option>
+        <option value="lambdaThrottle429">LambdaThrottle429</option>
       </select>
-      <input id="f-val" value="250" style="width:80px"/>
-      <input id="f-prob" value="1.0" placeholder="Prob" style="width:55px"/>
+      <input id="f-val" value="250" style="width:70px"/>
+      <input id="f-prob" value="1.0" placeholder="Prob" style="width:50px"/>
       <button onclick="addChaosRule()">Inject Rule</button>
     </div>
     <pre id="faults">Loading...</pre>
@@ -152,7 +166,7 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
   </section>
 
   <section class="card">
-    <h2>Virtual Clock &amp; Hot Snapshots <span id="clock-status" class="pill">live</span></h2>
+    <h2>Virtual Clock, Hot Snapshots &amp; State Diff <span id="clock-status" class="pill">live</span></h2>
     <div class="row">
       <button onclick="post('/_rustack/clock/advance', {seconds: 3600})">+1h</button>
       <button onclick="post('/_rustack/clock/advance', {seconds: 86400, reapTtl: true})">+24h + TTL</button>
@@ -161,15 +175,17 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
       <button onclick="post('/_rustack/clock/reset', {})">Reset</button>
     </div>
     <div class="row">
-      <input id="snap-name" value="baseline" style="width:110px"/>
-      <button onclick="snapAction('take')">Take Hot Snapshot</button>
+      <input id="snap-name" value="baseline" style="width:95px"/>
+      <button onclick="snapAction('take')">Take</button>
       <button onclick="snapAction('restore')">Restore</button>
+      <input id="snap-to" value="after" style="width:85px"/>
+      <button onclick="diffSnapshots()">Diff A -&gt; B</button>
     </div>
     <pre id="clock">Loading...</pre>
   </section>
 
   <section class="card">
-    <h2>FinOps USD Attribution &amp; CI Cost Gate</h2>
+    <h2>FinOps USD Attribution &amp; What-If AWS Bill Optimizer</h2>
     <div class="row">
       <button onclick="post('/_rustack/finops/baseline', {label: 'ui-baseline'})">Save Baseline</button>
       <button onclick="post('/_rustack/finops/reset', {})">Reset FinOps</button>
@@ -189,7 +205,20 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
   </section>
 
   <section class="card" style="grid-column: 1 / -1">
-    <h2>Distributed Traces (W3C / X-Ray) &amp; Namespaces
+    <h2>Interactive Data Browser (DynamoDB / S3 / SQS)
+      <span>
+        <button id="tab-ddb" class="active" onclick="setBrowseTab('dynamodb')">DynamoDB</button>
+        <button id="tab-s3" onclick="setBrowseTab('s3')">S3</button>
+        <button id="tab-sqs" onclick="setBrowseTab('sqs')">SQS</button>
+        <input id="browse-target" placeholder="Table or Bucket name (optional)" style="width:190px"/>
+        <button onclick="refreshBrowse()">Inspect</button>
+      </span>
+    </h2>
+    <pre id="browse-out">Loading...</pre>
+  </section>
+
+  <section class="card" style="grid-column: 1 / -1">
+    <h2>Distributed Traces (W3C / X-Ray) &amp; Isolated Namespaces
       <span>
         <button onclick="post('/_rustack/recorder', {enabled: true})">Enable Recorder</button>
         <button onclick="post('/_rustack/recorder', {enabled: false})">Pause Recorder</button>
@@ -202,7 +231,7 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
 
 <script>
 const qpsHist = [];
-let lastReqs = null, lastTs = null, lastIam = null;
+let lastReqs = null, lastTs = null, lastIam = null, browseTab = 'dynamodb', lastDiff = null;
 function headers() {
   const h = {'Content-Type': 'application/json'};
   const t = document.getElementById('token').value.trim();
@@ -230,6 +259,27 @@ async function snapAction(act) {
   const name = encodeURIComponent(document.getElementById('snap-name').value || 'baseline');
   await post(`/_rustack/snapshots/hot/${name}/${act}`, {});
 }
+async function diffSnapshots() {
+  const a = encodeURIComponent(document.getElementById('snap-name').value || 'baseline');
+  const b = encodeURIComponent(document.getElementById('snap-to').value || 'after');
+  lastDiff = await getJson(`/_rustack/snapshots/hot/${a}/diff/${b}`);
+  await refreshAll();
+}
+function setBrowseTab(tab) {
+  browseTab = tab;
+  ['dynamodb', 's3', 'sqs'].forEach(t => {
+    const id = t === 'dynamodb' ? 'tab-ddb' : (t === 's3' ? 'tab-s3' : 'tab-sqs');
+    document.getElementById(id).className = (t === tab) ? 'active' : '';
+  });
+  refreshBrowse();
+}
+async function refreshBrowse() {
+  const target = document.getElementById('browse-target').value.trim();
+  let path = `/_rustack/browse/${browseTab}`;
+  if (target && browseTab !== 'sqs') path += `/${encodeURIComponent(target)}`;
+  const data = await getJson(path);
+  document.getElementById('browse-out').textContent = JSON.stringify(data, null, 2);
+}
 async function addChaosRule() {
   const svc = document.getElementById('f-svc').value;
   const op = document.getElementById('f-op').value.trim() || null;
@@ -245,6 +295,8 @@ async function addChaosRule() {
   else if (typ === 'truncateBody') action = {type: 'truncateBody', afterBytes: num};
   else if (typ === 'corruptBody') action = {type: 'corruptBody', offset: num};
   else if (typ === 'partialBatch') action = {type: 'partialBatch', unprocessedCount: num};
+  else if (typ === 'sqsDuplicate') action = {type: 'sqsDuplicate', copies: Math.max(2, num)};
+  else if (typ === 'lambdaColdStart') action = {type: 'lambdaColdStart', delayMs: num};
   await post('/_rustack/faults', {service: svc, operation: op, resource: res, az: az, probability: prob, action});
 }
 async function exportRepro() {
@@ -272,18 +324,20 @@ function renderSpark(values) {
   svg.innerHTML = `<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${pts}" />`;
 }
 async function refreshAll() {
-  const [health, guard, metrics, clock, physics, finops, iam, faults, wa, traces, ns] = await Promise.all([
+  const [health, guard, metrics, clock, physics, finops, whatIf, iam, faults, wa, traces, ns, snaps] = await Promise.all([
     getJson('/_health/ready'),
     getJson('/_rustack/health/guard'),
     getJson('/_rustack/metrics/json'),
     getJson('/_rustack/clock'),
     getJson('/_rustack/physics'),
     getJson('/_rustack/finops/report'),
+    getJson('/_rustack/finops/what-if'),
     getJson('/_rustack/iam/audit'),
     getJson('/_rustack/faults'),
     getJson('/_rustack/report/well-architected'),
     getJson('/_rustack/traces?limit=25'),
     getJson('/_rustack/namespaces'),
+    getJson('/_rustack/snapshots/hot'),
   ]);
   lastIam = iam;
   document.getElementById('ver').textContent = health.version ? `v${health.version}` : 'offline';
@@ -316,14 +370,16 @@ async function refreshAll() {
 
   document.getElementById('clock-status').textContent = clock.frozen ? 'frozen' : (clock.offsetMs ? `+${clock.offsetMs}ms` : 'live');
   document.getElementById('phys-pill').textContent = physics.config ? physics.config.profile : 'instant';
-  document.getElementById('clock').textContent = JSON.stringify(clock, null, 2);
+  document.getElementById('clock').textContent = JSON.stringify({
+    clock, snapshots: snaps.snapshots || [], lastDiff,
+  }, null, 2);
   document.getElementById('physics').textContent = JSON.stringify({
     active: physics.active, throttledTotal: physics.throttledTotal, staleReadsTotal: physics.staleReadsTotal,
     topHotPartitions: physics.topHotPartitions || [],
   }, null, 2);
   document.getElementById('finops').textContent = JSON.stringify({
     projectedMonthlyUsd: finops.projectedMonthlyUsd, monthlyStorageUsd: finops.monthlyStorageUsd,
-    finopsDiff: wa.finopsDiff || null, topHotspots: finops.topHotspots || [],
+    finopsDiff: wa.finopsDiff || null, whatIfScenarios: whatIf.scenarios || [],
   }, null, 2);
   document.getElementById('faults').textContent = JSON.stringify(faults, null, 2);
   document.getElementById('wa-report').textContent = JSON.stringify({
@@ -337,6 +393,7 @@ async function refreshAll() {
   tbody.innerHTML = (metrics.operations || []).map(o =>
     `<tr><td>${o.service}</td><td>${o.operation}</td><td class="num">${o.total}</td><td class="num">${o.p50Us}</td><td class="num">${o.p99Us}</td><td class="num">${o.throttled}</td></tr>`
   ).join('');
+  await refreshBrowse();
 }
 refreshAll();
 setInterval(refreshAll, 2000);

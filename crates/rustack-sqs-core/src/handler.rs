@@ -41,7 +41,7 @@ async fn dispatch(
     op: SqsOperation,
     body: &[u8],
 ) -> Result<http::Response<SqsResponseBody>, SqsError> {
-    let request_id = uuid::Uuid::new_v4().to_string();
+    let request_id = rustack_core::rng::global().next_uuid_v4();
 
     match op {
         SqsOperation::CreateQueue => {

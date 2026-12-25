@@ -121,6 +121,40 @@ pub(crate) struct HotSnapshotInfo {
     pub(crate) created_at_ms: i64,
 }
 
+/// Per-table DynamoDB diff between two hot snapshots.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DdbTableDiff {
+    pub(crate) table: String,
+    pub(crate) added_items: usize,
+    pub(crate) removed_items: usize,
+    pub(crate) modified_items: usize,
+}
+
+/// Per-bucket S3 diff between two hot snapshots.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct S3BucketDiff {
+    pub(crate) bucket: String,
+    pub(crate) added_keys: Vec<String>,
+    pub(crate) removed_keys: Vec<String>,
+    pub(crate) modified_keys: Vec<String>,
+}
+
+/// Structured state diff between two named hot snapshots (`from` -> `to`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HotSnapshotDiff {
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) dynamodb_added_tables: Vec<String>,
+    pub(crate) dynamodb_removed_tables: Vec<String>,
+    pub(crate) dynamodb_table_diffs: Vec<DdbTableDiff>,
+    pub(crate) s3_added_buckets: Vec<String>,
+    pub(crate) s3_removed_buckets: Vec<String>,
+    pub(crate) s3_bucket_diffs: Vec<S3BucketDiff>,
+}
+
 /// Handles retained until quiescence, snapshot publication, and final shutdown.
 #[derive(Default)]
 pub(crate) struct RuntimeWorkers {
@@ -439,6 +473,299 @@ impl RuntimeWorkers {
     /// Delete a stored hot snapshot by name.
     pub(crate) async fn delete_hot_snapshot(&self, name: &str) -> bool {
         self.hot_snapshots.lock().await.remove(name).is_some()
+    }
+
+    /// Compute a structured state diff between two named hot snapshots (`from` -> `to`).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn diff_hot_snapshots(&self, from: &str, to: &str) -> Option<HotSnapshotDiff> {
+        let guard = self.hot_snapshots.lock().await;
+        let a = guard.get(from)?;
+        let b = guard.get(to)?;
+
+        let mut ddb_added = Vec::new();
+        let mut ddb_removed = Vec::new();
+        let mut ddb_diffs = Vec::new();
+
+        #[cfg(feature = "dynamodb")]
+        if let (Some(da), Some(db)) = (&a.dynamodb, &b.dynamodb) {
+            let map_a: BTreeMap<&str, &rustack_dynamodb_core::snapshot::DynamoDBTableSnapshot> =
+                da.tables.iter().map(|t| (t.name.as_str(), t)).collect();
+            let map_b: BTreeMap<&str, &rustack_dynamodb_core::snapshot::DynamoDBTableSnapshot> =
+                db.tables.iter().map(|t| (t.name.as_str(), t)).collect();
+
+            for name in map_b.keys() {
+                if !map_a.contains_key(name) {
+                    ddb_added.push((*name).to_owned());
+                }
+            }
+            for name in map_a.keys() {
+                if !map_b.contains_key(name) {
+                    ddb_removed.push((*name).to_owned());
+                }
+            }
+            for (name, ta) in &map_a {
+                let Some(tb) = map_b.get(name) else {
+                    continue;
+                };
+                let index_items =
+                    |tbl: &rustack_dynamodb_core::snapshot::DynamoDBTableSnapshot| -> BTreeMap<String, String> {
+                        let mut m = BTreeMap::new();
+                        for item in &tbl.items {
+                            let pk_part = item
+                                .get(&tbl.key_schema.partition_key.name)
+                                .and_then(|v| serde_json::to_string(v).ok())
+                                .unwrap_or_default();
+                            let sk_part = tbl
+                                .key_schema
+                                .sort_key
+                                .as_ref()
+                                .and_then(|k| item.get(&k.name))
+                                .and_then(|v| serde_json::to_string(v).ok())
+                                .unwrap_or_default();
+                            let key = format!("{pk_part}|{sk_part}");
+                            // Canonicalize via BTreeMap for deterministic item comparison.
+                            let sorted: BTreeMap<_, _> = item.iter().collect();
+                            let val = serde_json::to_string(&sorted).unwrap_or_default();
+                            m.insert(key, val);
+                        }
+                        m
+                    };
+                let ia = index_items(ta);
+                let ib = index_items(tb);
+                let added_items = ib.keys().filter(|k| !ia.contains_key(*k)).count();
+                let removed_items = ia.keys().filter(|k| !ib.contains_key(*k)).count();
+                let modified_items = ia
+                    .iter()
+                    .filter(|(k, va)| ib.get(*k).is_some_and(|vb| vb != *va))
+                    .count();
+                if added_items > 0 || removed_items > 0 || modified_items > 0 {
+                    ddb_diffs.push(DdbTableDiff {
+                        table: (*name).to_owned(),
+                        added_items,
+                        removed_items,
+                        modified_items,
+                    });
+                }
+            }
+        }
+
+        let mut s3_added = Vec::new();
+        let mut s3_removed = Vec::new();
+        let mut s3_diffs = Vec::new();
+
+        #[cfg(feature = "s3")]
+        if let (Some((sa, _)), Some((sb, _))) = (&a.s3, &b.s3) {
+            let map_a: BTreeMap<&str, &rustack_s3_core::snapshot::S3BucketSnapshot> =
+                sa.buckets.iter().map(|b| (b.name.as_str(), b)).collect();
+            let map_b: BTreeMap<&str, &rustack_s3_core::snapshot::S3BucketSnapshot> =
+                sb.buckets.iter().map(|b| (b.name.as_str(), b)).collect();
+
+            for name in map_b.keys() {
+                if !map_a.contains_key(name) {
+                    s3_added.push((*name).to_owned());
+                }
+            }
+            for name in map_a.keys() {
+                if !map_b.contains_key(name) {
+                    s3_removed.push((*name).to_owned());
+                }
+            }
+            for (name, ba) in &map_a {
+                let Some(bb) = map_b.get(name) else {
+                    continue;
+                };
+                let index_objs =
+                    |bucket: &rustack_s3_core::snapshot::S3BucketSnapshot| -> BTreeMap<String, (String, u64)> {
+                        let mut m = BTreeMap::new();
+                        for ver in &bucket.object_versions {
+                            if let rustack_s3_core::snapshot::S3ObjectVersionSnapshot::Object {
+                                object,
+                                ..
+                            } = ver
+                            {
+                                m.entry(object.key.clone())
+                                    .or_insert_with(|| (object.etag.clone(), object.size));
+                            }
+                        }
+                        m
+                    };
+                let oa = index_objs(ba);
+                let ob = index_objs(bb);
+                let added_keys: Vec<String> = ob
+                    .keys()
+                    .filter(|k| !oa.contains_key(*k))
+                    .take(100)
+                    .cloned()
+                    .collect();
+                let removed_keys: Vec<String> = oa
+                    .keys()
+                    .filter(|k| !ob.contains_key(*k))
+                    .take(100)
+                    .cloned()
+                    .collect();
+                let modified_keys: Vec<String> = oa
+                    .iter()
+                    .filter(|(k, va)| ob.get(*k).is_some_and(|vb| vb != *va))
+                    .map(|(k, _)| k.clone())
+                    .take(100)
+                    .collect();
+                if !added_keys.is_empty() || !removed_keys.is_empty() || !modified_keys.is_empty() {
+                    s3_diffs.push(S3BucketDiff {
+                        bucket: (*name).to_owned(),
+                        added_keys,
+                        removed_keys,
+                        modified_keys,
+                    });
+                }
+            }
+        }
+
+        Some(HotSnapshotDiff {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            dynamodb_added_tables: ddb_added,
+            dynamodb_removed_tables: ddb_removed,
+            dynamodb_table_diffs: ddb_diffs,
+            s3_added_buckets: s3_added,
+            s3_removed_buckets: s3_removed,
+            s3_bucket_diffs: s3_diffs,
+        })
+    }
+
+    /// Browse DynamoDB tables summary for `GET /_rustack/browse/dynamodb`.
+    pub(crate) fn browse_dynamodb_tables(&self) -> serde_json::Value {
+        #[cfg(feature = "dynamodb")]
+        if let Some(ddb) = &self.dynamodb {
+            let stats = ddb.stats();
+            return serde_json::json!({
+                "tableCount": stats.table_count,
+                "totalItems": stats.total_items,
+                "totalSizeBytes": stats.total_size_bytes,
+                "tables": stats.tables,
+            });
+        }
+        serde_json::json!({ "tableCount": 0, "totalItems": 0, "totalSizeBytes": 0, "tables": [] })
+    }
+
+    /// Browse items inside one DynamoDB table for `GET /_rustack/browse/dynamodb/{table}`.
+    pub(crate) fn browse_dynamodb_table(
+        &self,
+        table_name: &str,
+        limit: usize,
+    ) -> Option<serde_json::Value> {
+        #[cfg(feature = "dynamodb")]
+        if let Some(ddb) = &self.dynamodb {
+            return ddb.browse_table(table_name, limit);
+        }
+        let _ = (table_name, limit);
+        None
+    }
+
+    /// Browse S3 buckets summary for `GET /_rustack/browse/s3`.
+    pub(crate) fn browse_s3_buckets(&self) -> serde_json::Value {
+        #[cfg(feature = "s3")]
+        if let Some(s3) = &self.s3 {
+            let buckets: Vec<serde_json::Value> = s3
+                .state()
+                .list_buckets()
+                .into_iter()
+                .map(|(name, created_at)| {
+                    let object_count = s3.state().get_bucket(&name).map_or(0, |b| {
+                        b.objects
+                            .read()
+                            .list_objects("", "", "", 100_000)
+                            .objects
+                            .len()
+                    });
+                    serde_json::json!({
+                        "name": name,
+                        "creationDate": created_at.to_rfc3339(),
+                        "objectCount": object_count,
+                    })
+                })
+                .collect();
+            return serde_json::json!({
+                "bucketCount": buckets.len(),
+                "buckets": buckets,
+            });
+        }
+        serde_json::json!({ "bucketCount": 0, "buckets": [] })
+    }
+
+    /// Browse objects inside one S3 bucket for `GET /_rustack/browse/s3/{bucket}`.
+    pub(crate) fn browse_s3_bucket(
+        &self,
+        bucket_name: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Option<serde_json::Value> {
+        #[cfg(feature = "s3")]
+        if let Some(s3) = &self.s3 {
+            let bucket = s3.state().get_bucket(bucket_name).ok()?;
+            let capped = limit.clamp(1, 500);
+            let store = bucket.objects.read();
+            let listed = store.list_objects(prefix, "", "", capped);
+            let total_all = store.list_objects(prefix, "", "", 100_000).objects.len();
+            let objects: Vec<serde_json::Value> = listed
+                .objects
+                .into_iter()
+                .map(|obj| {
+                    serde_json::json!({
+                        "key": obj.key,
+                        "size": obj.size,
+                        "etag": obj.etag,
+                        "storageClass": obj.storage_class,
+                        "lastModified": obj.last_modified.to_rfc3339(),
+                    })
+                })
+                .collect();
+            return Some(serde_json::json!({
+                "bucket": bucket_name,
+                "prefix": prefix,
+                "objectCount": total_all,
+                "returned": objects.len(),
+                "isTruncated": listed.is_truncated,
+                "objects": objects,
+            }));
+        }
+        let _ = (bucket_name, prefix, limit);
+        None
+    }
+
+    /// Browse live SQS queues & depths for `GET /_rustack/browse/sqs`.
+    pub(crate) async fn browse_sqs_queues(&self) -> serde_json::Value {
+        #[cfg(feature = "sqs")]
+        if let Some(sqs) = &self.sqs {
+            let queues = sqs.browse_queues().await;
+            return serde_json::json!({
+                "queueCount": queues.len(),
+                "queues": queues,
+            });
+        }
+        serde_json::json!({ "queueCount": 0, "queues": [] })
+    }
+
+    /// Delete all DynamoDB tables and S3 buckets belonging to an isolated
+    /// `X-Rustack-Namespace`, returning `(deleted_tables, deleted_buckets)`.
+    pub(crate) fn cleanup_namespace(&self, ns: &str) -> (usize, usize) {
+        let Some(norm) = rustack_core::tenant::normalize_isolated_namespace(ns) else {
+            return (0, 0);
+        };
+        #[cfg(feature = "dynamodb")]
+        let deleted_tables = self.dynamodb.as_ref().map_or(0, |d| {
+            d.delete_tables_with_prefix(&rustack_core::tenant::dynamodb_namespace_prefix(norm))
+        });
+        #[cfg(not(feature = "dynamodb"))]
+        let deleted_tables = 0usize;
+
+        #[cfg(feature = "s3")]
+        let deleted_buckets = self.s3.as_ref().map_or(0, |s| {
+            s.delete_buckets_with_prefix(&rustack_core::tenant::s3_namespace_prefix(norm))
+        });
+        #[cfg(not(feature = "s3"))]
+        let deleted_buckets = 0usize;
+
+        (deleted_tables, deleted_buckets)
     }
 
     /// Collect live data-plane statistics for `GET /_rustack/admin/stats`.

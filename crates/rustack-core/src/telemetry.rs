@@ -19,6 +19,9 @@ pub struct RequestTelemetry {
     pub exact_wcu: f64,
     /// Whether this read served an eventually-consistent stale revision.
     pub stale_read_served: bool,
+    /// Optional bounded, secret-redacted request body captured only when
+    /// [`crate::recorder::is_body_capture_enabled`] is `true`.
+    pub request_body: Option<String>,
 }
 
 impl RequestTelemetry {
@@ -37,6 +40,7 @@ impl RequestTelemetry {
             exact_rcu: read_units,
             exact_wcu: write_units,
             stale_read_served,
+            request_body: None,
         }
     }
 }

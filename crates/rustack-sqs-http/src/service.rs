@@ -84,7 +84,7 @@ impl<H: SqsHandler> hyper::service::Service<http::Request<Incoming>> for SqsHttp
     fn call(&self, req: http::Request<Incoming>) -> Self::Future {
         let handler = Arc::clone(&self.handler);
         let config = Arc::clone(&self.config);
-        let request_id = uuid::Uuid::new_v4().to_string();
+        let request_id = rustack_core::rng::global().next_uuid_v4();
 
         Box::pin(async move {
             let response = process_request(req, handler.as_ref(), &config, &request_id).await;
@@ -150,11 +150,28 @@ where
         return error_to_response(&err, request_id);
     }
 
+    let captured_body = if rustack_core::recorder::is_body_capture_enabled() {
+        std::str::from_utf8(&body)
+            .ok()
+            .map(|s| rustack_core::recorder::redact_sensitive_body(s, 4096))
+    } else {
+        None
+    };
+
     // 5. Dispatch to handler.
-    match dispatch_operation(handler, op, body).await {
+    let mut response = match dispatch_operation(handler, op, body).await {
         Ok(response) => response,
         Err(err) => error_to_response(&err, request_id),
+    };
+    if let Some(redacted) = captured_body {
+        response
+            .extensions_mut()
+            .insert(rustack_core::telemetry::RequestTelemetry {
+                request_body: Some(redacted),
+                ..rustack_core::telemetry::RequestTelemetry::default()
+            });
     }
+    response
 }
 
 /// Collect the incoming body into a single `Bytes` buffer.

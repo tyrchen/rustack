@@ -949,16 +949,59 @@ impl TableStorage {
         limit: Option<usize>,
         exclusive_start_key: Option<&SortableAttributeValue>,
     ) -> (Vec<HashMap<String, AttributeValue>>, Option<PrimaryKey>) {
+        let (items, last_key, _, _) = self.query_with_lag(
+            partition_key,
+            sort_condition,
+            scan_forward,
+            limit,
+            exclusive_start_key,
+            true,
+            0,
+            0,
+        );
+        (items, last_key)
+    }
+
+    /// Queries items in a single partition honoring optional MVCC eventual-consistency
+    /// lag and applying a borrowing `visit` callback (TTL + filter + projection)
+    /// directly on each stored item without cloning unmatched or `Select=COUNT` rows.
+    ///
+    /// Returns `(items, last_evaluated_key, total_scanned_bytes, stale_reads_served)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `visit`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn query_projected_with_lag<E>(
+        &self,
+        partition_key: &AttributeValue,
+        sort_condition: Option<&SortKeyCondition>,
+        scan_forward: bool,
+        limit: Option<usize>,
+        exclusive_start_key: Option<&SortableAttributeValue>,
+        consistent_read: bool,
+        lag_ms: u64,
+        now_ms: i64,
+        mut visit: impl FnMut(
+            &HashMap<String, AttributeValue>,
+        ) -> Result<Option<HashMap<String, AttributeValue>>, E>,
+    ) -> Result<
+        (
+            Vec<HashMap<String, AttributeValue>>,
+            Option<PrimaryKey>,
+            u64,
+            u64,
+        ),
+        E,
+    > {
         /// DynamoDB caps a single Query response at 1 MB.
         const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
         self.ensure_partition_hydrated(partition_key);
         let Some(partition) = self.data.get(partition_key) else {
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None, 0, 0));
         };
 
-        // Only collect up to `limit + 1` entries from the BTreeMap so bounded
-        // queries (e.g. `Limit = 1`) run in O(log N + K) instead of O(N).
         let effective_limit = limit.unwrap_or(usize::MAX);
         let probe_limit = limit.map(|l| l.saturating_add(1));
 
@@ -977,8 +1020,6 @@ impl TableStorage {
 
         for item in matching.iter().take(effective_limit) {
             let item_size = item.size_bytes;
-            // Always include at least one item even if it exceeds 1 MB on its
-            // own, matching DynamoDB behaviour.
             if !selected.is_empty() && cumulative_size + item_size > MAX_RESPONSE_BYTES {
                 size_limited = true;
                 break;
@@ -1002,12 +1043,67 @@ impl TableStorage {
             None
         };
 
-        let result: Vec<_> = selected
-            .into_iter()
-            .map(|stored| stored.attributes.clone())
-            .collect();
+        let mut stale_reads = 0u64;
+        let mut result = Vec::with_capacity(selected.len());
+        for stored in selected {
+            let visible_ref: Option<&HashMap<String, AttributeValue>> = if !consistent_read
+                && lag_ms > 0
+                && let Some(ref prev) = stored.previous
+            {
+                let elapsed = now_ms.saturating_sub(prev.written_at_ms);
+                if elapsed >= 0 && u64::try_from(elapsed).unwrap_or(u64::MAX) < lag_ms {
+                    stale_reads += 1;
+                    prev.previous_attributes.as_ref()
+                } else {
+                    Some(&stored.attributes)
+                }
+            } else {
+                Some(&stored.attributes)
+            };
+            if let Some(item_ref) = visible_ref
+                && let Some(projected) = visit(item_ref)?
+            {
+                result.push(projected);
+            }
+        }
 
-        (result, last_key)
+        Ok((result, last_key, cumulative_size, stale_reads))
+    }
+
+    /// Queries items in a single partition honoring optional MVCC eventual-consistency
+    /// lag (`!consistent_read && lag_ms > 0`).
+    ///
+    /// Returns `(items, last_evaluated_key, total_scanned_bytes, stale_reads_served)`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn query_with_lag(
+        &self,
+        partition_key: &AttributeValue,
+        sort_condition: Option<&SortKeyCondition>,
+        scan_forward: bool,
+        limit: Option<usize>,
+        exclusive_start_key: Option<&SortableAttributeValue>,
+        consistent_read: bool,
+        lag_ms: u64,
+        now_ms: i64,
+    ) -> (
+        Vec<HashMap<String, AttributeValue>>,
+        Option<PrimaryKey>,
+        u64,
+        u64,
+    ) {
+        let Ok(out) = self.query_projected_with_lag::<std::convert::Infallible>(
+            partition_key,
+            sort_condition,
+            scan_forward,
+            limit,
+            exclusive_start_key,
+            consistent_read,
+            lag_ms,
+            now_ms,
+            |item| Ok(Some(item.clone())),
+        );
+        out
     }
 
     /// Scans all items in the table.
@@ -1026,12 +1122,51 @@ impl TableStorage {
         segment: Option<u32>,
         total_segments: Option<u32>,
     ) -> (Vec<HashMap<String, AttributeValue>>, Option<PrimaryKey>) {
+        let (items, last_key, _, _) = self.scan_with_lag(
+            limit,
+            exclusive_start_key,
+            segment,
+            total_segments,
+            true,
+            0,
+            0,
+        );
+        (items, last_key)
+    }
+
+    /// Scans all items in the table honoring MVCC eventual-consistency lag and
+    /// applying a borrowing `visit` callback (TTL + filter + projection)
+    /// without cloning filtered-out or `Select=COUNT` rows.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `visit`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn scan_projected_with_lag<E>(
+        &self,
+        limit: Option<usize>,
+        exclusive_start_key: Option<&PrimaryKey>,
+        segment: Option<u32>,
+        total_segments: Option<u32>,
+        consistent_read: bool,
+        lag_ms: u64,
+        now_ms: i64,
+        mut visit: impl FnMut(
+            &HashMap<String, AttributeValue>,
+        ) -> Result<Option<HashMap<String, AttributeValue>>, E>,
+    ) -> Result<
+        (
+            Vec<HashMap<String, AttributeValue>>,
+            Option<PrimaryKey>,
+            u64,
+            u64,
+        ),
+        E,
+    > {
         /// DynamoDB caps a single Scan/Query response at 1 MB.
         const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
         self.ensure_all_hydrated();
-        // Collect partition refs and sort deterministically without heap string
-        // formatting on every comparator call.
         let parallel_filter = segment.zip(total_segments);
         let mut partition_entries: Vec<_> = self
             .data
@@ -1047,6 +1182,8 @@ impl TableStorage {
         let mut selected: Vec<HashMap<String, AttributeValue>> = Vec::new();
         let mut last_selected_key: Option<(AttributeValue, SortableAttributeValue)> = None;
         let mut cumulative_size: u64 = 0;
+        let mut stale_reads: u64 = 0;
+        let mut evaluated_count: usize = 0;
         let mut has_more = false;
 
         let start_sk = exclusive_start_key.map(|k| {
@@ -1054,6 +1191,43 @@ impl TableStorage {
                 .as_ref()
                 .unwrap_or(&SortableAttributeValue::Sentinel)
         });
+
+        let mut push_stored = |pk: &AttributeValue,
+                               sk: &SortableAttributeValue,
+                               item: &StoredItem|
+         -> Result<bool, E> {
+            if evaluated_count >= effective_limit {
+                has_more = true;
+                return Ok(false);
+            }
+            if evaluated_count > 0 && cumulative_size + item.size_bytes > MAX_RESPONSE_BYTES {
+                has_more = true;
+                return Ok(false);
+            }
+            cumulative_size += item.size_bytes;
+            evaluated_count += 1;
+            last_selected_key = Some((pk.clone(), sk.clone()));
+            let visible_ref: Option<&HashMap<String, AttributeValue>> = if !consistent_read
+                && lag_ms > 0
+                && let Some(ref prev) = item.previous
+            {
+                let elapsed = now_ms.saturating_sub(prev.written_at_ms);
+                if elapsed >= 0 && u64::try_from(elapsed).unwrap_or(u64::MAX) < lag_ms {
+                    stale_reads += 1;
+                    prev.previous_attributes.as_ref()
+                } else {
+                    Some(&item.attributes)
+                }
+            } else {
+                Some(&item.attributes)
+            };
+            if let Some(item_ref) = visible_ref
+                && let Some(projected) = visit(item_ref)?
+            {
+                selected.push(projected);
+            }
+            Ok(true)
+        };
 
         'outer: for entry in &partition_entries {
             let pk = entry.key();
@@ -1066,19 +1240,9 @@ impl TableStorage {
                             .value()
                             .range((Bound::Excluded(start.clone()), Bound::Unbounded))
                         {
-                            if selected.len() >= effective_limit {
-                                has_more = true;
+                            if !push_stored(pk, sk, item)? {
                                 break 'outer;
                             }
-                            if !selected.is_empty()
-                                && cumulative_size + item.size_bytes > MAX_RESPONSE_BYTES
-                            {
-                                has_more = true;
-                                break 'outer;
-                            }
-                            cumulative_size += item.size_bytes;
-                            selected.push(item.attributes.clone());
-                            last_selected_key = Some((pk.clone(), sk.clone()));
                         }
                         continue;
                     }
@@ -1087,17 +1251,9 @@ impl TableStorage {
             }
 
             for (sk, item) in entry.value() {
-                if selected.len() >= effective_limit {
-                    has_more = true;
+                if !push_stored(pk, sk, item)? {
                     break 'outer;
                 }
-                if !selected.is_empty() && cumulative_size + item.size_bytes > MAX_RESPONSE_BYTES {
-                    has_more = true;
-                    break 'outer;
-                }
-                cumulative_size += item.size_bytes;
-                selected.push(item.attributes.clone());
-                last_selected_key = Some((pk.clone(), sk.clone()));
             }
         }
 
@@ -1114,7 +1270,41 @@ impl TableStorage {
             None
         };
 
-        (selected, last_key)
+        Ok((selected, last_key, cumulative_size, stale_reads))
+    }
+
+    /// Scans all items in the table honoring optional MVCC eventual-consistency
+    /// lag (`!consistent_read && lag_ms > 0`).
+    ///
+    /// Returns `(items, last_evaluated_key, total_scanned_bytes, stale_reads_served)`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn scan_with_lag(
+        &self,
+        limit: Option<usize>,
+        exclusive_start_key: Option<&PrimaryKey>,
+        segment: Option<u32>,
+        total_segments: Option<u32>,
+        consistent_read: bool,
+        lag_ms: u64,
+        now_ms: i64,
+    ) -> (
+        Vec<HashMap<String, AttributeValue>>,
+        Option<PrimaryKey>,
+        u64,
+        u64,
+    ) {
+        let Ok(out) = self.scan_projected_with_lag::<std::convert::Infallible>(
+            limit,
+            exclusive_start_key,
+            segment,
+            total_segments,
+            consistent_read,
+            lag_ms,
+            now_ms,
+            |item| Ok(Some(item.clone())),
+        );
+        out
     }
 }
 

@@ -376,7 +376,7 @@ impl RustackS3 {
             let bypass = input.bypass_governance_retention.unwrap_or(false);
 
             if let Some(current_until) = existing_until {
-                let now = chrono::Utc::now();
+                let now = rustack_core::clock::global().now_utc();
                 if current_until > now {
                     let new_mode = retention.as_ref().and_then(|r| r.mode.as_ref());
                     let new_until = retention.as_ref().and_then(|r| r.retain_until_date);

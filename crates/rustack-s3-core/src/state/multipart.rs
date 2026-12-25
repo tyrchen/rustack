@@ -54,7 +54,7 @@ impl MultipartUpload {
         Self {
             upload_id,
             key,
-            initiated: Utc::now(),
+            initiated: rustack_core::clock::global().now_utc(),
             owner,
             metadata,
             checksum_algorithm: None,

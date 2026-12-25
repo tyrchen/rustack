@@ -266,8 +266,9 @@ async fn build_chaos_gateway() -> GatewayService {
 
     let mut ddb = RustackDynamoDB::new(DynamoDBConfig::default());
     ddb.set_faults(Arc::clone(&faults));
+    let ddb_arc = Arc::new(ddb);
     let ddb_http = DynamoDBHttpService::new(
-        Arc::new(RustackDynamoDBHandler::new(Arc::new(ddb))),
+        Arc::new(RustackDynamoDBHandler::new(Arc::clone(&ddb_arc))),
         DynamoDBHttpConfig::default(),
     );
 
@@ -288,13 +289,21 @@ async fn build_chaos_gateway() -> GatewayService {
     })
     .await
     .unwrap();
+    let s3_arc = Arc::new(s3.clone());
     let s3_http = S3HttpService::new(crate::handler::RustackHandler(s3), S3HttpConfig::default());
+
+    let workers = Arc::new(crate::runtime::RuntimeWorkers {
+        dynamodb: Some(ddb_arc),
+        s3: Some(s3_arc),
+        ..crate::runtime::RuntimeWorkers::default()
+    });
 
     GatewayService::new(vec![
         Box::new(crate::service::DynamoDBServiceRouter::new(ddb_http)),
         Box::new(crate::service::S3ServiceRouter::new(s3_http)),
     ])
     .with_faults(faults)
+    .with_workers(workers)
 }
 
 #[cfg(all(feature = "dynamodb", feature = "s3"))]
@@ -389,7 +398,7 @@ async fn test_should_serve_metrics_recorder_clock_physics_finops_iam_hot_snapsho
     // 1. UI Inspector renders HTML.
     let ui = exchange(gateway.clone(), "GET", "/_rustack/ui").await;
     assert!(ui.starts_with("HTTP/1.1 200"));
-    assert!(ui.contains("Rustack v2.0 Digital Twin"));
+    assert!(ui.contains("Rustack v3.0 Digital Twin"));
 
     // 2. Enable Request Recorder, run an S3 GET, and verify Metrics + Recorder + FinOps.
     let rec_on = "POST /_rustack/recorder HTTP/1.1\r\nHost: fixture\r\nConnection: \
@@ -492,11 +501,28 @@ async fn test_should_serve_metrics_recorder_clock_physics_finops_iam_hot_snapsho
 
 #[cfg(all(feature = "dynamodb", feature = "s3"))]
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn test_should_serve_v2_health_guard_traces_namespaces_repro_finops_diff_and_well_architected()
  {
     let gateway = build_chaos_gateway().await;
 
-    // 1. Trace propagation (traceparent + x-amzn-trace-id) + namespace tracking.
+    // 1. Trace propagation (traceparent + x-amzn-trace-id) + true S3 namespace isolation.
+    let create_ns_bucket = concat!(
+        "PUT /chaos-bucket HTTP/1.1\r\n",
+        "Host: fixture\r\n",
+        "Connection: close\r\n",
+        "x-rustack-namespace: ci-job-7\r\n\r\n",
+    );
+    let _ = exchange_raw(gateway.clone(), create_ns_bucket).await;
+    let put_ns_obj = concat!(
+        "PUT /chaos-bucket/payload.bin HTTP/1.1\r\n",
+        "Host: fixture\r\n",
+        "Connection: close\r\n",
+        "Content-Length: 4\r\n",
+        "x-rustack-namespace: ci-job-7\r\n\r\n",
+        "ns77",
+    );
+    let _ = exchange_raw(gateway.clone(), put_ns_obj).await;
     let traced_req = concat!(
         "GET /chaos-bucket/payload.bin HTTP/1.1\r\n",
         "Host: fixture\r\n",
@@ -506,6 +532,7 @@ async fn test_should_serve_v2_health_guard_traces_namespaces_repro_finops_diff_a
     );
     let resp = String::from_utf8(exchange_raw(gateway.clone(), traced_req).await).unwrap();
     assert!(resp.starts_with("HTTP/1.1 200"));
+    assert!(resp.ends_with("ns77"));
     assert!(resp.contains("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-"));
     assert!(resp.contains("x-amzn-trace-id: Root=1-4bf92f35-"));
 
@@ -517,12 +544,13 @@ async fn test_should_serve_v2_health_guard_traces_namespaces_repro_finops_diff_a
     assert!(otlp.starts_with("HTTP/1.1 200"));
     assert!(otlp.contains("\"resourceSpans\""));
 
-    // 3. Multi-tenant namespaces listing + deletion.
+    // 3. Multi-tenant namespaces listing + deletion (cleans up isolated bucket!).
     let ns_list = exchange(gateway.clone(), "GET", "/_rustack/namespaces").await;
     assert!(ns_list.starts_with("HTTP/1.1 200"));
     assert!(ns_list.contains("\"ci-job-7\""));
     let ns_del = exchange(gateway.clone(), "DELETE", "/_rustack/namespaces/ci-job-7").await;
     assert!(ns_del.starts_with("HTTP/1.1 200"));
+    assert!(ns_del.contains("\"deletedBuckets\":1"));
 
     // 4. Benchmark Validity Guard + Prometheus new gauges.
     let guard = exchange(gateway.clone(), "GET", "/_rustack/health/guard").await;
@@ -534,7 +562,7 @@ async fn test_should_serve_v2_health_guard_traces_namespaces_repro_finops_diff_a
     assert!(prom.contains("rustack_memory_used_bytes"));
     assert!(prom.contains("rustack_stale_reads_total"));
 
-    // 5. FinOps baseline + diff gate.
+    // 5. FinOps baseline + diff gate + What-If optimizer.
     let base_body = r#"{"label":"main-baseline"}"#;
     let base_req = format!(
         "POST /_rustack/finops/baseline HTTP/1.1\r\nHost: fixture\r\nConnection: \
@@ -546,6 +574,9 @@ async fn test_should_serve_v2_health_guard_traces_namespaces_repro_finops_diff_a
     let diff = exchange(gateway.clone(), "GET", "/_rustack/finops/diff").await;
     assert!(diff.starts_with("HTTP/1.1 200"));
     assert!(diff.contains("\"main-baseline\""));
+    let what_if = exchange(gateway.clone(), "GET", "/_rustack/finops/what-if").await;
+    assert!(what_if.starts_with("HTTP/1.1 200"));
+    assert!(what_if.contains("ddb_provisioned_autoscaling_70pct"));
 
     // 6. Deterministic .rustack-repro export + load.
     let repro = exchange(gateway.clone(), "GET", "/_rustack/repro/export").await;
@@ -561,13 +592,58 @@ async fn test_should_serve_v2_health_guard_traces_namespaces_repro_finops_diff_a
     assert!(load_resp.starts_with("HTTP/1.1 200"));
     assert!(load_resp.contains("\"seed\":7777"));
 
-    // 7. Well-Architected Simulation Report + upgraded v2.0 Inspector UI.
+    // 7. Data Browser APIs + Hot Snapshot State Diff Engine.
+    let browse_s3 = exchange(gateway.clone(), "GET", "/_rustack/browse/s3").await;
+    assert!(browse_s3.starts_with("HTTP/1.1 200"));
+    assert!(browse_s3.contains("\"chaos-bucket\""));
+    let browse_bucket = exchange(gateway.clone(), "GET", "/_rustack/browse/s3/chaos-bucket").await;
+    assert!(browse_bucket.starts_with("HTTP/1.1 200"));
+    assert!(browse_bucket.contains("\"payload.bin\""));
+    let browse_ddb = exchange(gateway.clone(), "GET", "/_rustack/browse/dynamodb").await;
+    assert!(browse_ddb.starts_with("HTTP/1.1 200"));
+
+    assert!(
+        exchange(
+            gateway.clone(),
+            "POST",
+            "/_rustack/snapshots/hot/snap_a/take"
+        )
+        .await
+        .starts_with("HTTP/1.1 201")
+    );
+    let put_new = concat!(
+        "PUT /chaos-bucket/added.txt HTTP/1.1\r\n",
+        "Host: fixture\r\n",
+        "Connection: close\r\n",
+        "Content-Length: 3\r\n\r\n",
+        "new",
+    );
+    let _ = exchange_raw(gateway.clone(), put_new).await;
+    assert!(
+        exchange(
+            gateway.clone(),
+            "POST",
+            "/_rustack/snapshots/hot/snap_b/take"
+        )
+        .await
+        .starts_with("HTTP/1.1 201")
+    );
+    let snap_diff = exchange(
+        gateway.clone(),
+        "GET",
+        "/_rustack/snapshots/hot/snap_a/diff/snap_b",
+    )
+    .await;
+    assert!(snap_diff.starts_with("HTTP/1.1 200"));
+    assert!(snap_diff.contains("\"added.txt\""));
+
+    // 8. Well-Architected Simulation Report + upgraded v3.0 Inspector UI.
     let wa = exchange(gateway.clone(), "GET", "/_rustack/report/well-architected").await;
     assert!(wa.starts_with("HTTP/1.1 200"));
     assert!(wa.contains("\"benchmarkValidity\""));
     assert!(wa.contains("\"finopsDiff\""));
     let ui = exchange(gateway, "GET", "/_rustack/ui").await;
     assert!(ui.starts_with("HTTP/1.1 200"));
-    assert!(ui.contains("Rustack v2.0 Digital Twin"));
-    assert!(ui.contains("qps-chart"));
+    assert!(ui.contains("Rustack v3.0 Digital Twin"));
+    assert!(ui.contains("browse-out"));
 }

@@ -5,9 +5,7 @@
 //! escaping functions.
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use chrono::Utc;
 use rand::RngExt;
-use uuid::Uuid;
 
 use crate::error::S3ServiceError;
 
@@ -70,14 +68,14 @@ pub fn generate_upload_id() -> String {
 /// ```
 #[must_use]
 pub fn generate_request_id() -> String {
-    Uuid::new_v4().simple().to_string()
+    rustack_core::rng::global().next_uuid_v4().replace('-', "")
 }
 
 // ---------------------------------------------------------------------------
 // Timestamps
 // ---------------------------------------------------------------------------
 
-/// Return the current UTC time as milliseconds since the Unix epoch.
+/// Return the current UTC time as milliseconds since the Unix epoch (honors `SimClock`).
 ///
 /// # Examples
 ///
@@ -89,10 +87,10 @@ pub fn generate_request_id() -> String {
 /// ```
 #[must_use]
 pub fn timestamp_millis() -> i64 {
-    Utc::now().timestamp_millis()
+    rustack_core::clock::global().now_millis()
 }
 
-/// Return the current UTC time formatted as an RFC 3339 string.
+/// Return the current UTC time formatted as an RFC 3339 string (honors `SimClock`).
 ///
 /// # Examples
 ///
@@ -104,7 +102,7 @@ pub fn timestamp_millis() -> i64 {
 /// ```
 #[must_use]
 pub fn timestamp_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    rustack_core::clock::global().now_utc().to_rfc3339()
 }
 
 // ---------------------------------------------------------------------------

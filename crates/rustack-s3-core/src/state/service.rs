@@ -169,6 +169,23 @@ impl S3ServiceState {
         self.global_bucket_owner.clear();
     }
 
+    /// Force-remove all buckets whose name starts with `prefix` (used for
+    /// `DELETE /_rustack/namespaces/{ns}` cleanup) and return removed names.
+    #[must_use]
+    pub fn force_delete_buckets_with_prefix(&self, prefix: &str) -> Vec<String> {
+        let doomed: Vec<String> = self
+            .buckets
+            .iter()
+            .filter(|entry| entry.key().starts_with(prefix))
+            .map(|entry| entry.key().clone())
+            .collect();
+        for name in &doomed {
+            self.buckets.remove(name);
+            self.global_bucket_owner.remove(name);
+        }
+        doomed
+    }
+
     /// Return all bucket names sorted for deterministic snapshot export.
     #[must_use]
     pub(crate) fn snapshot_bucket_names(&self) -> Vec<String> {

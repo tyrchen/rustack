@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_TRACE_CAPACITY: usize = 512;
@@ -109,11 +109,13 @@ pub struct TraceSpan {
     pub error: Option<String>,
 }
 
-/// Bounded ring-buffer store of recent distributed trace spans.
+/// Bounded ring-buffer store of recent distributed trace spans with optional
+/// non-blocking OTLP push channel.
 #[derive(Debug)]
 pub struct TraceStore {
     capacity: usize,
     spans: Mutex<VecDeque<TraceSpan>>,
+    otlp_tx: RwLock<Option<tokio::sync::mpsc::Sender<TraceSpan>>>,
 }
 
 impl Default for TraceStore {
@@ -130,11 +132,20 @@ impl TraceStore {
         Self {
             capacity: cap,
             spans: Mutex::new(VecDeque::with_capacity(cap.min(256))),
+            otlp_tx: RwLock::new(None),
         }
     }
 
-    /// Record a completed span.
+    /// Attach a non-blocking channel feeding a background OTLP HTTP/JSON pusher.
+    pub fn set_otlp_sender(&self, tx: tokio::sync::mpsc::Sender<TraceSpan>) {
+        *self.otlp_tx.write() = Some(tx);
+    }
+
+    /// Record a completed span (and best-effort forward to OTLP pusher if attached).
     pub fn record(&self, span: TraceSpan) {
+        if let Some(ref tx) = *self.otlp_tx.read() {
+            let _ = tx.try_send(span.clone());
+        }
         let mut guard = self.spans.lock();
         if guard.len() >= self.capacity {
             guard.pop_front();
@@ -188,53 +199,58 @@ impl TraceStore {
         service: Option<&str>,
         limit: usize,
     ) -> serde_json::Value {
-        let spans: Vec<serde_json::Value> = self
-            .query(trace_id, service, limit)
-            .into_iter()
-            .map(|s| {
-                let start_ns = s.start_ms.saturating_mul(1_000_000);
-                let end_ns = start_ns.saturating_add(
-                    i64::try_from(s.duration_us.saturating_mul(1_000)).unwrap_or(0),
-                );
-                let mut attrs = vec![
-                    serde_json::json!({"key": "aws.service", "value": {"stringValue": s.service}}),
-                    serde_json::json!({"key": "aws.operation", "value": {"stringValue": s.operation}}),
-                    serde_json::json!({"key": "http.status_code", "value": {"intValue": i64::from(s.status)}}),
-                ];
-                if let Some(res) = s.resource {
-                    attrs.push(serde_json::json!({"key": "aws.resource", "value": {"stringValue": res}}));
-                }
-                if let Some(err) = s.error {
-                    attrs.push(serde_json::json!({"key": "rustack.fault", "value": {"stringValue": err}}));
-                }
-                serde_json::json!({
-                    "traceId": s.trace_id,
-                    "spanId": s.span_id,
-                    "parentSpanId": s.parent_span_id.unwrap_or_default(),
-                    "name": format!("{}:{}", s.service, s.operation),
-                    "kind": 2,
-                    "startTimeUnixNano": start_ns.to_string(),
-                    "endTimeUnixNano": end_ns.to_string(),
-                    "attributes": attrs,
-                })
-            })
-            .collect();
-
-        serde_json::json!({
-            "resourceSpans": [{
-                "resource": {
-                    "attributes": [{
-                        "key": "service.name",
-                        "value": { "stringValue": "rustack" }
-                    }]
-                },
-                "scopeSpans": [{
-                    "scope": { "name": "rustack.gateway", "version": env!("CARGO_PKG_VERSION") },
-                    "spans": spans,
-                }]
-            }]
-        })
+        let list = self.query(trace_id, service, limit);
+        spans_to_otlp_json(&list)
     }
+}
+
+/// Convert an arbitrary slice of [`TraceSpan`]s into standard OTLP/JSON `resourceSpans`.
+#[must_use]
+pub fn spans_to_otlp_json(list: &[TraceSpan]) -> serde_json::Value {
+    let spans: Vec<serde_json::Value> = list
+        .iter()
+        .map(|s| {
+            let start_ns = s.start_ms.saturating_mul(1_000_000);
+            let end_ns = start_ns
+                .saturating_add(i64::try_from(s.duration_us.saturating_mul(1_000)).unwrap_or(0));
+            let mut attrs = vec![
+                serde_json::json!({"key": "aws.service", "value": {"stringValue": s.service}}),
+                serde_json::json!({"key": "aws.operation", "value": {"stringValue": s.operation}}),
+                serde_json::json!({"key": "http.status_code", "value": {"intValue": i64::from(s.status)}}),
+            ];
+            if let Some(ref res) = s.resource {
+                attrs.push(serde_json::json!({"key": "aws.resource", "value": {"stringValue": res}}));
+            }
+            if let Some(ref err) = s.error {
+                attrs.push(serde_json::json!({"key": "rustack.fault", "value": {"stringValue": err}}));
+            }
+            serde_json::json!({
+                "traceId": s.trace_id,
+                "spanId": s.span_id,
+                "parentSpanId": s.parent_span_id.as_deref().unwrap_or(""),
+                "name": format!("{}:{}", s.service, s.operation),
+                "kind": 2,
+                "startTimeUnixNano": start_ns.to_string(),
+                "endTimeUnixNano": end_ns.to_string(),
+                "attributes": attrs,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [{
+                    "key": "service.name",
+                    "value": { "stringValue": "rustack" }
+                }]
+            },
+            "scopeSpans": [{
+                "scope": { "name": "rustack.gateway", "version": env!("CARGO_PKG_VERSION") },
+                "spans": spans,
+            }]
+        }]
+    })
 }
 
 #[cfg(test)]

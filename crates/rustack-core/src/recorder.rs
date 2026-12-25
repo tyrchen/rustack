@@ -43,6 +43,57 @@ pub struct RecordedRequest {
     /// Optional physics throttling or delay marker.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub physics: Option<String>,
+    /// Optional `X-Amz-Target` header value for faithful JSON-RPC replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Optional bounded, secret-redacted request body preview for replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<String>,
+}
+
+/// Redact sensitive AWS credential/secret JSON fields before storing a request
+/// body in the recorder or `.rustack-repro` export.
+#[must_use]
+pub fn redact_sensitive_body(raw: &str, max_bytes: usize) -> String {
+    let trimmed = if raw.len() > max_bytes {
+        &raw[..raw.floor_char_boundary(max_bytes)]
+    } else {
+        raw
+    };
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return trimmed.to_owned();
+    };
+    redact_json_value(&mut val);
+    serde_json::to_string(&val).unwrap_or_else(|_| trimmed.to_owned())
+}
+
+fn redact_json_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "SecretString"
+                        | "SecretBinary"
+                        | "Plaintext"
+                        | "SecretAccessKey"
+                        | "SessionToken"
+                        | "Password"
+                        | "Authorization"
+                ) {
+                    *v = serde_json::Value::String("[REDACTED]".to_owned());
+                } else {
+                    redact_json_value(v);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                redact_json_value(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Filter options for querying recorded requests.
@@ -56,6 +107,16 @@ pub struct RecorderFilter<'a> {
     pub operation: Option<&'a str>,
     /// Optional minimum HTTP status filter (e.g. `400` for errors only).
     pub min_status: Option<u16>,
+}
+
+static BODY_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free check whether any active recorder wants bounded redacted request
+/// bodies attached via [`crate::telemetry::RequestTelemetry`].
+#[must_use]
+#[inline]
+pub fn is_body_capture_enabled() -> bool {
+    BODY_CAPTURE_ENABLED.load(Ordering::Relaxed)
 }
 
 /// Bounded ring-buffer request recorder.
@@ -78,6 +139,9 @@ impl RequestRecorder {
     #[must_use]
     pub fn new(enabled: bool, capacity: usize) -> Self {
         let cap = capacity.clamp(16, 100_000);
+        if enabled {
+            BODY_CAPTURE_ENABLED.store(true, Ordering::Release);
+        }
         Self {
             enabled: AtomicBool::new(enabled),
             capacity: cap,
@@ -96,6 +160,7 @@ impl RequestRecorder {
     /// Enable or disable recording at runtime.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
+        BODY_CAPTURE_ENABLED.store(enabled, Ordering::Release);
     }
 
     /// Configured ring capacity.
@@ -193,6 +258,8 @@ mod tests {
                 latency_us: 100 + i,
                 fault: None,
                 physics: None,
+                target: None,
+                request_body: None,
             });
         }
 

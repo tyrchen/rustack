@@ -94,8 +94,8 @@ fn dispatch(
     op: DynamoDBOperation,
     body: &[u8],
 ) -> Result<http::Response<DynamoDBResponseBody>, DynamoDBError> {
-    // Generate a request ID for responses.
-    let request_id = uuid::Uuid::new_v4().to_string();
+    // Generate a deterministic simulation-compatible request ID without OS CSPRNG syscall.
+    let request_id = rustack_core::rng::global().next_uuid_v4();
 
     match op {
         DynamoDBOperation::CreateTable => {
@@ -278,6 +278,7 @@ fn dispatch(
                     exact_rcu: rcu,
                     exact_wcu: 0.0,
                     stale_read_served: false,
+                    request_body: None,
                 },
             )
         }
@@ -311,6 +312,7 @@ fn dispatch(
                     exact_rcu: 0.0,
                     exact_wcu: wcu,
                     stale_read_served: false,
+                    request_body: None,
                 },
             )
         }

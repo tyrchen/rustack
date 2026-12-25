@@ -6,7 +6,6 @@
 
 use std::str::FromStr;
 
-use chrono::Utc;
 use rustack_s3_model::{
     error::{S3Error, S3ErrorCode},
     input::{
@@ -315,7 +314,7 @@ impl RustackS3 {
             part_number: part_number as u32,
             etag: write_result.etag.clone(),
             size: write_result.size,
-            last_modified: Utc::now(),
+            last_modified: rustack_core::clock::global().now_utc(),
             checksum,
         };
 
@@ -387,7 +386,7 @@ impl RustackS3 {
             part_number: part_number as u32,
             etag: write_result.etag.clone(),
             size: write_result.size,
-            last_modified: Utc::now(),
+            last_modified: rustack_core::clock::global().now_utc(),
             checksum: None,
         };
 
@@ -402,7 +401,7 @@ impl RustackS3 {
             checksum_sha1: None,
             checksum_sha256: None,
             e_tag: Some(write_result.etag),
-            last_modified: Some(Utc::now()),
+            last_modified: Some(rustack_core::clock::global().now_utc()),
         };
 
         Ok(UploadPartCopyOutput {
@@ -568,7 +567,7 @@ impl RustackS3 {
             version_id: version_id.clone(),
             etag: prepared.result.etag.clone(),
             size: prepared.result.size,
-            last_modified: Utc::now(),
+            last_modified: rustack_core::clock::global().now_utc(),
             storage_class: upload.storage_class.clone(),
             metadata: upload.metadata.clone(),
             owner: upload.owner.clone(),

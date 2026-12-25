@@ -153,6 +153,31 @@ pub struct FinOpsBaseline {
     pub by_service_monthly_usd: BTreeMap<String, f64>,
 }
 
+/// What-If AWS billing optimization scenario comparing On-Demand vs alternative architectures.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhatIfScenario {
+    /// Scenario name (e.g. `"ddb_provisioned_autoscaling_70pct"`).
+    pub name: &'static str,
+    /// Human-readable recommendation summary.
+    pub description: &'static str,
+    /// Current projected monthly USD spend.
+    pub current_monthly_usd: f64,
+    /// Alternative architecture projected monthly USD spend.
+    pub projected_monthly_usd: f64,
+    /// Estimated monthly USD savings (positive = cheaper).
+    pub monthly_savings_usd: f64,
+}
+
+/// Complete What-If AWS bill optimizer output (`GET /_rustack/finops/what-if`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhatIfReport {
+    /// Current On-Demand projected monthly USD spend.
+    pub current_monthly_usd: f64,
+    /// Evaluated architectural cost-optimization scenarios.
+    pub scenarios: Vec<WhatIfScenario>,
+}
 /// Cost regression diff comparing the current workload against a saved [`FinOpsBaseline`].
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -298,6 +323,88 @@ impl FinOpsTracker {
     pub fn reset(&self, now_ms: i64) {
         self.entries.clear();
         self.started_at_ms.store(now_ms, Ordering::Release);
+    }
+
+    /// Simulate alternative AWS pricing & architecture models against the
+    /// currently observed workload (`GET /_rustack/finops/what-if`).
+    #[must_use]
+    pub fn what_if_report(
+        &self,
+        now_ms: i64,
+        ddb_storage_bytes: u64,
+        s3_storage_bytes: u64,
+    ) -> WhatIfReport {
+        let cur = self.report(now_ms, ddb_storage_bytes, s3_storage_bytes);
+        let ddb_monthly = cur
+            .by_service
+            .get("dynamodb")
+            .map_or(0.0, |s| s.projected_monthly_usd);
+        let s3_monthly = cur
+            .by_service
+            .get("s3")
+            .map_or(0.0, |s| s.projected_monthly_usd);
+        let other_monthly = (cur.projected_monthly_usd - ddb_monthly - s3_monthly).max(0.0);
+
+        // 1. DynamoDB Provisioned Capacity + AutoScaling (70% target utilization):
+        // AWS provisioned WCU/RCU is ~5.2x cheaper per unit at steady load; at 70% utilization
+        // effective savings is ~65% on DynamoDB request spend (storage unchanged).
+        #[allow(clippy::cast_precision_loss)]
+        let ddb_storage = (ddb_storage_bytes as f64 / BYTES_PER_GB) * DDB_USD_PER_GB_MONTH;
+        let ddb_req_monthly = (ddb_monthly - ddb_storage).max(0.0);
+        let prov_ddb_monthly = ddb_storage + ddb_req_monthly * 0.35;
+        let prov_total = other_monthly + s3_monthly + prov_ddb_monthly;
+
+        // 2. Adding a Read-Through Cache (DAX / ElastiCache) absorbing 80% of DynamoDB reads.
+        let read_units = cur.by_service.get("dynamodb").map_or(0.0, |s| s.rcu);
+        let write_units = cur.by_service.get("dynamodb").map_or(0.0, |s| s.wcu);
+        let read_cost = read_units * DDB_USD_PER_RCU;
+        let write_cost = write_units * DDB_USD_PER_WCU;
+        let rcu_share = if read_cost + write_cost > 0.0 {
+            read_cost / (read_cost + write_cost)
+        } else {
+            0.0
+        };
+        let cache_node_usd = 45.0; // ~t4g.medium / small cache node baseline
+        let cached_ddb_monthly =
+            ddb_monthly - (ddb_req_monthly * rcu_share * 0.80) + cache_node_usd;
+        let cached_total = other_monthly + s3_monthly + cached_ddb_monthly;
+
+        // 3. S3 Intelligent-Tiering (saves ~40% on infrequent storage footprint).
+        #[allow(clippy::cast_precision_loss)]
+        let s3_storage = (s3_storage_bytes as f64 / BYTES_PER_GB) * S3_USD_PER_GB_MONTH;
+        let s3_it_total = cur.projected_monthly_usd - (s3_storage * 0.40);
+
+        let scenarios = vec![
+            WhatIfScenario {
+                name: "ddb_provisioned_autoscaling_70pct",
+                description: "Switch steady DynamoDB tables from On-Demand to Provisioned + 70% \
+                              AutoScaling",
+                current_monthly_usd: cur.projected_monthly_usd,
+                projected_monthly_usd: prov_total,
+                monthly_savings_usd: cur.projected_monthly_usd - prov_total,
+            },
+            WhatIfScenario {
+                name: "ddb_read_cache_80pct_hit",
+                description: "Front read-heavy DynamoDB tables with an 80% hit-rate cache (incl. \
+                              USD 45/mo node)",
+                current_monthly_usd: cur.projected_monthly_usd,
+                projected_monthly_usd: cached_total,
+                monthly_savings_usd: cur.projected_monthly_usd - cached_total,
+            },
+            WhatIfScenario {
+                name: "s3_intelligent_tiering",
+                description: "Move cold S3 prefixes to Intelligent-Tiering (~40% storage \
+                              reduction)",
+                current_monthly_usd: cur.projected_monthly_usd,
+                projected_monthly_usd: s3_it_total,
+                monthly_savings_usd: cur.projected_monthly_usd - s3_it_total,
+            },
+        ];
+
+        WhatIfReport {
+            current_monthly_usd: cur.projected_monthly_usd,
+            scenarios,
+        }
     }
 
     /// Generate a full FinOps report with Top-10 hotspots and 30-day projection.
