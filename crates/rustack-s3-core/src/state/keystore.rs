@@ -7,9 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::Utc;
 use tracing::debug;
-use uuid::Uuid;
 
 use super::object::{ObjectVersion, Owner, S3DeleteMarker, S3Object};
 
@@ -511,7 +509,7 @@ impl VersionedKeyStore {
         let dm = S3DeleteMarker {
             key: key.to_owned(),
             version_id: version_id.clone(),
-            last_modified: Utc::now(),
+            last_modified: rustack_core::clock::global().now_utc(),
             owner: owner.clone(),
         };
 
@@ -799,7 +797,7 @@ fn list_from_btree_map<V>(
 
 /// Generate a unique version ID for versioned objects / delete markers.
 fn generate_version_id() -> String {
-    Uuid::new_v4().to_string()
+    rustack_core::rng::global().next_uuid_v4()
 }
 
 // ---------------------------------------------------------------------------
@@ -819,7 +817,7 @@ mod tests {
             version_id: "null".to_owned(),
             etag: format!("\"etag-{key}\""),
             size: 100,
-            last_modified: Utc::now(),
+            last_modified: rustack_core::clock::global().now_utc(),
             storage_class: "STANDARD".to_owned(),
             metadata: ObjectMetadata::default(),
             owner: Owner::default(),

@@ -252,7 +252,7 @@ impl S3Bucket {
         Self {
             name,
             region,
-            creation_date: Utc::now(),
+            creation_date: rustack_core::clock::global().now_utc(),
             owner,
             objects: RwLock::new(ObjectStore::default()),
             multipart_uploads: DashMap::new(),

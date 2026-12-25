@@ -128,6 +128,8 @@ pub struct LivePolicyResolution {
     pub session_expired: bool,
     /// Identity-based policies attached to the resolved IAM user/role/session.
     pub identity_policies: Vec<PolicyDocument>,
+    /// Optional IAM permissions boundary policies (evaluated as Identity Allow ∩ Boundary Allow).
+    pub permission_boundaries: Vec<PolicyDocument>,
     /// Resource-based policies (e.g. S3 Bucket Policy / SQS Queue Policy) attached to the target.
     pub resource_policies: Vec<PolicyDocument>,
 }
@@ -358,12 +360,24 @@ impl IamEvaluator {
         }
 
         if !explicitly_denied && let Some(ref resolved) = live {
+            let mut identity_allowed = explicitly_allowed;
             eval_documents(
                 resolved.identity_policies.iter(),
                 ctx,
-                &mut explicitly_allowed,
+                &mut identity_allowed,
                 &mut explicitly_denied,
             );
+            if !explicitly_denied && !resolved.permission_boundaries.is_empty() {
+                let mut boundary_allowed = false;
+                eval_documents(
+                    resolved.permission_boundaries.iter(),
+                    ctx,
+                    &mut boundary_allowed,
+                    &mut explicitly_denied,
+                );
+                identity_allowed = identity_allowed && boundary_allowed;
+            }
+            explicitly_allowed = identity_allowed;
             if !explicitly_denied {
                 eval_documents(
                     resolved.resource_policies.iter(),

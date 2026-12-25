@@ -441,6 +441,29 @@ impl RuntimeWorkers {
         self.hot_snapshots.lock().await.remove(name).is_some()
     }
 
+    /// Delete all DynamoDB tables and S3 buckets belonging to an isolated
+    /// `X-Rustack-Namespace`, returning `(deleted_tables, deleted_buckets)`.
+    pub(crate) fn cleanup_namespace(&self, ns: &str) -> (usize, usize) {
+        let Some(norm) = rustack_core::tenant::normalize_isolated_namespace(ns) else {
+            return (0, 0);
+        };
+        #[cfg(feature = "dynamodb")]
+        let deleted_tables = self.dynamodb.as_ref().map_or(0, |d| {
+            d.delete_tables_with_prefix(&rustack_core::tenant::dynamodb_namespace_prefix(norm))
+        });
+        #[cfg(not(feature = "dynamodb"))]
+        let deleted_tables = 0usize;
+
+        #[cfg(feature = "s3")]
+        let deleted_buckets = self.s3.as_ref().map_or(0, |s| {
+            s.delete_buckets_with_prefix(&rustack_core::tenant::s3_namespace_prefix(norm))
+        });
+        #[cfg(not(feature = "s3"))]
+        let deleted_buckets = 0usize;
+
+        (deleted_tables, deleted_buckets)
+    }
+
     /// Collect live data-plane statistics for `GET /_rustack/admin/stats`.
     pub(crate) fn admin_stats(&self) -> serde_json::Value {
         let mut out = serde_json::Map::new();

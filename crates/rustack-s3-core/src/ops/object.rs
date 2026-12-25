@@ -6,7 +6,6 @@
 use std::{collections::HashMap, str::FromStr};
 
 use bytes::Bytes;
-use chrono::Utc;
 use rustack_s3_model::{
     error::{S3Error, S3ErrorCode},
     input::{
@@ -211,7 +210,7 @@ fn check_object_lock_for_delete(
     }
 
     if let Some(retain_until) = obj.metadata.object_lock_retain_until {
-        if retain_until > Utc::now() {
+        if retain_until > rustack_core::clock::global().now_utc() {
             let is_governance = obj.metadata.object_lock_mode.as_deref() == Some("GOVERNANCE");
             if is_governance && bypass_governance {
                 // GOVERNANCE mode retention can be bypassed.
@@ -225,6 +224,81 @@ fn check_object_lock_for_delete(
     }
 
     Ok(())
+}
+
+/// Evaluate bucket Lifecycle rules against `SimClock` for object reads.
+///
+/// - If an enabled rule's `Expiration` (`days` or `date`) has elapsed, returns `NoSuchKey`.
+/// - If an enabled rule's `Transition` (`days` or `date`) has elapsed and moves the object into
+///   `GLACIER` or `DEEP_ARCHIVE`, `GetObject` returns `InvalidObjectState` while `HeadObject`
+///   reports the effective transitioned storage class.
+fn evaluate_lifecycle_for_read(
+    bucket: &crate::state::bucket::S3Bucket,
+    key: &str,
+    obj: &S3Object,
+    is_get_object: bool,
+) -> Result<String, S3Error> {
+    let lifecycle_guard = bucket.lifecycle.read();
+    let Some(ref cfg) = *lifecycle_guard else {
+        return Ok(obj.storage_class.clone());
+    };
+    let now = rustack_core::clock::global().now_utc();
+    let age_secs = now.signed_duration_since(obj.last_modified).num_seconds();
+    let mut effective_class = obj.storage_class.clone();
+    let mut best_transition_days: i64 = -1;
+
+    for rule in &cfg.rules {
+        if rule.status != rustack_s3_model::types::ExpirationStatus::Enabled {
+            continue;
+        }
+        let prefix = rule
+            .filter
+            .as_ref()
+            .and_then(|f| {
+                f.prefix
+                    .as_deref()
+                    .or_else(|| f.and.as_ref().and_then(|a| a.prefix.as_deref()))
+            })
+            .or(rule.prefix.as_deref())
+            .unwrap_or("");
+        if !prefix.is_empty() && !key.starts_with(prefix) {
+            continue;
+        }
+        if let Some(ref exp) = rule.expiration {
+            let expired_by_days = exp
+                .days
+                .is_some_and(|d| d >= 0 && age_secs >= i64::from(d).saturating_mul(86_400));
+            let expired_by_date = exp.date.is_some_and(|dt| now >= dt);
+            if expired_by_days || expired_by_date {
+                return Err(S3ServiceError::NoSuchKey {
+                    key: key.to_owned(),
+                }
+                .into_s3_error());
+            }
+        }
+        for tr in &rule.transitions {
+            let triggered_days = tr
+                .days
+                .filter(|&d| d >= 0 && age_secs >= i64::from(d).saturating_mul(86_400))
+                .map(i64::from);
+            let triggered_date = tr.date.filter(|&dt| now >= dt).map(|_| i64::MAX);
+            if let Some(rank) = triggered_days.or(triggered_date)
+                && rank >= best_transition_days
+                && let Some(ref sc) = tr.storage_class
+            {
+                best_transition_days = rank;
+                sc.as_str().clone_into(&mut effective_class);
+            }
+        }
+    }
+
+    if is_get_object && matches!(effective_class.as_str(), "GLACIER" | "DEEP_ARCHIVE") {
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidObjectState,
+            "The operation is not valid for the object's storage class",
+        ));
+    }
+    Ok(effective_class)
 }
 
 // AWS S3 DTOs use signed integers (i32/i64) for inherently non-negative values
@@ -317,7 +391,7 @@ impl RustackS3 {
             version_id: version_id.clone(),
             etag: prepared.result.etag.clone(),
             size: prepared.result.size,
-            last_modified: Utc::now(),
+            last_modified: rustack_core::clock::global().now_utc(),
             storage_class: input
                 .storage_class
                 .as_ref()
@@ -440,6 +514,7 @@ impl RustackS3 {
 
             let store = bucket.objects.read();
             let obj = lookup_object(&store, &key, version_id_param.as_deref())?;
+            let effective_storage_class = evaluate_lifecycle_for_read(&bucket, &key, obj, true)?;
 
             // Conditional request checks.
             check_read_preconditions(
@@ -462,7 +537,7 @@ impl RustackS3 {
                 obj.etag.clone(),
                 obj.last_modified,
                 version_id_opt,
-                obj.storage_class.clone(),
+                effective_storage_class,
                 obj.metadata.clone(),
                 obj.parts_count,
                 obj.checksum.clone(),
@@ -608,6 +683,7 @@ impl RustackS3 {
 
         let store = bucket.objects.read();
         let obj = lookup_object(&store, &key, version_id_param.as_deref())?;
+        let effective_storage_class = evaluate_lifecycle_for_read(&bucket, &key, obj, false)?;
 
         // Conditional request checks (matching GetObject semantics).
         check_read_preconditions(
@@ -705,7 +781,7 @@ impl RustackS3 {
                 .sse_algorithm
                 .as_deref()
                 .map(ServerSideEncryption::from),
-            storage_class: Some(StorageClass::from(obj.storage_class.as_str())),
+            storage_class: Some(StorageClass::from(effective_storage_class.as_str())),
             version_id: obj_version_id,
             ..HeadObjectOutput::default()
         };
@@ -966,7 +1042,7 @@ impl RustackS3 {
             .as_ref()
             .map_or_else(|| "STANDARD".to_owned(), StorageClass::as_str_owned);
 
-        let now = Utc::now();
+        let now = rustack_core::clock::global().now_utc();
         let dst_obj = S3Object {
             key: dst_key.clone(),
             version_id: dst_version_id.clone(),
@@ -1554,8 +1630,8 @@ mod tests {
         assert_eq!(head_invalid_range.code, S3ErrorCode::InvalidRange);
 
         // Conditional headers on HEAD and GET: If-Match / If-None-Match / date preconditions.
-        let past = Utc::now() - chrono::Duration::hours(1);
-        let future = Utc::now() + chrono::Duration::hours(1);
+        let past = chrono::Utc::now() - chrono::Duration::hours(1);
+        let future = chrono::Utc::now() + chrono::Duration::hours(1);
 
         let err_unmod = provider
             .handle_head_object(HeadObjectInput {
@@ -1735,7 +1811,9 @@ mod tests {
                 bucket: "copy-cond".to_owned(),
                 key: "dst.txt".to_owned(),
                 copy_source: "/copy-cond/src.txt".to_owned(),
-                copy_source_if_modified_since: Some(Utc::now() + chrono::Duration::hours(1)),
+                copy_source_if_modified_since: Some(
+                    chrono::Utc::now() + chrono::Duration::hours(1),
+                ),
                 ..Default::default()
             })
             .await
@@ -1748,7 +1826,9 @@ mod tests {
                 bucket: "copy-cond".to_owned(),
                 key: "dst.txt".to_owned(),
                 copy_source: "/copy-cond/src.txt".to_owned(),
-                copy_source_if_unmodified_since: Some(Utc::now() - chrono::Duration::hours(1)),
+                copy_source_if_unmodified_since: Some(
+                    chrono::Utc::now() - chrono::Duration::hours(1),
+                ),
                 ..Default::default()
             })
             .await
@@ -1780,5 +1860,117 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, S3ErrorCode::PreconditionFailed);
+    }
+
+    #[tokio::test]
+    async fn test_should_expire_and_archive_objects_when_sim_clock_advances() {
+        use rustack_s3_model::types::{
+            BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule,
+            LifecycleRuleFilter, Transition, TransitionStorageClass,
+        };
+
+        let clock = rustack_core::clock::global();
+        clock.reset();
+        let s3 = test_provider().await;
+        s3.state
+            .create_bucket(
+                "lc-bucket".to_owned(),
+                "us-east-1".to_owned(),
+                InternalOwner::default(),
+            )
+            .unwrap();
+
+        {
+            let bucket = s3.state.get_bucket("lc-bucket").unwrap();
+            *bucket.lifecycle.write() = Some(BucketLifecycleConfiguration {
+                rules: vec![
+                    LifecycleRule {
+                        id: Some("archive-cold".to_owned()),
+                        status: ExpirationStatus::Enabled,
+                        filter: Some(LifecycleRuleFilter {
+                            prefix: Some("archive/".to_owned()),
+                            ..Default::default()
+                        }),
+                        transitions: vec![Transition {
+                            days: Some(30),
+                            date: None,
+                            storage_class: Some(TransitionStorageClass::Glacier),
+                        }],
+                        ..Default::default()
+                    },
+                    LifecycleRule {
+                        id: Some("expire-tmp".to_owned()),
+                        status: ExpirationStatus::Enabled,
+                        filter: Some(LifecycleRuleFilter {
+                            prefix: Some("tmp/".to_owned()),
+                            ..Default::default()
+                        }),
+                        expiration: Some(LifecycleExpiration {
+                            days: Some(7),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ],
+            });
+        }
+
+        for k in ["tmp/a.txt", "archive/b.txt"] {
+            s3.handle_put_object(PutObjectInput {
+                bucket: "lc-bucket".to_owned(),
+                key: k.to_owned(),
+                body: Some(StreamingBlob::new(Bytes::from_static(b"hello"))),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        // Advance SimClock by 10 days: tmp/a.txt expires, archive/b.txt still readable.
+        clock.advance_millis(10 * 86_400 * 1_000);
+        let expired = s3
+            .handle_get_object(GetObjectInput {
+                bucket: "lc-bucket".to_owned(),
+                key: "tmp/a.txt".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(expired.code, S3ErrorCode::NoSuchKey);
+        assert!(
+            s3.handle_get_object(GetObjectInput {
+                bucket: "lc-bucket".to_owned(),
+                key: "archive/b.txt".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .is_ok()
+        );
+
+        // Advance another 25 days (total 35 days): archive/b.txt moves to GLACIER.
+        clock.advance_millis(25 * 86_400 * 1_000);
+        let head = s3
+            .handle_head_object(HeadObjectInput {
+                bucket: "lc-bucket".to_owned(),
+                key: "archive/b.txt".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            head.storage_class.as_ref().map(StorageClass::as_str),
+            Some("GLACIER")
+        );
+        let archived = s3
+            .handle_get_object(GetObjectInput {
+                bucket: "lc-bucket".to_owned(),
+                key: "archive/b.txt".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(archived.code, S3ErrorCode::InvalidObjectState);
+
+        clock.reset();
     }
 }

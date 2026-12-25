@@ -367,9 +367,15 @@ impl ControlPlane {
                 return *resp;
             }
             let removed = self.namespaces.remove(ns);
+            let (deleted_tables, deleted_buckets) = self.workers.cleanup_namespace(ns);
             return json_response(
                 StatusCode::OK,
-                &serde_json::json!({ "namespace": ns, "removed": removed }),
+                &serde_json::json!({
+                    "namespace": ns,
+                    "removed": removed,
+                    "deletedTables": deleted_tables,
+                    "deletedBuckets": deleted_buckets,
+                }),
             );
         }
         method_not_allowed("GET, DELETE", "namespaces supports GET and DELETE")

@@ -681,7 +681,7 @@ impl QueueActor {
             return Err(SqsError::internal_error("Storage type mismatch"));
         };
 
-        let message_id = uuid::Uuid::new_v4().to_string();
+        let message_id = rustack_core::rng::global().next_uuid_v4();
         let body_md5 = md5_of_body(&input.message_body);
         let attr_md5 = md5_of_message_attributes(&input.message_attributes);
 
@@ -780,7 +780,7 @@ impl QueueActor {
             DedupKey::Queue(dedup_id)
         };
 
-        let message_id = uuid::Uuid::new_v4().to_string();
+        let message_id = rustack_core::rng::global().next_uuid_v4();
         let body_md5 = md5_of_body(&input.message_body);
         let attr_md5 = md5_of_message_attributes(&input.message_attributes);
 

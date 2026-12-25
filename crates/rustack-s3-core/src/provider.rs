@@ -129,6 +129,17 @@ impl RustackS3 {
         self.storage.reset();
     }
 
+    /// Remove all buckets (and their stored object bodies) whose names begin
+    /// with `prefix`, returning the count of deleted buckets.
+    #[must_use]
+    pub fn delete_buckets_with_prefix(&self, prefix: &str) -> usize {
+        let removed = self.state.force_delete_buckets_with_prefix(prefix);
+        for name in &removed {
+            self.storage.delete_bucket_data(name);
+        }
+        removed.len()
+    }
+
     /// Collect runtime statistics for `/_rustack/admin/stats`.
     #[must_use]
     pub fn stats(&self) -> S3Stats {

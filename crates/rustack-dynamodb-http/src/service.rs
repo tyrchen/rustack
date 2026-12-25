@@ -86,7 +86,7 @@ impl<H: DynamoDBHandler> hyper::service::Service<http::Request<Incoming>>
     fn call(&self, req: http::Request<Incoming>) -> Self::Future {
         let handler = Arc::clone(&self.handler);
         let config = Arc::clone(&self.config);
-        let request_id = uuid::Uuid::new_v4().to_string();
+        let request_id = rustack_core::rng::global().next_uuid_v4();
 
         Box::pin(async move {
             let response = process_request(req, handler.as_ref(), &config, &request_id).await;
@@ -140,11 +140,93 @@ async fn process_request<H: DynamoDBHandler>(
         return error_to_response(&err, request_id);
     }
 
+    // Optional bounded redacted request capture (zero-cost single atomic check when off).
+    let captured_body = if rustack_core::recorder::is_body_capture_enabled() {
+        std::str::from_utf8(&body)
+            .ok()
+            .map(|s| rustack_core::recorder::redact_sensitive_body(s, 4096))
+    } else {
+        None
+    };
+
+    // Optional data-plane namespace isolation (`X-Rustack-Namespace: <ns>`).
+    let dispatch_body = if let Some(ns) = parts
+        .headers
+        .get("x-rustack-namespace")
+        .and_then(|v| v.to_str().ok())
+        .and_then(rustack_core::tenant::normalize_isolated_namespace)
+    {
+        rewrite_dynamodb_namespace_body(&body, &rustack_core::tenant::dynamodb_namespace_prefix(ns))
+            .unwrap_or(body)
+    } else {
+        body
+    };
+
     // 5. Dispatch to handler.
-    match dispatch_operation(handler, op, body).await {
+    let mut response = match dispatch_operation(handler, op, dispatch_body).await {
         Ok(response) => response,
         Err(err) => error_to_response(&err, request_id),
+    };
+
+    if let Some(redacted) = captured_body {
+        if let Some(telemetry) = response
+            .extensions_mut()
+            .get_mut::<rustack_core::telemetry::RequestTelemetry>()
+        {
+            telemetry.request_body = Some(redacted);
+        } else {
+            response
+                .extensions_mut()
+                .insert(rustack_core::telemetry::RequestTelemetry {
+                    request_body: Some(redacted),
+                    ..rustack_core::telemetry::RequestTelemetry::default()
+                });
+        }
     }
+    response
+}
+
+fn rewrite_dynamodb_namespace_body(body: &Bytes, prefix: &str) -> Option<Bytes> {
+    let mut val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object_mut()?;
+    let mut mutated = false;
+
+    if let Some(serde_json::Value::String(name)) = obj.get_mut("TableName")
+        && !name.starts_with(prefix)
+    {
+        *name = format!("{prefix}{name}");
+        mutated = true;
+    }
+    if let Some(serde_json::Value::Object(req_items)) = obj.get_mut("RequestItems") {
+        let old = std::mem::take(req_items);
+        for (k, v) in old {
+            let scoped = if k.starts_with(prefix) {
+                k
+            } else {
+                format!("{prefix}{k}")
+            };
+            req_items.insert(scoped, v);
+        }
+        mutated = true;
+    }
+    if let Some(serde_json::Value::Array(transact)) = obj.get_mut("TransactItems") {
+        for item in transact {
+            if let Some(map) = item.as_object_mut() {
+                for action in map.values_mut() {
+                    if let Some(serde_json::Value::String(name)) = action.get_mut("TableName")
+                        && !name.starts_with(prefix)
+                    {
+                        *name = format!("{prefix}{name}");
+                        mutated = true;
+                    }
+                }
+            }
+        }
+    }
+    if !mutated {
+        return None;
+    }
+    serde_json::to_vec(&val).ok().map(Bytes::from)
 }
 
 /// Collect the incoming body into a single `Bytes` buffer.

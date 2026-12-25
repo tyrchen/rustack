@@ -648,6 +648,26 @@ impl RustackDynamoDB {
         self.state.reset();
     }
 
+    /// Delete all tables whose name starts with `prefix` (used for namespace
+    /// cleanup), returning how many tables were deleted.
+    #[must_use]
+    pub fn delete_tables_with_prefix(&self, prefix: &str) -> usize {
+        let _operation = self.operation_gate.write();
+        let doomed: Vec<String> = self
+            .state
+            .list_table_names()
+            .into_iter()
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        let mut deleted = 0usize;
+        for name in doomed {
+            if self.state.delete_table(&name).is_ok() {
+                deleted += 1;
+            }
+        }
+        deleted
+    }
+
     /// Collect runtime statistics across all tables for `/_rustack/admin/stats`.
     #[must_use]
     pub fn stats(&self) -> DynamoDBStats {
@@ -950,8 +970,8 @@ impl RustackDynamoDB {
                 PointInTimeRecoverySpecification::default(),
             ),
             arn,
-            table_id: uuid::Uuid::new_v4().to_string(),
-            created_at: chrono::Utc::now(),
+            table_id: rustack_core::rng::global().next_uuid_v4(),
+            created_at: rustack_core::clock::global().now_utc(),
             storage,
         };
 
@@ -2152,7 +2172,21 @@ impl RustackDynamoDB {
             .limit
             .map(|l| usize::try_from(l.max(0)).unwrap_or(usize::MAX));
 
+        let consistent = input.consistent_read.unwrap_or(false);
+        let query_pk = PrimaryKey {
+            partition_key: partition_value.clone(),
+            sort_key: None,
+        };
+        self.enforce_partition_physics(
+            "Query",
+            &table.name,
+            &query_pk,
+            false,
+            if consistent { 1.0 } else { 0.5 },
+        )?;
+
         // Branch: base table query vs. live secondary index (GSI/LSI) query.
+        let lag_ms = self.physics.ddb_eventual_consistency_ms();
         let (mut items, last_evaluated_key, total_scanned_bytes) = if let Some(ref index) =
             target_index
         {
@@ -2173,15 +2207,24 @@ impl RustackDynamoDB {
                 start_pk.sort_key
             };
 
-            let (items, last_key_sort) = table.storage.query(
+            let now_ms = if !consistent && lag_ms > 0 {
+                rustack_core::clock::global().now_millis()
+            } else {
+                0
+            };
+            let (items, last_key_sort, scanned_bytes, stale_reads) = table.storage.query_with_lag(
                 &partition_value,
                 sort_condition.as_ref(),
                 scan_forward,
                 limit,
                 exclusive_start_sort.as_ref(),
+                consistent,
+                lag_ms,
+                now_ms,
             );
-
-            let scanned_bytes: u64 = items.iter().map(calculate_item_size).sum();
+            for _ in 0..stale_reads {
+                self.physics.record_stale_read();
+            }
 
             let last_evaluated_key = last_key_sort.map(|pk| {
                 let sort_av = pk
@@ -2386,6 +2429,23 @@ impl RustackDynamoDB {
         // Validate and extract parallel scan parameters.
         let (segment, total_segments) = validate_parallel_scan(&input, exclusive_start.as_ref())?;
 
+        let consistent_read = input.consistent_read.unwrap_or(false);
+        let lag_ms = self.physics.ddb_eventual_consistency_ms();
+        let now_ms = rustack_core::clock::global().now_millis();
+        if self.physics.is_active() {
+            let scan_key = PrimaryKey {
+                partition_key: AttributeValue::S("__scan__".to_owned()),
+                sort_key: None,
+            };
+            self.enforce_partition_physics(
+                "Scan",
+                &table.name,
+                &scan_key,
+                false,
+                if consistent_read { 1.0 } else { 0.5 },
+            )?;
+        }
+
         let (mut items, last_evaluated_key, total_scanned_bytes) =
             if let Some(ref index) = target_index {
                 index.scan(
@@ -2396,11 +2456,18 @@ impl RustackDynamoDB {
                     total_segments,
                 )
             } else {
-                let (items, last_key) =
-                    table
-                        .storage
-                        .scan(limit, exclusive_start.as_ref(), segment, total_segments);
-                let scanned_bytes: u64 = items.iter().map(calculate_item_size).sum();
+                let (items, last_key, scanned_bytes, stale_reads) = table.storage.scan_with_lag(
+                    limit,
+                    exclusive_start.as_ref(),
+                    segment,
+                    total_segments,
+                    consistent_read,
+                    lag_ms,
+                    now_ms,
+                );
+                for _ in 0..stale_reads {
+                    self.physics.record_stale_read();
+                }
                 let lek = last_key.map(|pk| {
                     let sort_av = pk
                         .sort_key
@@ -2496,7 +2563,7 @@ impl RustackDynamoDB {
 
 impl RustackDynamoDB {
     /// Handle `BatchGetItem`.
-    #[allow(clippy::needless_pass_by_value)]
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn handle_batch_get_item(
         &self,
         input: BatchGetItemInput,
@@ -2566,10 +2633,26 @@ impl RustackDynamoDB {
             remaining_to_process -= process_count;
             let mut table_items = Vec::with_capacity(process_count);
 
+            let mut throttled_keys: Vec<HashMap<String, AttributeValue>> = Vec::new();
             for key in &keys_and_attrs.keys[..process_count] {
                 let pk = extract_primary_key(&table.key_schema, key)
                     .map_err(storage_error_to_dynamodb)?;
-                if let Some(item) = self.get_visible_item(&table, &pk) {
+                if self.physics.is_active()
+                    && self
+                        .enforce_partition_physics(
+                            "BatchGetItem",
+                            table_name,
+                            &pk,
+                            false,
+                            if consistent { 1.0 } else { 0.5 },
+                        )
+                        .is_err()
+                {
+                    throttled_keys.push(key.clone());
+                    continue;
+                }
+                if let Some(item) = self.get_visible_item_with_consistency(&table, &pk, consistent)
+                {
                     capacity.add_read(
                         table_name,
                         read_units(calculate_item_size(&item), consistent),
@@ -2598,6 +2681,9 @@ impl RustackDynamoDB {
                     extract_primary_key(&table.key_schema, key)
                         .map_err(storage_error_to_dynamodb)?;
                 }
+                throttled_keys.extend_from_slice(&keys_and_attrs.keys[process_count..]);
+            }
+            if !throttled_keys.is_empty() {
                 unprocessed_keys.insert(
                     table_name.clone(),
                     KeysAndAttributes {
@@ -2606,7 +2692,7 @@ impl RustackDynamoDB {
                         expression_attribute_names: keys_and_attrs
                             .expression_attribute_names
                             .clone(),
-                        keys: keys_and_attrs.keys[process_count..].to_vec(),
+                        keys: throttled_keys,
                         projection_expression: keys_and_attrs.projection_expression.clone(),
                     },
                 );
@@ -2685,6 +2771,7 @@ impl RustackDynamoDB {
         Ok(tables)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_batch_table_writes(
         &self,
         table: &Arc<DynamoDBTable>,
@@ -2692,6 +2779,7 @@ impl RustackDynamoDB {
         validated_keys: Vec<(PrimaryKey, u64)>,
         capacity: &mut BatchCapacityAccumulator,
         pending_streams: &mut Vec<PreparedChange>,
+        throttled_unprocessed: &mut Vec<WriteRequest>,
     ) {
         let has_indexes = !table.indexes.is_empty();
         let has_streams = table
@@ -2716,6 +2804,10 @@ impl RustackDynamoDB {
                         )
                         .is_err()
                 {
+                    throttled_unprocessed.push(WriteRequest {
+                        put_request: Some(put),
+                        delete_request: None,
+                    });
                     continue;
                 }
                 let old_item = {
@@ -2761,6 +2853,14 @@ impl RustackDynamoDB {
                 // Drop any replaced item outside the per-key stripe lock.
                 drop(old_item);
             } else {
+                if self.physics.is_active()
+                    && self
+                        .enforce_partition_physics("BatchWriteItem", &table.name, &key, true, 1.0)
+                        .is_err()
+                {
+                    throttled_unprocessed.push(wr);
+                    continue;
+                }
                 let old_item = {
                     let _guard = self.key_locks.lock_one(&table.name, &key);
                     let old = table.storage.delete_item(&key);
@@ -2831,18 +2931,23 @@ impl RustackDynamoDB {
         for mut batch_table in validated_tables {
             let process_count = remaining_to_process.min(batch_table.write_requests.len());
             remaining_to_process -= process_count;
-            if process_count < batch_table.write_requests.len() {
-                let tail = batch_table.write_requests.split_off(process_count);
-                unprocessed_items.insert(batch_table.table_name, tail);
+            let mut table_unprocessed = if process_count < batch_table.write_requests.len() {
                 batch_table.validated_keys.truncate(process_count);
-            }
+                batch_table.write_requests.split_off(process_count)
+            } else {
+                Vec::new()
+            };
             self.apply_batch_table_writes(
                 &batch_table.table,
                 batch_table.write_requests,
                 batch_table.validated_keys,
                 &mut capacity,
                 &mut pending_streams,
+                &mut table_unprocessed,
             );
+            if !table_unprocessed.is_empty() {
+                unprocessed_items.insert(batch_table.table_name, table_unprocessed);
+            }
         }
 
         for change in pending_streams {
@@ -3095,7 +3200,7 @@ fn continuous_backups_description(
     let recovery_period_in_days = spec.recovery_period_in_days.unwrap_or(35);
 
     let (recovery_period, earliest, latest) = if pitr_enabled {
-        let now = chrono::Utc::now();
+        let now = rustack_core::clock::global().now_utc();
         let latest = now - chrono::Duration::minutes(5);
         let earliest = now - chrono::Duration::days(i64::from(recovery_period_in_days));
         (
@@ -7133,6 +7238,133 @@ mod tests {
         );
 
         // Clean up global physics/clock state for sibling tests.
+        physics.set_config(PhysicsConfig::for_profile(PhysicsProfile::Instant));
+        clock.reset();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_should_return_unprocessed_items_and_query_scan_stale_reads() {
+        use rustack_core::physics::{PhysicsConfig, PhysicsEngine, PhysicsProfile};
+
+        let clock = rustack_core::clock::global();
+        clock.reset();
+        let mut cfg = PhysicsConfig::for_profile(PhysicsProfile::AwsRealistic);
+        cfg.ddb_partition_wcu_per_sec = 2.0;
+        cfg.ddb_partition_rcu_per_sec = 100.0;
+        cfg.ddb_burst_seconds = 1.0;
+        cfg.ddb_eventual_consistency_ms = 5_000;
+        let physics = Arc::new(PhysicsEngine::new(cfg, 42));
+
+        let mut ddb = RustackDynamoDB::new(DynamoDBConfig::default());
+        ddb.set_physics(Arc::clone(&physics));
+        ddb.handle_create_table(CreateTableInput {
+            table_name: "batch-phys".to_owned(),
+            key_schema: vec![
+                KeySchemaElement {
+                    attribute_name: "pk".to_owned(),
+                    key_type: KeyType::Hash,
+                },
+                KeySchemaElement {
+                    attribute_name: "sk".to_owned(),
+                    key_type: KeyType::Range,
+                },
+            ],
+            attribute_definitions: vec![
+                AttributeDefinition {
+                    attribute_name: "pk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                },
+                AttributeDefinition {
+                    attribute_name: "sk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                },
+            ],
+            billing_mode: Some(BillingMode::PayPerRequest),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // BatchWriteItem with 4 puts on the SAME hot partition pk="hot" with 2 WCU budget:
+        // 2 items succeed and 2 items must be returned in UnprocessedItems!
+        let mut requests = Vec::new();
+        for i in 0..4 {
+            requests.push(WriteRequest {
+                put_request: Some(PutRequest {
+                    item: HashMap::from([
+                        ("pk".to_owned(), AttributeValue::S("hot".to_owned())),
+                        ("sk".to_owned(), AttributeValue::S(format!("k{i}"))),
+                        ("v".to_owned(), AttributeValue::S(format!("val{i}"))),
+                    ]),
+                }),
+                delete_request: None,
+            });
+        }
+        let batch_out = ddb
+            .handle_batch_write_item(BatchWriteItemInput {
+                request_items: HashMap::from([("batch-phys".to_owned(), requests)]),
+                ..Default::default()
+            })
+            .unwrap();
+        let unproc = batch_out
+            .unprocessed_items
+            .get("batch-phys")
+            .map_or(0, Vec::len);
+        assert_eq!(
+            unproc, 2,
+            "hot-partition BatchWriteItem must return throttled writes in UnprocessedItems"
+        );
+
+        // Eventual Query & Scan within 5s lag window see stale empty previous revision;
+        // Strong Query sees the 2 committed items immediately.
+        let eventual_q = ddb
+            .handle_query(QueryInput {
+                table_name: "batch-phys".to_owned(),
+                key_condition_expression: Some("pk = :p".to_owned()),
+                expression_attribute_values: HashMap::from([(
+                    ":p".to_owned(),
+                    AttributeValue::S("hot".to_owned()),
+                )]),
+                consistent_read: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(eventual_q.count, 0);
+
+        let strong_q = ddb
+            .handle_query(QueryInput {
+                table_name: "batch-phys".to_owned(),
+                key_condition_expression: Some("pk = :p".to_owned()),
+                expression_attribute_values: HashMap::from([(
+                    ":p".to_owned(),
+                    AttributeValue::S("hot".to_owned()),
+                )]),
+                consistent_read: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(strong_q.count, 2);
+
+        let eventual_scan = ddb
+            .handle_scan(ScanInput {
+                table_name: "batch-phys".to_owned(),
+                consistent_read: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(eventual_scan.count, 0);
+
+        // Advance SimClock past lag window -> eventual Scan now sees both items!
+        clock.advance_millis(6_000);
+        let caught_up_scan = ddb
+            .handle_scan(ScanInput {
+                table_name: "batch-phys".to_owned(),
+                consistent_read: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(caught_up_scan.count, 2);
+
         physics.set_config(PhysicsConfig::for_profile(PhysicsProfile::Instant));
         clock.reset();
     }

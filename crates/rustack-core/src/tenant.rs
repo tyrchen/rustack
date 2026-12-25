@@ -12,6 +12,47 @@ use serde::Serialize;
 /// Default namespace when no `X-Rustack-Namespace` header is supplied.
 pub const DEFAULT_NAMESPACE: &str = "default";
 
+/// Validate and normalize an `X-Rustack-Namespace` header value.
+///
+/// Returns `None` for empty, `"default"`, or invalid characters.
+#[must_use]
+pub fn normalize_isolated_namespace(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == DEFAULT_NAMESPACE
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Compute the DynamoDB table name prefix (`__ns__{ns}__`) for an isolated namespace.
+#[must_use]
+pub fn dynamodb_namespace_prefix(ns: &str) -> String {
+    format!("__ns__{ns}__")
+}
+
+/// Compute an S3-bucket-valid namespace prefix (`ns-{slug}-`, lowercase ASCII
+/// letters, digits, and hyphens only).
+#[must_use]
+pub fn s3_namespace_prefix(ns: &str) -> String {
+    let slug: String = ns
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                b.to_ascii_lowercase() as char
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("ns-{slug}-")
+}
+
 /// Multi-tenant request scope.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TenantScope {

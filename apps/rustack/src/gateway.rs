@@ -324,13 +324,19 @@ impl GatewayService {
 type BoxedGatewayFuture =
     Pin<Box<dyn Future<Output = Result<Response<GatewayBody>, Infallible>> + Send>>;
 
+struct RecorderHint {
+    method: Box<str>,
+    path: Box<str>,
+    target: Option<Box<str>>,
+}
+
 struct RequestMeta {
     service: &'static str,
     operation: Cow<'static, str>,
     resource: Option<Box<str>>,
     key: Option<Box<str>>,
     is_write: bool,
-    recorder: Option<(Box<str>, Box<str>)>,
+    recorder: Option<RecorderHint>,
     content_length: u64,
     principal: Option<Box<str>>,
     session_token: Option<Box<str>>,
@@ -354,7 +360,7 @@ impl Service<http::Request<Incoming>> for GatewayService {
     type Error = Infallible;
     type Future = BoxedGatewayFuture;
 
-    fn call(&self, req: http::Request<Incoming>) -> Self::Future {
+    fn call(&self, mut req: http::Request<Incoming>) -> Self::Future {
         let req_path = req.uri().path();
         if ControlPlane::owns_path(req_path) {
             let control = Arc::clone(&self.control);
@@ -391,6 +397,9 @@ impl Service<http::Request<Incoming>> for GatewayService {
             .position(|service| service.matches(&req));
         let selected = selected_idx.map(|idx| &self.services[idx]);
         let selected_name = selected.map(|service| service.name());
+        if selected_name == Some("s3") {
+            rewrite_s3_namespace_uri(&mut req);
+        }
         let meta = selected_name.map(|svc| extract_request_meta(svc, &req, &self.control));
 
         if let Some(ref m) = meta {
@@ -708,9 +717,15 @@ fn record_observation(
         });
     }
     if control.recorder.is_enabled() {
-        let (method, path) = meta.recorder.as_ref().map_or_else(
-            || ("UNKNOWN".to_owned(), "/".to_owned()),
-            |(m, p)| (m.to_string(), p.to_string()),
+        let (method, path, target) = meta.recorder.as_ref().map_or_else(
+            || ("UNKNOWN".to_owned(), "/".to_owned(), None),
+            |h| {
+                (
+                    h.method.to_string(),
+                    h.path.to_string(),
+                    h.target.as_deref().map(str::to_owned),
+                )
+            },
         );
         control.recorder.record(RecordedRequest {
             seq: 0,
@@ -724,6 +739,8 @@ fn record_observation(
             latency_us,
             fault: fault.map(str::to_owned),
             physics: physics.map(str::to_owned),
+            target,
+            request_body: telemetry.and_then(|t| t.request_body.clone()),
         });
     }
 }
@@ -818,11 +835,14 @@ fn extract_request_meta(
     } else {
         None
     };
-    let recorder = control.recorder.is_enabled().then(|| {
-        (
-            Box::from(req.method().as_str()),
-            Box::from(req.uri().path()),
-        )
+    let recorder = control.recorder.is_enabled().then(|| RecorderHint {
+        method: Box::from(req.method().as_str()),
+        path: Box::from(req.uri().path()),
+        target: req
+            .headers()
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .map(Box::from),
     });
 
     if service == "s3" {
@@ -891,6 +911,35 @@ fn extract_request_meta(
         region,
         az,
         trace,
+    }
+}
+
+fn rewrite_s3_namespace_uri(req: &mut http::Request<Incoming>) {
+    let Some(ns) = req
+        .headers()
+        .get("x-rustack-namespace")
+        .and_then(|v| v.to_str().ok())
+        .and_then(rustack_core::tenant::normalize_isolated_namespace)
+    else {
+        return;
+    };
+    let prefix = rustack_core::tenant::s3_namespace_prefix(ns);
+    let path = req.uri().path();
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.starts_with(&prefix) {
+        return;
+    }
+    let new_path = format!("/{prefix}{trimmed}");
+    let new_pq = match req.uri().query() {
+        Some(q) => format!("{new_path}?{q}"),
+        None => new_path,
+    };
+    let mut parts = req.uri().clone().into_parts();
+    if let Ok(pq) = new_pq.parse::<http::uri::PathAndQuery>() {
+        parts.path_and_query = Some(pq);
+        if let Ok(uri) = http::Uri::from_parts(parts) {
+            *req.uri_mut() = uri;
+        }
     }
 }
 
