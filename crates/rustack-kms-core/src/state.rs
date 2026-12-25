@@ -79,6 +79,14 @@ impl KmsStore {
         }
     }
 
+    /// Clear all stored keys, aliases, and grants.
+    pub fn clear(&self) {
+        self.keys.clear();
+        self.aliases.clear();
+        self.grants.clear();
+        self.key_grants.clear();
+    }
+
     /// Get a key by ID.
     pub fn get_key(&self, key_id: &str) -> Option<KmsKey> {
         self.keys.get(key_id).map(|r| r.value().clone())

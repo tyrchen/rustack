@@ -112,6 +112,10 @@ fn u64_to_i32(v: u64) -> i32 {
 // handler layer, even when not all fields are consumed. This is intentional.
 #[allow(clippy::needless_pass_by_value)]
 impl RustackKinesis {
+    /// Clear all in-memory Kinesis streams and shard actors.
+    pub fn reset(&self) {
+        self.streams.clear();
+    }
     /// Create a new Kinesis provider with the given configuration.
     #[must_use]
     pub fn new(config: KinesisConfig) -> Self {

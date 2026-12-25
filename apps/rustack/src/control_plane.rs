@@ -195,6 +195,7 @@ impl ControlPlane {
             || path.starts_with("/_rustack/snapshots/hot/")
             || path == "/_rustack/admin/stats"
             || path == "/_rustack/admin/reset"
+            || path == "/_rustack/lifecycle"
     }
 
     /// Dispatch a `/_rustack/*` control-plane request.
@@ -249,6 +250,15 @@ impl ControlPlane {
                 return *resp;
             }
             return self.handle_admin_reset(&method);
+        }
+        if path == "/_rustack/lifecycle" {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            if !matches!(method, Method::GET | Method::HEAD) {
+                return method_not_allowed("GET, HEAD", "lifecycle requires GET or HEAD");
+            }
+            return json_response(StatusCode::OK, &self.workers.lifecycle_report());
         }
         if path == "/_rustack/recorder" {
             return self.handle_recorder(req).await;
@@ -1139,11 +1149,7 @@ impl ControlPlane {
 }
 
 fn is_valid_snapshot_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    rustack_core::SnapshotName::parse(name).is_ok()
 }
 
 fn handle_ui(method: &Method) -> Response<GatewayBody> {

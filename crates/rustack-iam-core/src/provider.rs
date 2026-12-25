@@ -102,6 +102,11 @@ impl RustackIam {
         self.store.import_snapshot(snapshot);
     }
 
+    /// Clear all IAM users, roles, groups, policies, instance profiles, and access keys.
+    pub fn reset(&self) {
+        self.store.import_snapshot(IamStoreSnapshot::default());
+    }
+
     /// Get a reference to the configuration.
     #[must_use]
     pub fn config(&self) -> &IamConfig {

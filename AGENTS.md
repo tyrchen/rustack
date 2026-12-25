@@ -10,6 +10,25 @@ IMPORTANT: Never enter plan mode automatically!!! Never enter plan mode automati
 - **Polish Bar**: Before declaring work complete, ask whether the result is fully polished, concrete, correct, complete, and elegant. If there is doubt, review the work again and update it.
 - **Honest Status**: Do not claim a task is finished when it is only a first pass, scaffold, or partial draft. State the remaining gaps and keep working unless the user explicitly asks to pause.
 
+### Full Lifecycle Closure (Non-Negotiable PR Review Standard)
+
+Every PR that adds or modifies an AWS service, state store, background worker, or gateway/control-plane boundary MUST close all **9 lifecycle dimensions** — leaving any dimension half-wired is an unconditional merge blocker:
+
+1. **Canonical Typed Identity**: Register in exhaustive `rustack_core::ServiceId` + `ServiceId::descriptor()`, implement `ServiceRouter::service_id()`, and never scatter raw service name strings.
+2. **Validated Domain Value Boundaries**: Validate external inputs once at trust boundaries using strong newtypes (`Arn`, `AccountId`, `AwsRegion`, `NamespaceName`, `SnapshotName`, `OperationName`) rather than raw `String`/`&str`.
+3. **Health & Live Lifecycle Introspection**: Service appears in `/_localstack/health` as `"running"` and `GET /_rustack/lifecycle` reports `"closed": true` with `"closureGaps": []`.
+4. **Full State Reset Closure**: Every stateful service implements `reset()` and registers via `workers.register_resettable(ServiceId::..., ...)` so `POST /_rustack/admin/reset` wipes 100% of its mutable state.
+5. **Snapshot & Restore Closure**: Stateful stores participating in hot/cold snapshots round-trip cleanly with zero state leaks or deadlocks.
+6. **`SimClock` Determinism**: All time-dependent semantics (TTL, visibility timeout, dedup windows, Glacier/Lifecycle expiry, JWT/STS expiry, schedules, chaos time windows) read `rustack_core::clock::global()`.
+7. **Chaos, Physics & Observability**: Requests flow through `FaultRegistry` (including resource-scoped faults), `PhysicsEngine`, Prometheus metrics, FinOps, and W3C tracing.
+8. **Security & IAM Boundary**: Enforces `--iam-mode enforce`, admin vs. read-only token separation, `#![forbid(unsafe_code)]`, and panic-free boundary parsing.
+9. **Ordered Quiescence & Graceful Shutdown**: Every background loop implements `rustack_core::BackgroundWorker` and drains cleanly before snapshot capture and on `SIGTERM`.
+
+Mandatory automated verification before opening or approving any PR:
+- `make check-lifecycle` (enforces `ServiceId`, `LifecycleReport`, domain newtypes, full reset closure across all services, snapshot boundary, auth boundary, and `SIGTERM` graceful exit)
+- `make test-e2e` (504+ orthogonal black-box runtime E2E tests)
+- `cargo +nightly fmt` and `cargo clippy --all-targets -- -D warnings` with zero warnings
+
 ### Code Quality
 
 - **SOLID and DRY Principles**: Maintain clean, maintainable code following SOLID and DRY principles

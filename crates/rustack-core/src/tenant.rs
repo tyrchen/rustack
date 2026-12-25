@@ -1,7 +1,7 @@
 //! Multi-tenant isolation scope (`Account × Region × Namespace`).
 //!
 //! Extracts `(account_id, region, namespace)` from incoming AWS requests
-//! (SigV4 `Authorization` credential scope + `X-Rustack-Namespace` header) and
+//! (`SigV4` `Authorization` credential scope + `X-Rustack-Namespace` header) and
 //! tracks active namespaces for zero-interference parallel CI runs.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,7 +30,7 @@ pub fn normalize_isolated_namespace(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-/// Compute the DynamoDB table name prefix (`__ns__{ns}__`) for an isolated namespace.
+/// Compute the `DynamoDB` table name prefix (`__ns__{ns}__`) for an isolated namespace.
 #[must_use]
 pub fn dynamodb_namespace_prefix(ns: &str) -> String {
     format!("__ns__{ns}__")

@@ -67,7 +67,14 @@ test:
 test-e2e:
 	@cargo test -p rustack-cli --test full_runtime_e2e -- --test-threads=8
 
-.PHONY: test-e2e
+check-lifecycle:
+	@cargo test -p rustack-core --lib service_id
+	@cargo test -p rustack-core --lib lifecycle
+	@cargo test -p rustack-core --lib types
+	@cargo test -p rustack-cli --test lifecycle_closure_contract
+	@cargo clippy -p rustack-core --all-targets -- -D warnings
+
+.PHONY: test-e2e check-lifecycle
 
 fmt:
 	@cargo +nightly fmt

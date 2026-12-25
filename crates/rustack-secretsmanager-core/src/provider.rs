@@ -81,6 +81,11 @@ impl RustackSecretsManager {
         }
     }
 
+    /// Clear all in-memory secrets and versions.
+    pub fn reset(&self) {
+        self.store.secrets().clear();
+    }
+
     /// Attach a KMS crypto port so secrets are envelope-encrypted with real KMS keys.
     #[must_use]
     pub fn with_kms_crypto(mut self, crypto: std::sync::Arc<dyn SecretsKmsCrypto>) -> Self {

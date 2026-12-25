@@ -1,0 +1,278 @@
+//! First-class CLI subcommands (`doctor`, `env`, `bench`, `chaos run`, `replay`, `tls trust`,
+//! `deploy`).
+//!
+//! Keeps zero-arg server startup 100% backward compatible while turning the
+//! single `rustack` binary into an all-in-one AWS simulation, anti-Coordinated-Omission
+//! benchmark, golden chaos drill, trace replay, and declarative deploy platform.
+
+mod bench;
+mod chaos;
+mod deploy;
+mod http_client;
+mod replay;
+
+use std::{
+    net::TcpListener as StdTcpListener,
+    path::{Path, PathBuf},
+};
+
+use anyhow::Result;
+use bench::run_bench;
+use chaos::run_chaos_scenario;
+use deploy::run_deploy;
+use http::{Method, StatusCode};
+use http_client::http_request;
+use replay::run_replay;
+
+const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:4566";
+
+/// Subcommand arguments parsed from CLI argv.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Subcommand {
+    /// Inspect host readiness and print benchmark tuning recommendations.
+    Doctor,
+    /// Print shell `export` lines for AWS SDKs targeting Rustack.
+    Env {
+        endpoint: String,
+        region: String,
+        tls: bool,
+    },
+    /// Built-in high-concurrency AWS workload benchmark runner (closed-loop or
+    /// open-loop constant arrival rate via `--rate <RPS>`).
+    Bench {
+        workload: String,
+        endpoint: String,
+        concurrency: usize,
+        duration_secs: u64,
+        target_rps: Option<u64>,
+    },
+    /// Execute a declarative YAML/JSON chaos scenario or built-in Golden Preset
+    /// and verify invariants, optionally exporting JUnit XML / Markdown CI reports.
+    ChaosRun {
+        scenario_path: Option<PathBuf>,
+        preset: Option<String>,
+        endpoint: String,
+        admin_token: Option<String>,
+        junit_path: Option<PathBuf>,
+        markdown_path: Option<PathBuf>,
+    },
+    /// Replay a recorded JSONL request trace (with `X-Amz-Target` and body)
+    /// against a target Rustack endpoint.
+    Replay {
+        trace_path: PathBuf,
+        endpoint: String,
+        speed: f64,
+    },
+    /// Generate a local TLS certificate + key and print OS/SDK trust instructions.
+    TlsTrust { dir: PathBuf },
+    /// Provision AWS resources from a declarative CloudFormation / SAM / Stack YAML/JSON template.
+    Deploy {
+        template_path: PathBuf,
+        endpoint: String,
+        snapshot: Option<String>,
+        admin_token: Option<String>,
+    },
+}
+
+/// Dispatch one parsed [`Subcommand`].
+pub(crate) async fn run_subcommand(cmd: Subcommand) -> Result<()> {
+    match cmd {
+        Subcommand::Doctor => run_doctor().await,
+        Subcommand::Env {
+            endpoint,
+            region,
+            tls,
+        } => {
+            run_env(&endpoint, &region, tls);
+            Ok(())
+        }
+        Subcommand::Bench {
+            workload,
+            endpoint,
+            concurrency,
+            duration_secs,
+            target_rps,
+        } => run_bench(&workload, &endpoint, concurrency, duration_secs, target_rps).await,
+        Subcommand::ChaosRun {
+            scenario_path,
+            preset,
+            endpoint,
+            admin_token,
+            junit_path,
+            markdown_path,
+        } => {
+            run_chaos_scenario(
+                scenario_path.as_deref(),
+                preset.as_deref(),
+                &endpoint,
+                admin_token.as_deref(),
+                junit_path.as_deref(),
+                markdown_path.as_deref(),
+            )
+            .await
+        }
+        Subcommand::Replay {
+            trace_path,
+            endpoint,
+            speed,
+        } => run_replay(&trace_path, &endpoint, speed).await,
+        Subcommand::TlsTrust { dir } => run_tls_trust(&dir).await,
+        Subcommand::Deploy {
+            template_path,
+            endpoint,
+            snapshot,
+            admin_token,
+        } => {
+            run_deploy(
+                &template_path,
+                &endpoint,
+                snapshot.as_deref(),
+                admin_token.as_deref(),
+            )
+            .await
+        }
+    }
+}
+
+async fn run_doctor() -> Result<()> {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let port_4566_free = StdTcpListener::bind("127.0.0.1:4566").is_ok();
+    let docker_socket_present = Path::new("/var/run/docker.sock").exists();
+    let ready_running = if port_4566_free {
+        false
+    } else {
+        http_request(DEFAULT_ENDPOINT, Method::GET, "/_health/ready", &[], None)
+            .await
+            .is_ok_and(|(st, _)| st == StatusCode::OK)
+    };
+
+    let report = serde_json::json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "cpuCores": cpus,
+        "port4566Free": port_4566_free,
+        "rustackRunningOn4566": ready_running,
+        "dockerSocketPresent": docker_socket_present,
+        "recommendations": [
+            "Use `rustack --profile benchmark --enable-faults` for high-concurrency load/chaos runs.",
+            "Use `rustack bench --rate 5000 --workload ddb-batch` for open-loop anti-Coordinated-Omission tail-latency tests.",
+            "Run `rustack chaos run --preset hot-partition` to execute built-in AWS chaos drills.",
+            "Raise open file descriptors before >1024-connection tests: `ulimit -n 65536`.",
+            "Use `eval \"$(rustack env)\"` to configure AWS CLI/SDK endpoints in one command."
+        ]
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn run_env(endpoint: &str, region: &str, tls: bool) {
+    let effective = if tls && endpoint.starts_with("http://") {
+        endpoint.replacen("http://", "https://", 1)
+    } else {
+        endpoint.to_owned()
+    };
+    println!("export AWS_ENDPOINT_URL=\"{effective}\"");
+    println!("export AWS_REGION=\"{region}\"");
+    println!("export AWS_DEFAULT_REGION=\"{region}\"");
+    println!("export AWS_ACCESS_KEY_ID=\"test\"");
+    println!("export AWS_SECRET_ACCESS_KEY=\"test\"");
+}
+
+async fn run_tls_trust(dir: &Path) -> Result<()> {
+    let (cert_path, key_path) = crate::tls::generate_local_cert_files(dir).await?;
+    let abs_cert = cert_path
+        .canonicalize()
+        .unwrap_or_else(|_| cert_path.clone());
+    let abs_key = key_path.canonicalize().unwrap_or_else(|_| key_path.clone());
+    println!("# Generated Rustack local TLS certificate and private key:");
+    println!("#   cert: {}", abs_cert.display());
+    println!("#   key:  {}", abs_key.display());
+    println!();
+    println!("# 1. Start Rustack with HTTPS + HTTP/2:");
+    println!(
+        "RUSTACK_TLS_CERT=\"{}\" RUSTACK_TLS_KEY=\"{}\" rustack",
+        abs_cert.display(),
+        abs_key.display()
+    );
+    println!();
+    println!("# 2. Trust in AWS CLI / Python / Node / Go SDKs (no sudo required):");
+    println!("export AWS_CA_BUNDLE=\"{}\"", abs_cert.display());
+    println!("export NODE_EXTRA_CA_CERTS=\"{}\"", abs_cert.display());
+    println!("export SSL_CERT_FILE=\"{}\"", abs_cert.display());
+    println!();
+    println!("# 3. Optional OS-wide trust:");
+    if std::env::consts::OS == "macos" {
+        println!(
+            "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \
+             \"{}\"",
+            abs_cert.display()
+        );
+    } else {
+        println!(
+            "sudo cp \"{}\" /usr/local/share/ca-certificates/rustack-local.crt && sudo \
+             update-ca-certificates",
+            abs_cert.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chaos::golden_chaos_preset, deploy::parse_template_to_json};
+
+    #[test]
+    fn test_should_resolve_all_golden_chaos_presets() {
+        for preset in [
+            "hot-partition",
+            "az-brownout",
+            "eventual-consistency-race",
+            "sqs-duplicate-storm",
+            "s3-slowdown-cascade",
+            "lambda-cold-start-storm",
+        ] {
+            let sc = golden_chaos_preset(preset).expect("valid preset");
+            assert!(sc.name.starts_with("preset:"));
+        }
+        assert!(golden_chaos_preset("nonexistent").is_err());
+    }
+
+    #[test]
+    fn test_should_parse_cloudformation_yaml_template_to_json() {
+        let yaml = r"
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: orders
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: uploads-dev
+  OrderQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: orders-q
+";
+        let parsed = parse_template_to_json(yaml).expect("yaml should parse");
+        let resources = parsed["Resources"].as_object().expect("Resources map");
+        assert_eq!(resources.len(), 3);
+        assert_eq!(resources["OrdersTable"]["Type"], "AWS::DynamoDB::Table");
+        assert_eq!(
+            resources["OrdersTable"]["Properties"]["TableName"],
+            "orders"
+        );
+        assert_eq!(
+            resources["UploadsBucket"]["Properties"]["BucketName"],
+            "uploads-dev"
+        );
+    }
+}

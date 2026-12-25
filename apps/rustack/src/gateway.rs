@@ -139,7 +139,7 @@ impl GatewayService {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "dynamodb", feature = "s3"))]
     pub(crate) fn with_faults(mut self, faults: Arc<FaultRegistry>) -> Self {
         let mut next = (*self.control).clone();
         next.faults = faults;

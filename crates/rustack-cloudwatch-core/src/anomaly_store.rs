@@ -18,6 +18,11 @@ impl AnomalyStore {
         }
     }
 
+    /// Clear all stored anomaly detectors.
+    pub fn clear(&self) {
+        self.detectors.clear();
+    }
+
     /// Generate a key for an anomaly detector.
     fn make_key(detector: &AnomalyDetector) -> String {
         if let Some(ref single) = detector.single_metric_anomaly_detector {

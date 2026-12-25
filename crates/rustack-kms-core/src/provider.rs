@@ -61,6 +61,11 @@ impl RustackKms {
         Self { store, config }
     }
 
+    /// Clear all in-memory KMS keys, aliases, and grants.
+    pub fn reset(&self) {
+        self.store.clear();
+    }
+
     /// Build a key ARN.
     fn key_arn(&self, key_id: &str) -> String {
         KmsKey::build_arn(

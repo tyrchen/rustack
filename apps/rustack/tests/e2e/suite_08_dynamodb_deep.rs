@@ -674,11 +674,8 @@ async fn e2e_55_ddb_table_lifecycle_tags_pitr_and_delete() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        pitr["ContinuousBackupsDescription"]["PointInTimeRecoveryDescription"]
-            ["PointInTimeRecoveryStatus"],
-        "ENABLED"
-    );
+    let desc = &pitr["ContinuousBackupsDescription"]["PointInTimeRecoveryDescription"];
+    assert_eq!(desc["PointInTimeRecoveryStatus"], "ENABLED");
 
     // Delete table -> DescribeTable returns ResourceNotFoundException
     ddb.delete_table().table_name(&table).send().await.unwrap();

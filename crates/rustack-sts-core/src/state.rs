@@ -77,6 +77,24 @@ impl StsState {
         state
     }
 
+    /// Clear all temporary sessions and credentials, restoring default root credentials.
+    pub fn reset(&self, config: &StsConfig) {
+        self.sessions.clear();
+        self.credentials.clear();
+        self.credentials.insert(
+            config.default_access_key.clone(),
+            CredentialRecord {
+                access_key_id: config.default_access_key.clone(),
+                secret_access_key: config.default_secret_key.clone(),
+                session_token: None,
+                identity: CallerIdentity::Root {
+                    account_id: config.default_account_id.clone(),
+                },
+                expiration: None,
+            },
+        );
+    }
+
     /// Resolve the caller identity from an access key ID.
     ///
     /// If the access key is found in the credential store, returns

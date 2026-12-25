@@ -179,11 +179,26 @@ async fn test_should_serve_admin_stats_and_reset_endpoints() {
     .await
     .unwrap();
 
-    let workers = Arc::new(RuntimeWorkers {
+    let mut workers = RuntimeWorkers {
+        enabled_services: vec![
+            rustack_core::ServiceId::DynamoDb,
+            rustack_core::ServiceId::S3,
+        ],
         dynamodb: Some(Arc::clone(&ddb)),
         s3: Some(Arc::clone(&s3)),
         ..RuntimeWorkers::default()
-    });
+    };
+    workers.register_resettable(
+        rustack_core::ServiceId::DynamoDb,
+        Arc::clone(&ddb),
+        RustackDynamoDB::reset,
+    );
+    workers.register_resettable(
+        rustack_core::ServiceId::S3,
+        Arc::clone(&s3),
+        RustackS3::reset,
+    );
+    let workers = Arc::new(workers);
     let gateway = GatewayService::new(Vec::new()).with_workers(workers);
 
     let stats_wire = exchange(gateway.clone(), "GET", "/_rustack/admin/stats").await;
@@ -209,6 +224,7 @@ async fn test_should_serve_admin_stats_and_reset_endpoints() {
     assert_eq!(after_json["s3"]["bucketCount"], 0);
 }
 
+#[cfg(all(feature = "dynamodb", feature = "s3"))]
 async fn exchange_raw(gateway: GatewayService, raw_request: &str) -> Vec<u8> {
     timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -239,6 +255,7 @@ async fn test_should_return_404_for_faults_api_when_disabled() {
     assert!(wire.starts_with("HTTP/1.1 404"));
 }
 
+#[cfg(all(feature = "dynamodb", feature = "s3"))]
 async fn post_fault_rule(gateway: GatewayService, body: &str) -> String {
     let req = format!(
         "POST /_rustack/faults HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\nContent-Type: \

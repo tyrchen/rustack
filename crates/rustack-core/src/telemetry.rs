@@ -1,6 +1,6 @@
 //! Service-to-gateway request telemetry passed via HTTP response extensions.
 //!
-//! Allows data-plane services (DynamoDB, S3, SQS, Lambda) that have already
+//! Allows data-plane services (`DynamoDB`, S3, SQS, Lambda) that have already
 //! parsed a request payload to pass exact resource names, partition keys,
 //! consumed capacity units (RCU/WCU), and eventual-consistency stale-read
 //! indicators back to the gateway control plane without double-parsing bodies.
@@ -8,13 +8,14 @@
 /// Exact per-request telemetry attached to `http::Response::extensions()`.
 #[derive(Debug, Clone, Default)]
 pub struct RequestTelemetry {
-    /// Target AWS resource name (e.g. DynamoDB `TableName`, S3 bucket, SQS queue).
+    /// Target AWS resource name (e.g. `DynamoDB` `TableName`, S3 bucket, SQS queue).
     pub resource: Option<Box<str>>,
     /// Partition key / prefix identifier for hot-partition attribution.
     pub partition_key: Option<Box<str>>,
-    /// Exact DynamoDB read capacity units consumed (including item size & strong/eventual factor).
+    /// Exact `DynamoDB` read capacity units consumed (including item size & strong/eventual
+    /// factor).
     pub exact_rcu: f64,
-    /// Exact DynamoDB write capacity units consumed (including item size & GSI write
+    /// Exact `DynamoDB` write capacity units consumed (including item size & GSI write
     /// amplification).
     pub exact_wcu: f64,
     /// Whether this read served an eventually-consistent stale revision.
@@ -25,7 +26,7 @@ pub struct RequestTelemetry {
 }
 
 impl RequestTelemetry {
-    /// Build telemetry for a DynamoDB operation.
+    /// Build telemetry for a `DynamoDB` operation.
     #[must_use]
     pub fn dynamodb(
         table: impl Into<Box<str>>,
@@ -46,7 +47,7 @@ impl RequestTelemetry {
 }
 
 /// Fast zero-serde extraction of `"TableName"` and the first key attribute
-/// scalar (`"S"` / `"N"`) inside `"Key"` or `"Item"` from a DynamoDB JSON body.
+/// scalar (`"S"` / `"N"`) inside `"Key"` or `"Item"` from a `DynamoDB` JSON body.
 ///
 /// Only invoked on the slow path when physics, IAM, or fault rules need
 /// pre-execution routing context.
@@ -62,25 +63,26 @@ fn extract_first_key_scalar(body: &[u8], section_needle: &[u8]) -> Option<String
     let start = body
         .windows(section_needle.len())
         .position(|w| w == section_needle)?;
-    let mut rest = &body[start + section_needle.len()..];
+    let mut rest = body.get(start.saturating_add(section_needle.len())..)?;
     let brace = rest.iter().position(|&b| b == b'{')?;
-    rest = &rest[brace + 1..];
+    rest = rest.get(brace.saturating_add(1)..)?;
     // Scan within the first 512 bytes of the Key/Item object for `"S"` or `"N"` scalar.
-    let window = &rest[..rest.len().min(512)];
+    let window = rest.get(..rest.len().min(512))?;
     for scalar_tag in [br#""S""#, br#""N""#] {
         if let Some(pos) = window
             .windows(scalar_tag.len())
             .position(|w| w == scalar_tag)
+            && let Some(after_tag) = window.get(pos.saturating_add(scalar_tag.len())..)
+            && let Some(colon) = after_tag.iter().position(|&b| b == b':')
+            && let Some(after_colon_raw) = after_tag.get(colon.saturating_add(1)..)
         {
-            let after_tag = &window[pos + scalar_tag.len()..];
-            if let Some(colon) = after_tag.iter().position(|&b| b == b':') {
-                let after_colon = after_tag[colon + 1..].trim_ascii_start();
-                if let Some(after_quote) = after_colon.strip_prefix(b"\"")
-                    && let Some(end) = after_quote.iter().position(|&b| b == b'"')
-                    && let Ok(val) = std::str::from_utf8(&after_quote[..end])
-                {
-                    return Some(val.to_owned());
-                }
+            let after_colon = after_colon_raw.trim_ascii_start();
+            if let Some(after_quote) = after_colon.strip_prefix(b"\"")
+                && let Some(end) = after_quote.iter().position(|&b| b == b'"')
+                && let Some(val_bytes) = after_quote.get(..end)
+                && let Ok(val) = std::str::from_utf8(val_bytes)
+            {
+                return Some(val.to_owned());
             }
         }
     }

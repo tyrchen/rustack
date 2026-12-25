@@ -66,6 +66,11 @@ impl IdentityStore {
         }
     }
 
+    /// Clear all verified identities.
+    pub fn clear(&self) {
+        self.identities.clear();
+    }
+
     /// Add an email identity. Auto-verifies in local dev mode.
     #[must_use]
     pub fn verify_email(&self, email: &str) -> IdentityRecord {

@@ -347,6 +347,11 @@ impl LayerStore {
         }
     }
 
+    /// Clear all stored layers.
+    pub fn clear(&self) {
+        self.layers.clear();
+    }
+
     /// Get a clone of a layer record by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<LayerRecord> {
@@ -548,6 +553,11 @@ impl EventSourceMappingStore {
         Self {
             mappings: DashMap::new(),
         }
+    }
+
+    /// Clear all stored event source mappings.
+    pub fn clear(&self) {
+        self.mappings.clear();
     }
 
     /// Insert a new event source mapping record.
@@ -1015,6 +1025,13 @@ impl FunctionStore {
             staging: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             changes: watch::channel(()).0,
         }
+    }
+
+    /// Clear all stored functions and staged artifacts.
+    pub fn clear(&self) {
+        self.functions.clear();
+        self.artifacts.clear();
+        let _ = self.changes.send(());
     }
 
     #[cfg(unix)]

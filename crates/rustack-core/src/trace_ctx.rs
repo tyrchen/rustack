@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 const DEFAULT_TRACE_CAPACITY: usize = 512;
 
-/// Parsed or synthesized W3C TraceContext (`00-<trace_id>-<span_id>-01`).
+/// Parsed or synthesized W3C `TraceContext` (`00-<trace_id>-<span_id>-01`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TraceContext {
@@ -32,17 +32,18 @@ impl TraceContext {
     pub fn from_traceparent_or_new(header: Option<&str>) -> Self {
         let span_id = format!("{:016x}", crate::rng::global().next_u64());
         if let Some(raw) = header {
-            let parts: Vec<&str> = raw.trim().split('-').collect();
-            if parts.len() >= 3
-                && parts[1].len() == 32
-                && parts[2].len() == 16
-                && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
-                && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
+            let mut parts = raw.trim().split('-');
+            let _version = parts.next();
+            if let (Some(trace_id), Some(parent_span)) = (parts.next(), parts.next())
+                && trace_id.len() == 32
+                && parent_span.len() == 16
+                && trace_id.bytes().all(|b| b.is_ascii_hexdigit())
+                && parent_span.bytes().all(|b| b.is_ascii_hexdigit())
             {
                 return Self {
-                    trace_id: parts[1].to_ascii_lowercase(),
+                    trace_id: trace_id.to_ascii_lowercase(),
                     span_id,
-                    parent_span_id: Some(parts[2].to_ascii_lowercase()),
+                    parent_span_id: Some(parent_span.to_ascii_lowercase()),
                 };
             }
         }

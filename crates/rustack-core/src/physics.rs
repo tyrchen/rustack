@@ -1,8 +1,8 @@
 //! AWS Physics Engine (`/_rustack/physics`).
 //!
 //! Models realistic AWS service constraints that pure-memory emulators normally
-//! hide: per-partition DynamoDB WCU/RCU token buckets, per-prefix S3 PUT/GET
-//! throttling, Log-Normal network tail latency, and DynamoDB eventual
+//! hide: per-partition `DynamoDB` WCU/RCU token buckets, per-prefix S3 PUT/GET
+//! throttling, Log-Normal network tail latency, and `DynamoDB` eventual
 //! consistency replication lag.
 //!
 //! In the default [`PhysicsProfile::Instant`] mode, [`PhysicsEngine::evaluate`]
@@ -47,23 +47,23 @@ impl PhysicsProfile {
 pub struct PhysicsConfig {
     /// Active profile preset.
     pub profile: PhysicsProfile,
-    /// Per-partition DynamoDB WCU/s limit (`0.0` = unlimited).
+    /// Per-partition `DynamoDB` WCU/s limit (`0.0` = unlimited).
     pub ddb_partition_wcu_per_sec: f64,
-    /// Per-partition DynamoDB RCU/s limit (`0.0` = unlimited).
+    /// Per-partition `DynamoDB` RCU/s limit (`0.0` = unlimited).
     pub ddb_partition_rcu_per_sec: f64,
-    /// DynamoDB burst bucket duration in seconds (AWS default is `300.0`s; `1.0` for strict 1s
+    /// `DynamoDB` burst bucket duration in seconds (AWS default is `300.0`s; `1.0` for strict 1s
     /// bucket).
     #[serde(default = "default_burst_seconds")]
     pub ddb_burst_seconds: f64,
-    /// Simulated DynamoDB eventual consistency / GSI lag in milliseconds.
+    /// Simulated `DynamoDB` eventual consistency / GSI lag in milliseconds.
     pub ddb_eventual_consistency_ms: u64,
     /// Per-prefix S3 write (PUT/POST/DELETE) requests/s limit (`0.0` = unlimited).
     pub s3_prefix_write_per_sec: f64,
     /// Per-prefix S3 read (GET/HEAD) requests/s limit (`0.0` = unlimited).
     pub s3_prefix_read_per_sec: f64,
-    /// DynamoDB base network latency in microseconds.
+    /// `DynamoDB` base network latency in microseconds.
     pub ddb_base_latency_us: u64,
-    /// DynamoDB additional jitter scale in microseconds.
+    /// `DynamoDB` additional jitter scale in microseconds.
     pub ddb_jitter_us: u64,
     /// S3 base network latency in microseconds.
     pub s3_base_latency_us: u64,
@@ -152,7 +152,7 @@ pub enum PhysicsDecision {
     Throttle {
         /// AWS error code (`ProvisionedThroughputExceededException` or `SlowDown`).
         code: &'static str,
-        /// HTTP status code (`400` for DynamoDB, `503` for S3).
+        /// HTTP status code (`400` for `DynamoDB`, `503` for S3).
         status: u16,
         /// Human-readable error message.
         message: String,
@@ -219,14 +219,14 @@ pub struct HotPartitionEntry {
 /// storage layers can check lag in one `Relaxed` atomic load with zero coupling.
 static GLOBAL_EVENTUAL_CONSISTENCY_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Read the active process-wide DynamoDB eventual consistency lag in milliseconds.
+/// Read the active process-wide `DynamoDB` eventual consistency lag in milliseconds.
 #[must_use]
 #[inline]
 pub fn global_eventual_consistency_ms() -> u64 {
     GLOBAL_EVENTUAL_CONSISTENCY_MS.load(Ordering::Relaxed)
 }
 
-/// Update the process-wide DynamoDB eventual consistency lag in milliseconds.
+/// Update the process-wide `DynamoDB` eventual consistency lag in milliseconds.
 pub fn set_global_eventual_consistency_ms(lag_ms: u64) {
     GLOBAL_EVENTUAL_CONSISTENCY_MS.store(lag_ms, Ordering::Release);
 }
@@ -349,7 +349,7 @@ impl PhysicsEngine {
         entries
     }
 
-    /// Configured DynamoDB eventual consistency replication lag in milliseconds.
+    /// Configured `DynamoDB` eventual consistency replication lag in milliseconds.
     #[must_use]
     pub fn ddb_eventual_consistency_ms(&self) -> u64 {
         if !self.is_active() {

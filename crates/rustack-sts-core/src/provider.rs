@@ -48,6 +48,11 @@ impl RustackSts {
         }
     }
 
+    /// Clear all temporary STS sessions and credentials while keeping default root credentials.
+    pub fn reset(&self) {
+        self.state.reset(&self.config);
+    }
+
     /// Return a reference to the underlying STS credential & session state.
     #[must_use]
     pub fn state(&self) -> &StsState {

@@ -29,7 +29,7 @@ pub enum FaultAction {
         /// Optional HTTP status override (defaults based on service & code).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status_code: Option<u16>,
-        /// Optional DynamoDB `CancellationReasons` code (e.g., `TransactionConflict`)
+        /// Optional `DynamoDB` `CancellationReasons` code (e.g., `TransactionConflict`)
         /// when injecting `TransactionCanceledException`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cancellation_reason: Option<String>,
@@ -47,7 +47,7 @@ pub enum FaultAction {
         /// Maximum response bytes delivered before terminating the stream with an I/O error.
         after_bytes: usize,
     },
-    /// DynamoDB batch partial-success injection: leave up to `unprocessed_count`
+    /// `DynamoDB` batch partial-success injection: leave up to `unprocessed_count`
     /// items unprocessed in `BatchWriteItem` (`UnprocessedItems`) or
     /// `BatchGetItem` (`UnprocessedKeys`).
     #[serde(rename_all = "camelCase")]
@@ -89,7 +89,7 @@ pub enum FaultAction {
         /// Total copies to deliver (default `2`).
         copies: u8,
     },
-    /// Async Event-Mesh chaos: silently drop an EventBridge target delivery.
+    /// Async Event-Mesh chaos: silently drop an `EventBridge` target delivery.
     EventBridgeDrop,
     /// Async Lambda chaos: inject simulated cold-start initialization latency.
     #[serde(rename_all = "camelCase")]
@@ -111,7 +111,7 @@ pub struct FaultRuleSpec {
     /// `"GetObject"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
-    /// Optional table name (DynamoDB) or bucket name (S3).
+    /// Optional table name (`DynamoDB`) or bucket name (S3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
     /// Optional S3 object key prefix.
@@ -168,7 +168,7 @@ pub struct FaultContext<'a> {
     pub resource: Option<&'a str>,
     /// Optional S3 object key.
     pub key: Option<&'a str>,
-    /// Optional AWS region (SigV4 credential scope).
+    /// Optional AWS region (`SigV4` credential scope).
     pub region: Option<&'a str>,
     /// Optional simulated availability zone (`X-Rustack-Az` header).
     pub az: Option<&'a str>,
@@ -419,7 +419,7 @@ impl FaultRegistry {
     }
 
     /// Evaluate only resource-scoped rules (`rule.spec.resource.is_some()`)
-    /// inside a service provider (e.g. DynamoDB table-scoped rules where the
+    /// inside a service provider (e.g. `DynamoDB` table-scoped rules where the
     /// resource name lives in the JSON request body rather than the HTTP URL).
     #[must_use]
     pub fn evaluate_resource_scoped(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
@@ -429,7 +429,7 @@ impl FaultRegistry {
         })
     }
 
-    /// Evaluate only `FaultAction::PartialBatch` rules (used inside DynamoDB
+    /// Evaluate only `FaultAction::PartialBatch` rules (used inside `DynamoDB`
     /// `BatchWriteItem` / `BatchGetItem`). Accepts all table names touched by
     /// the batch so each request is counted at most once.
     #[must_use]
@@ -538,12 +538,12 @@ impl FaultRegistry {
 }
 
 /// Fast, allocation-minimal scan extracting the `"TableName"` string value
-/// from a DynamoDB JSON request payload without full JSON deserialization.
+/// from a `DynamoDB` JSON request payload without full JSON deserialization.
 #[must_use]
 pub fn extract_dynamodb_table_name(body: &[u8]) -> Option<String> {
     let needle = b"\"TableName\"";
     let pos = body.windows(needle.len()).position(|w| w == needle)?;
-    let mut rest = &body[pos + needle.len()..];
+    let mut rest = body.get(pos.saturating_add(needle.len())..)?;
     while let Some((&b, tail)) = rest.split_first() {
         rest = tail;
         if b == b':' {
@@ -558,7 +558,8 @@ pub fn extract_dynamodb_table_name(body: &[u8]) -> Option<String> {
     }
     let rest = rest.strip_prefix(b"\"")?;
     let end = rest.iter().position(|&b| b == b'"')?;
-    std::str::from_utf8(&rest[..end]).ok().map(str::to_owned)
+    let name_bytes = rest.get(..end)?;
+    std::str::from_utf8(name_bytes).ok().map(str::to_owned)
 }
 
 #[cfg(test)]

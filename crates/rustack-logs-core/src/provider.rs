@@ -174,6 +174,14 @@ impl RustackLogs {
         }
     }
 
+    /// Clear all in-memory log groups, streams, resource policies, destinations, and queries.
+    pub fn reset(&self) {
+        self.groups.clear();
+        self.resource_policies.clear();
+        self.destinations.clear();
+        self.query_definitions.clear();
+    }
+
     fn log_group_arn(&self, name: &str) -> String {
         format!(
             "arn:aws:logs:{}:{}:log-group:{}",

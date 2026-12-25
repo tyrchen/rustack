@@ -39,6 +39,8 @@ jobs:
         run: cargo check --all
       - name: Lint rust sources
         run: cargo clippy --all-targets --all-features --tests --benches -- -D warnings
+      - name: Check full lifecycle closure contract
+        run: make check-lifecycle
       - name: Execute rust tests
         run: cargo nextest run --all-features
       - name: Generate a changelog

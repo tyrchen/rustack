@@ -1,7 +1,7 @@
-//! Real-time AWS FinOps cost attribution engine (`/_rustack/finops/report`).
+//! Real-time AWS `FinOps` cost attribution engine (`/_rustack/finops/report`).
 //!
 //! Uses standard AWS `us-east-1` On-Demand pricing to translate observed
-//! workload activity (exact DynamoDB RCU/WCU, S3 request/storage/egress volume,
+//! workload activity (exact `DynamoDB` RCU/WCU, S3 request/storage/egress volume,
 //! SQS/SNS/EventBridge/Lambda/KMS requests) into estimated USD cost and
 //! actionable Top-N cost-hotspot attribution.
 
@@ -78,9 +78,9 @@ impl CostAccumulator {
 pub struct ServiceCostBreakdown {
     /// Total observed requests.
     pub requests: u64,
-    /// Total RCU consumed (DynamoDB).
+    /// Total RCU consumed (`DynamoDB`).
     pub rcu: f64,
-    /// Total WCU consumed (DynamoDB).
+    /// Total WCU consumed (`DynamoDB`).
     pub wcu: f64,
     /// Total ingress bytes.
     pub bytes_in: u64,
@@ -117,7 +117,7 @@ pub struct CostHotspot {
     pub hint: Option<&'static str>,
 }
 
-/// Full FinOps attribution report returned by `GET /_rustack/finops/report`.
+/// Full `FinOps` attribution report returned by `GET /_rustack/finops/report`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FinOpsReport {
@@ -127,7 +127,7 @@ pub struct FinOpsReport {
     pub window_seconds: f64,
     /// Estimated USD cost of observed operations during this window.
     pub total_observed_usd: f64,
-    /// Estimated monthly USD storage cost for current DynamoDB + S3 footprint.
+    /// Estimated monthly USD storage cost for current `DynamoDB` + S3 footprint.
     pub monthly_storage_usd: f64,
     /// Projected 30-day total USD run rate at observed traffic rate + storage.
     pub projected_monthly_usd: f64,
@@ -139,7 +139,7 @@ pub struct FinOpsReport {
 
 type OperationCostMap = DashMap<Box<str>, DashMap<Box<str>, CostAccumulator>>;
 
-/// Saved FinOps baseline snapshot used for CI cost-regression gating.
+/// Saved `FinOps` baseline snapshot used for CI cost-regression gating.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FinOpsBaseline {
@@ -196,7 +196,7 @@ pub struct FinOpsDiffReport {
     pub by_service_delta_usd: BTreeMap<String, f64>,
 }
 
-/// Lock-free real-time FinOps cost tracker.
+/// Lock-free real-time `FinOps` cost tracker.
 #[derive(Debug)]
 pub struct FinOpsTracker {
     started_at_ms: AtomicI64,
@@ -219,9 +219,9 @@ pub struct FinOpsSample<'a> {
     pub operation: &'a str,
     /// Optional target resource (table/bucket/queue).
     pub resource: Option<&'a str>,
-    /// Exact consumed read capacity units (DynamoDB).
+    /// Exact consumed read capacity units (`DynamoDB`).
     pub rcu: f64,
-    /// Exact consumed write capacity units (DynamoDB).
+    /// Exact consumed write capacity units (`DynamoDB`).
     pub wcu: f64,
     /// Ingress payload bytes.
     pub bytes_in: u64,
@@ -242,7 +242,7 @@ impl FinOpsTracker {
         }
     }
 
-    /// Capture the current FinOps report as the CI cost regression baseline.
+    /// Capture the current `FinOps` report as the CI cost regression baseline.
     #[must_use]
     pub fn save_baseline(
         &self,
@@ -267,7 +267,7 @@ impl FinOpsTracker {
         baseline
     }
 
-    /// Compare the current FinOps run-rate against the saved baseline.
+    /// Compare the current `FinOps` run-rate against the saved baseline.
     #[must_use]
     pub fn diff_against_baseline(
         &self,
@@ -407,7 +407,7 @@ impl FinOpsTracker {
         }
     }
 
-    /// Generate a full FinOps report with Top-10 hotspots and 30-day projection.
+    /// Generate a full `FinOps` report with Top-10 hotspots and 30-day projection.
     #[must_use]
     pub fn report(
         &self,
