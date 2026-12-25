@@ -175,6 +175,60 @@ impl StepFunctionsLambdaBridge {
     pub fn attach_aws_sdk(&self, executor: Arc<dyn AwsSdkTaskExecutor>) {
         let _ = self.shared.context.aws_sdk.set(executor);
     }
+
+    /// Start a lightweight manager that executes AWS SDK optimized tasks even when
+    /// the Lambda runtime executor is `Disabled`.
+    ///
+    /// # Errors
+    /// Returns `Unavailable` outside an active Tokio runtime.
+    pub fn new_aws_sdk_only(
+        provider: Arc<RustackLambda>,
+        scope: TenantScope,
+        limits: BridgeLimits,
+        executor: Arc<dyn AwsSdkTaskExecutor>,
+    ) -> Result<(Arc<Self>, LambdaBridgeSupervisor), BridgeError> {
+        let runtime = Handle::try_current().map_err(|_| BridgeError::Unavailable)?;
+        let (queue, receiver) = mpsc::channel(limits.accepted);
+        let (stop, cancelled) = watch::channel(false);
+        let (diagnostic, _) = watch::channel(None);
+        let aws_sdk = OnceLock::new();
+        let _ = aws_sdk.set(executor);
+        let shared = Arc::new(Shared {
+            context: Context {
+                provider,
+                scope,
+                limits,
+                aws_sdk,
+            },
+            accepting: AtomicBool::new(true),
+            unhealthy: AtomicBool::new(false),
+            capacity: Arc::new(Semaphore::new(limits.accepted)),
+            diagnostic,
+        });
+        let owner = ManagerOwner {
+            state: ManagerState {
+                queue: receiver,
+                stop: cancelled,
+                jobs: JoinSet::new(),
+                active: HashMap::new(),
+                quarantine: Vec::new(),
+            },
+            shared: shared.clone(),
+        };
+        let manager = runtime.spawn(owner.run());
+        Ok((
+            Arc::new(Self {
+                queue,
+                shared: shared.clone(),
+            }),
+            LambdaBridgeSupervisor {
+                stop,
+                manager: Some(manager),
+                shared,
+                joined: None,
+            },
+        ))
+    }
     /// Start one retained manager before exposing the task port.
     ///
     /// The caller injects an actual provider and its trusted tenant scope. This

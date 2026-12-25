@@ -61,6 +61,7 @@ impl Default for QueueAttributes {
 impl QueueAttributes {
     /// Build attributes from a string key-value map, applying defaults for
     /// omitted values and validating ranges.
+    #[allow(clippy::too_many_lines)]
     pub fn from_map(attrs: &HashMap<String, String>, is_fifo: bool) -> Result<Self, SqsError> {
         let mut result = Self::default();
 
@@ -82,18 +83,56 @@ impl QueueAttributes {
                     result.visibility_timeout = parse_i32_range(key, value, 0, 43_200)?;
                 }
                 "RedrivePolicy" => {
-                    let policy: RedrivePolicy = serde_json::from_str(value).map_err(|e| {
+                    let raw: serde_json::Value = serde_json::from_str(value).map_err(|e| {
                         SqsError::invalid_parameter_value(format!(
                             "Invalid value for the parameter RedrivePolicy: {e}"
                         ))
                     })?;
-                    if policy.max_receive_count < 1 {
+                    let dead_letter_target_arn = raw
+                        .get("deadLetterTargetArn")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            SqsError::invalid_parameter_value(
+                                "Invalid value for the parameter RedrivePolicy: missing \
+                                 deadLetterTargetArn",
+                            )
+                        })?
+                        .to_owned();
+                    // AWS SQS accepts both integer (`3`) and numeric string (`"3"`) for
+                    // maxReceiveCount.
+                    let max_receive_count = match raw.get("maxReceiveCount") {
+                        Some(serde_json::Value::Number(n)) => n
+                            .as_i64()
+                            .and_then(|v| i32::try_from(v).ok())
+                            .ok_or_else(|| {
+                                SqsError::invalid_parameter_value(
+                                    "Invalid value for the parameter RedrivePolicy: invalid \
+                                     maxReceiveCount",
+                                )
+                            })?,
+                        Some(serde_json::Value::String(s)) => s.parse::<i32>().map_err(|_| {
+                            SqsError::invalid_parameter_value(
+                                "Invalid value for the parameter RedrivePolicy: invalid \
+                                 maxReceiveCount string",
+                            )
+                        })?,
+                        _ => {
+                            return Err(SqsError::invalid_parameter_value(
+                                "Invalid value for the parameter RedrivePolicy: missing \
+                                 maxReceiveCount",
+                            ));
+                        }
+                    };
+                    if !(1..=1000).contains(&max_receive_count) {
                         return Err(SqsError::invalid_parameter_value(
                             "Value for parameter RedrivePolicy is invalid. Reason: \
                              maxReceiveCount must be between 1 and 1000.",
                         ));
                     }
-                    result.redrive_policy = Some(policy);
+                    result.redrive_policy = Some(RedrivePolicy {
+                        dead_letter_target_arn,
+                        max_receive_count,
+                    });
                 }
                 "RedriveAllowPolicy" => {
                     result.redrive_allow_policy = Some(value.clone());

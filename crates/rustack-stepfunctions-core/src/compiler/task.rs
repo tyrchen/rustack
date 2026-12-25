@@ -14,7 +14,10 @@ pub enum TaskSupport {
     /// Compile pure workflows only.
     #[default]
     Disabled,
-    /// A real Lambda adapter is installed by the owner.
+    /// Compile pure workflows plus AWS SDK optimized service tasks (DynamoDB/SQS/SNS/Events/S3),
+    /// while still rejecting Lambda invocations when no Lambda executor is installed.
+    AwsSdkOnly,
+    /// A real Lambda adapter (and optional AWS SDK tasks) is installed by the owner.
     Lambda,
 }
 
@@ -284,7 +287,11 @@ pub(super) fn compile(
             &location.field("Resource")?,
         )?)
     };
-    if compiler.tasks == TaskSupport::Disabled {
+    let allowed = matches!(
+        (&integration, compiler.tasks),
+        (_, TaskSupport::Lambda) | (Integration::AwsSdk(_), TaskSupport::AwsSdkOnly)
+    );
+    if !allowed {
         return Err(location.field("Resource")?.error(
             Code::DependencyDisabled,
             "Lambda task adapter is unavailable",

@@ -2075,14 +2075,10 @@ fn build_services_with_runtime(
             skip,
             build_credential_provider(),
         )?;
-        let workflow = WorkflowRuntime::new(
-            scope,
-            settings::budgets(),
-            #[cfg(feature = "lambda")]
-            workers.lambda.clone(),
-        )?;
         #[cfg(feature = "lambda")]
-        workflow.status.attach_aws_sdk(Arc::new(
+        let aws_sdk_exec: Option<
+            Arc<dyn rustack_cli::stepfunctions_bridge::AwsSdkTaskExecutor>,
+        > = Some(Arc::new(
             stepfunctions_sdk_bridge::LocalAwsSdkTaskExecutor {
                 #[cfg(feature = "dynamodb")]
                 dynamodb: workers.dynamodb.clone(),
@@ -2096,6 +2092,14 @@ fn build_services_with_runtime(
                 s3: workers.s3.clone(),
             },
         ));
+        let workflow = WorkflowRuntime::new_with_aws_sdk(
+            scope,
+            settings::budgets(),
+            #[cfg(feature = "lambda")]
+            workers.lambda.clone(),
+            #[cfg(feature = "lambda")]
+            aws_sdk_exec,
+        )?;
         #[cfg(feature = "events")]
         if let Some(ref delivery) = events_delivery_handle {
             delivery.attach_stepfunctions(Arc::clone(&workflow.api));
