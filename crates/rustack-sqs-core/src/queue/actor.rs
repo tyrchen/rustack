@@ -452,9 +452,14 @@ impl QueueActor {
                 receipt_handle,
                 reply,
             } => {
-                let should_fulfill_long_polls = self.handle_delete_message(&receipt_handle);
-                let _ = reply.send(Ok(()));
-                should_fulfill_long_polls
+                if is_valid_receipt_handle(&receipt_handle) {
+                    let should_fulfill_long_polls = self.handle_delete_message(&receipt_handle);
+                    let _ = reply.send(Ok(()));
+                    should_fulfill_long_polls
+                } else {
+                    let _ = reply.send(Err(SqsError::receipt_handle_is_invalid()));
+                    false
+                }
             }
             QueueCommand::ChangeVisibility {
                 receipt_handle,
@@ -974,7 +979,26 @@ impl QueueActor {
             QueueStorage::Fifo(storage) => storage.delete_message(receipt_handle),
         }
     }
+}
 
+/// Validate syntactic format of receipt handles emitted by `generate_receipt_handle`
+/// (`base64("{message_id}:{epoch_ms}:{nonce}")`).
+fn is_valid_receipt_handle(receipt_handle: &str) -> bool {
+    use base64::Engine;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(receipt_handle) else {
+        return false;
+    };
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let mut parts = raw.split(':');
+    parts.next().is_some_and(|s| !s.is_empty())
+        && parts.next().is_some_and(|s| s.parse::<u64>().is_ok())
+        && parts.next().is_some_and(|s| !s.is_empty())
+        && parts.next().is_none()
+}
+
+impl QueueActor {
     /// Handle `ChangeMessageVisibility`.
     #[allow(clippy::cast_sign_loss)]
     fn handle_change_visibility(

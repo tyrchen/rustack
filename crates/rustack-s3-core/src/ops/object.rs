@@ -238,56 +238,56 @@ fn evaluate_lifecycle_for_read(
     obj: &S3Object,
     is_get_object: bool,
 ) -> Result<String, S3Error> {
-    let lifecycle_guard = bucket.lifecycle.read();
-    let Some(ref cfg) = *lifecycle_guard else {
-        return Ok(obj.storage_class.clone());
-    };
     let now = rustack_core::clock::global().now_utc();
-    let age_secs = now.signed_duration_since(obj.last_modified).num_seconds();
     let mut effective_class = obj.storage_class.clone();
-    let mut best_transition_days: i64 = -1;
 
-    for rule in &cfg.rules {
-        if rule.status != rustack_s3_model::types::ExpirationStatus::Enabled {
-            continue;
-        }
-        let prefix = rule
-            .filter
-            .as_ref()
-            .and_then(|f| {
-                f.prefix
-                    .as_deref()
-                    .or_else(|| f.and.as_ref().and_then(|a| a.prefix.as_deref()))
-            })
-            .or(rule.prefix.as_deref())
-            .unwrap_or("");
-        if !prefix.is_empty() && !key.starts_with(prefix) {
-            continue;
-        }
-        if let Some(ref exp) = rule.expiration {
-            let expired_by_days = exp
-                .days
-                .is_some_and(|d| d >= 0 && age_secs >= i64::from(d).saturating_mul(86_400));
-            let expired_by_date = exp.date.is_some_and(|dt| now >= dt);
-            if expired_by_days || expired_by_date {
-                return Err(S3ServiceError::NoSuchKey {
-                    key: key.to_owned(),
-                }
-                .into_s3_error());
+    let lifecycle_guard = bucket.lifecycle.read();
+    if let Some(ref cfg) = *lifecycle_guard {
+        let age_secs = now.signed_duration_since(obj.last_modified).num_seconds();
+        let mut best_transition_days: i64 = -1;
+
+        for rule in &cfg.rules {
+            if rule.status != rustack_s3_model::types::ExpirationStatus::Enabled {
+                continue;
             }
-        }
-        for tr in &rule.transitions {
-            let triggered_days = tr
-                .days
-                .filter(|&d| d >= 0 && age_secs >= i64::from(d).saturating_mul(86_400))
-                .map(i64::from);
-            let triggered_date = tr.date.filter(|&dt| now >= dt).map(|_| i64::MAX);
-            if let Some(rank) = triggered_days.or(triggered_date)
-                && rank >= best_transition_days
-                && let Some(ref sc) = tr.storage_class
-            {
-                best_transition_days = rank;
-                sc.as_str().clone_into(&mut effective_class);
+            let prefix = rule
+                .filter
+                .as_ref()
+                .and_then(|f| {
+                    f.prefix
+                        .as_deref()
+                        .or_else(|| f.and.as_ref().and_then(|a| a.prefix.as_deref()))
+                })
+                .or(rule.prefix.as_deref())
+                .unwrap_or("");
+            if !prefix.is_empty() && !key.starts_with(prefix) {
+                continue;
+            }
+            if let Some(ref exp) = rule.expiration {
+                let expired_by_days = exp
+                    .days
+                    .is_some_and(|d| d >= 0 && age_secs >= i64::from(d).saturating_mul(86_400));
+                let expired_by_date = exp.date.is_some_and(|dt| now >= dt);
+                if expired_by_days || expired_by_date {
+                    return Err(S3ServiceError::NoSuchKey {
+                        key: key.to_owned(),
+                    }
+                    .into_s3_error());
+                }
+            }
+            for tr in &rule.transitions {
+                let triggered_days = tr
+                    .days
+                    .filter(|&d| d >= 0 && age_secs >= i64::from(d).saturating_mul(86_400))
+                    .map(i64::from);
+                let triggered_date = tr.date.filter(|&dt| now >= dt).map(|_| i64::MAX);
+                if let Some(rank) = triggered_days.or(triggered_date)
+                    && rank >= best_transition_days
+                    && let Some(ref sc) = tr.storage_class
+                {
+                    best_transition_days = rank;
+                    sc.as_str().clone_into(&mut effective_class);
+                }
             }
         }
     }

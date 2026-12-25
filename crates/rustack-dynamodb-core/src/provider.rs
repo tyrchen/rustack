@@ -1252,11 +1252,49 @@ impl RustackDynamoDB {
 // ---------------------------------------------------------------------------
 
 impl RustackDynamoDB {
+    /// Evaluate resource-scoped chaos rules targeting a specific DynamoDB table.
+    fn check_table_fault(&self, operation: &str, table_name: &str) -> Result<(), DynamoDBError> {
+        if !self.faults.has_active_rules() {
+            return Ok(());
+        }
+        if let Some(rustack_core::faults::FaultAction::Error { code, message, .. }) = self
+            .faults
+            .evaluate_resource_scoped(&rustack_core::faults::FaultContext {
+                service: "dynamodb",
+                operation: Some(operation),
+                resource: Some(table_name),
+                key: None,
+                region: Some(&self.config.default_region),
+                az: None,
+            })
+        {
+            let err_code = match code.as_str() {
+                "ProvisionedThroughputExceededException" => {
+                    DynamoDBErrorCode::ProvisionedThroughputExceededException
+                }
+                "RequestLimitExceeded" => DynamoDBErrorCode::RequestLimitExceeded,
+                "ConditionalCheckFailedException" => {
+                    DynamoDBErrorCode::ConditionalCheckFailedException
+                }
+                "ResourceNotFoundException" => DynamoDBErrorCode::ResourceNotFoundException,
+                "AccessDeniedException" => DynamoDBErrorCode::AccessDeniedException,
+                "ValidationException" => DynamoDBErrorCode::ValidationException,
+                _ => DynamoDBErrorCode::InternalServerError,
+            };
+            return Err(DynamoDBError::with_message(
+                err_code,
+                message.unwrap_or_else(|| format!("Injected fault: {code}")),
+            ));
+        }
+        Ok(())
+    }
+
     /// Handle `PutItem`.
     #[allow(clippy::too_many_lines)]
     pub fn handle_put_item(&self, mut input: PutItemInput) -> Result<PutItemOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
         validate_table_name(&input.table_name)?;
+        self.check_table_fault("PutItem", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         // Validate return_values: PutItem only supports NONE and ALL_OLD.
@@ -1444,6 +1482,7 @@ impl RustackDynamoDB {
     pub fn handle_get_item(&self, mut input: GetItemInput) -> Result<GetItemOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
         validate_table_name(&input.table_name)?;
+        self.check_table_fault("GetItem", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         // Reject both ProjectionExpression and AttributesToGet.
@@ -1538,6 +1577,7 @@ impl RustackDynamoDB {
     ) -> Result<DeleteItemOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
         validate_table_name(&input.table_name)?;
+        self.check_table_fault("DeleteItem", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         // Validate return_values: DeleteItem only supports NONE and ALL_OLD.
@@ -1685,6 +1725,7 @@ impl RustackDynamoDB {
     ) -> Result<UpdateItemOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
         validate_table_name(&input.table_name)?;
+        self.check_table_fault("UpdateItem", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         // Validate return_values.
@@ -1994,6 +2035,7 @@ impl RustackDynamoDB {
     #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn handle_query(&self, mut input: QueryInput) -> Result<QueryOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
+        self.check_table_fault("Query", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         // Validate Select parameter.
@@ -2397,6 +2439,7 @@ impl RustackDynamoDB {
     #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn handle_scan(&self, mut input: ScanInput) -> Result<ScanOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
+        self.check_table_fault("Scan", &input.table_name)?;
         let table = self.state.require_table(&input.table_name)?;
 
         let has_atg = input

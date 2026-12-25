@@ -200,9 +200,9 @@ impl RustackKms {
         })
     }
 
-    /// List keys.
-    pub fn list_keys(&self, _input: &ListKeysInput) -> Result<ListKeysResponse, KmsError> {
-        let keys: Vec<KeyListEntry> = self
+    /// List keys with deterministic ordering, `Limit`, and `Marker` pagination.
+    pub fn list_keys(&self, input: &ListKeysInput) -> Result<ListKeysResponse, KmsError> {
+        let mut all_keys: Vec<KeyListEntry> = self
             .store
             .keys
             .iter()
@@ -214,11 +214,26 @@ impl RustackKms {
                 }
             })
             .collect();
+        all_keys.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+
+        let start = input
+            .marker
+            .as_deref()
+            .and_then(|m| m.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(all_keys.len());
+        let limit = input
+            .limit
+            .map_or(100, |l| usize::try_from(l.max(1)).unwrap_or(100));
+        let end = start.saturating_add(limit).min(all_keys.len());
+        let truncated = end < all_keys.len();
+        let next_marker = truncated.then(|| end.to_string());
+        let keys = all_keys[start..end].to_vec();
 
         Ok(ListKeysResponse {
             keys,
-            truncated: Some(false),
-            next_marker: None,
+            truncated: Some(truncated),
+            next_marker,
         })
     }
 
@@ -771,8 +786,15 @@ impl RustackKms {
         validation::validate_key_enabled(&key)?;
 
         let public_key_bytes = match &key.key_material {
-            KeyMaterial::Rsa { public_key_der, .. } | KeyMaterial::Ec { public_key_der, .. } => {
-                public_key_der.clone()
+            KeyMaterial::Rsa { public_key_der, .. } => public_key_der.clone(),
+            KeyMaterial::Ec { public_key_der, .. } => {
+                // Ensure X.509 DER SubjectPublicKeyInfo (`0x30 ...`) for NIST curves
+                // whose internal aws-lc-rs representation is an uncompressed SEC1 point.
+                if public_key_der.first() == Some(&0x30) {
+                    public_key_der.clone()
+                } else {
+                    wrap_ec_point_as_spki(&key.key_spec, public_key_der)
+                }
             }
             _ => {
                 return Err(KmsError::with_message(
@@ -1119,6 +1141,7 @@ impl RustackKms {
 
         let entry = GrantEntry {
             grant_id: grant_id.clone(),
+            grant_token: grant_token.clone(),
             key_id: key.key_id.clone(),
             grantee_principal: input.grantee_principal.clone(),
             retiring_principal: input.retiring_principal.clone(),
@@ -1172,10 +1195,23 @@ impl RustackKms {
         })
     }
 
-    /// Retire a grant.
+    /// Retire a grant by `GrantToken` or `GrantId`.
     pub fn retire_grant(&self, input: &RetireGrantInput) -> Result<(), KmsError> {
+        if let Some(ref token) = input.grant_token {
+            if !self.store.retire_grant_by_token(token) {
+                return Err(KmsError::with_message(
+                    KmsErrorCode::InvalidGrantTokenException,
+                    "Grant token is not valid.",
+                ));
+            }
+            return Ok(());
+        }
+
         let grant_id = input.grant_id.as_ref().ok_or_else(|| {
-            KmsError::with_message(KmsErrorCode::InvalidGrantIdException, "GrantId is required")
+            KmsError::with_message(
+                KmsErrorCode::InvalidGrantIdException,
+                "GrantId or GrantToken is required",
+            )
         })?;
 
         if !self.store.retire_grant(grant_id) {
@@ -1284,5 +1320,36 @@ impl RustackKms {
             rotation_period_in_days: key.rotation_period_in_days,
             ..GetKeyRotationStatusResponse::default()
         })
+    }
+}
+
+/// Wrap an uncompressed NIST EC SEC1 public key point (`0x04 || x || y`) in a
+/// standard RFC 5480 ASN.1 DER `SubjectPublicKeyInfo` envelope.
+fn wrap_ec_point_as_spki(spec: &KeySpec, point: &[u8]) -> Vec<u8> {
+    const P256_PREFIX: &[u8] = &[
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    const P384_PREFIX: &[u8] = &[
+        0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05,
+        0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+    ];
+    const P521_PREFIX: &[u8] = &[
+        0x30, 0x81, 0x9b, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+        0x05, 0x2b, 0x81, 0x04, 0x00, 0x23, 0x03, 0x81, 0x86, 0x00,
+    ];
+    let prefix: Option<&[u8]> = match spec {
+        KeySpec::EccNistP256 if point.len() == 65 => Some(P256_PREFIX),
+        KeySpec::EccNistP384 if point.len() == 97 => Some(P384_PREFIX),
+        KeySpec::EccNistP521 if point.len() == 133 => Some(P521_PREFIX),
+        _ => None,
+    };
+    if let Some(hdr) = prefix {
+        let mut out = Vec::with_capacity(hdr.len() + point.len());
+        out.extend_from_slice(hdr);
+        out.extend_from_slice(point);
+        out
+    } else {
+        point.to_vec()
     }
 }

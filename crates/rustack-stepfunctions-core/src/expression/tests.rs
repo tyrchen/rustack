@@ -154,7 +154,7 @@ fn test_should_pin_historical_aws_half_rounding_and_split_edges() -> TestResult 
 #[case("States.Array() ")]
 #[case("States.Array ()")]
 #[case("States.Unknown()")]
-#[case("States.MathRandom(0,1)")]
+#[case("States.MathRandom(0)")]
 #[case("States.Array(,)")]
 #[case("States.Array(1,)")]
 #[case("States.Array(1 2)")]

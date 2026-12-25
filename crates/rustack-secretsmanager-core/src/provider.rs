@@ -323,6 +323,25 @@ impl RustackSecretsManager {
             input.version_stages
         };
 
+        // Check ClientRequestToken idempotency against unsealed plaintext before
+        // re-sealing (fresh KMS ciphertexts have distinct random nonces).
+        if let Some(existing) = record.versions.get(&version_id) {
+            let existing_plain = self.unseal_string(existing.secret_string.clone())?;
+            let incoming_binary = input.secret_binary.as_ref().map(|b| b.to_vec());
+            if existing_plain == input.secret_string && existing.secret_binary == incoming_binary {
+                return Ok(PutSecretValueResponse {
+                    arn: Some(record.arn.clone()),
+                    name: Some(record.name.clone()),
+                    version_id: Some(version_id),
+                    version_stages: existing.version_stages.clone(),
+                });
+            }
+            return Err(SecretsManagerError::with_message(
+                SecretsManagerErrorCode::ResourceExistsException,
+                "A resource with the ID you requested already exists.",
+            ));
+        }
+
         let now = Utc::now();
         let sealed_string = self.seal_string(record.kms_key_id.as_deref(), input.secret_string)?;
 

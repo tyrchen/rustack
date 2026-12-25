@@ -109,6 +109,11 @@ pub struct BatchExecuteStatementOutput {
 enum WhereCond {
     Eq(String, AttributeValue),
     Ne(String, AttributeValue),
+    Lt(String, AttributeValue),
+    Le(String, AttributeValue),
+    Gt(String, AttributeValue),
+    Ge(String, AttributeValue),
+    Between(String, AttributeValue, AttributeValue),
     BeginsWith(String, String),
     In(String, Vec<AttributeValue>),
 }
@@ -360,14 +365,34 @@ fn exec_insert(
     let val_str = stmt[val_pos + "VALUE".len()..].trim();
     let item = parse_partiql_object(val_str, params, param_idx)?;
 
+    // AWS PartiQL INSERT rejects overwriting an existing item with the same key.
+    let mut condition_expression = None;
+    let mut expression_attribute_names = HashMap::new();
+    if let Ok(desc) =
+        provider.handle_describe_table(rustack_dynamodb_model::input::DescribeTableInput {
+            table_name: table_name.clone(),
+        })
+        && let Some(pk) = desc
+            .table
+            .as_ref()
+            .and_then(|t| t.key_schema.first())
+            .map(|k| k.attribute_name.clone())
+    {
+        expression_attribute_names.insert("#__pk".to_owned(), pk);
+        condition_expression = Some("attribute_not_exists(#__pk)".to_owned());
+    }
+
     provider.handle_put_item(PutItemInput {
         table_name,
         item,
+        condition_expression,
+        expression_attribute_names,
         ..Default::default()
     })?;
     Ok(ExecuteStatementOutput::default())
 }
 
+#[allow(clippy::too_many_lines)]
 fn exec_update(
     provider: &RustackDynamoDB,
     stmt: &str,
@@ -375,13 +400,34 @@ fn exec_update(
     param_idx: &mut usize,
 ) -> Result<ExecuteStatementOutput, DynamoDBError> {
     let after_update = stmt["UPDATE".len()..].trim();
-    let set_pos = find_keyword_ci(after_update, "SET")
-        .ok_or_else(|| DynamoDBError::validation("UPDATE statement missing SET"))?;
     let where_pos = find_keyword_ci(after_update, "WHERE")
         .ok_or_else(|| DynamoDBError::validation("UPDATE statement missing WHERE"))?;
+    let before_where = after_update[..where_pos].trim();
+    let set_pos = find_keyword_ci(before_where, "SET");
+    let remove_pos = find_keyword_ci(before_where, "REMOVE");
+    let first_action_pos = match (set_pos, remove_pos) {
+        (Some(s), Some(r)) => s.min(r),
+        (Some(s), None) => s,
+        (None, Some(r)) => r,
+        (None, None) => {
+            return Err(DynamoDBError::validation(
+                "UPDATE statement missing SET or REMOVE",
+            ));
+        }
+    };
 
-    let table_name = unquote_ident(after_update[..set_pos].trim());
-    let set_clause = after_update[set_pos + "SET".len()..where_pos].trim();
+    let table_name = unquote_ident(before_where[..first_action_pos].trim());
+    let set_clause = set_pos.map(|sp| {
+        let end = remove_pos
+            .filter(|&rp| rp > sp)
+            .unwrap_or(before_where.len());
+        before_where[sp + "SET".len()..end].trim()
+    });
+    let remove_clause = remove_pos.map(|rp| {
+        let end = set_pos.filter(|&sp| sp > rp).unwrap_or(before_where.len());
+        before_where[rp + "REMOVE".len()..end].trim()
+    });
+
     let mut where_clause = after_update[where_pos + "WHERE".len()..].trim();
     let mut return_values = None;
     if let Some(ret_pos) = find_keyword_ci(where_clause, "RETURNING") {
@@ -398,20 +444,54 @@ fn exec_update(
 
     let mut expr_attr_names = HashMap::new();
     let mut expr_attr_values = HashMap::new();
-    let mut set_parts = Vec::new();
-    for (i, assign) in split_top_level(set_clause, ',').into_iter().enumerate() {
-        let Some((lhs, rhs)) = assign.split_once('=') else {
-            return Err(DynamoDBError::validation(format!(
-                "Invalid SET assignment in UPDATE: {assign}"
-            )));
-        };
-        let attr = unquote_ident(lhs.trim());
-        let val = parse_value_expr(rhs.trim(), params, param_idx)?;
-        let n_key = format!("#p{i}");
-        let v_key = format!(":v{i}");
-        set_parts.push(format!("{n_key} = {v_key}"));
-        expr_attr_names.insert(n_key, attr);
-        expr_attr_values.insert(v_key, val);
+    let mut clauses = Vec::new();
+    let mut name_idx = 0usize;
+
+    if let Some(sc) = set_clause
+        && !sc.is_empty()
+    {
+        let mut set_parts = Vec::new();
+        for assign in split_top_level(sc, ',') {
+            let assign = assign.trim();
+            if assign.is_empty() {
+                continue;
+            }
+            let Some((lhs, rhs)) = assign.split_once('=') else {
+                return Err(DynamoDBError::validation(format!(
+                    "Invalid SET assignment in UPDATE: {assign}"
+                )));
+            };
+            let attr = unquote_ident(lhs.trim());
+            let val = parse_value_expr(rhs.trim(), params, param_idx)?;
+            let n_key = format!("#p{name_idx}");
+            let v_key = format!(":v{name_idx}");
+            name_idx += 1;
+            set_parts.push(format!("{n_key} = {v_key}"));
+            expr_attr_names.insert(n_key, attr);
+            expr_attr_values.insert(v_key, val);
+        }
+        if !set_parts.is_empty() {
+            clauses.push(format!("SET {}", set_parts.join(", ")));
+        }
+    }
+
+    if let Some(rc) = remove_clause
+        && !rc.is_empty()
+    {
+        let mut remove_parts = Vec::new();
+        for item in split_top_level(rc, ',') {
+            let attr = unquote_ident(item.trim());
+            if attr.is_empty() {
+                continue;
+            }
+            let n_key = format!("#p{name_idx}");
+            name_idx += 1;
+            remove_parts.push(n_key.clone());
+            expr_attr_names.insert(n_key, attr);
+        }
+        if !remove_parts.is_empty() {
+            clauses.push(format!("REMOVE {}", remove_parts.join(", ")));
+        }
     }
 
     let conds = parse_where_clause(where_clause, params, param_idx)?;
@@ -425,7 +505,7 @@ fn exec_update(
     let out = provider.handle_update_item(UpdateItemInput {
         table_name,
         key,
-        update_expression: Some(format!("SET {}", set_parts.join(", "))),
+        update_expression: Some(clauses.join(" ")),
         expression_attribute_names: expr_attr_names,
         expression_attribute_values: expr_attr_values,
         return_values,
@@ -522,13 +602,28 @@ fn parse_where_clause(
     param_idx: &mut usize,
 ) -> Result<Vec<WhereCond>, DynamoDBError> {
     let mut conds = Vec::new();
-    for raw in split_keyword_ci(clause, "AND") {
-        let part = raw.trim();
+    let raw_parts = split_keyword_ci(clause, "AND");
+    let mut idx = 0usize;
+    while idx < raw_parts.len() {
+        let part = raw_parts[idx].trim();
+        idx += 1;
         if part.is_empty() {
             continue;
         }
         let upper = part.to_ascii_uppercase();
-        if upper.starts_with("BEGINS_WITH(") && part.ends_with(')') {
+        if let Some(btw_pos) = find_keyword_ci(part, "BETWEEN") {
+            let attr = unquote_ident(part[..btw_pos].trim());
+            let low_raw = part[btw_pos + "BETWEEN".len()..].trim();
+            let Some(high_raw) = raw_parts.get(idx).map(|s| s.trim()) else {
+                return Err(DynamoDBError::validation(
+                    "BETWEEN predicate requires AND <upper>",
+                ));
+            };
+            idx += 1;
+            let low = parse_value_expr(low_raw, params, param_idx)?;
+            let high = parse_value_expr(high_raw, params, param_idx)?;
+            conds.push(WhereCond::Between(attr, low, high));
+        } else if upper.starts_with("BEGINS_WITH(") && part.ends_with(')') {
             let inner = &part["BEGINS_WITH(".len()..part.len() - 1];
             let args = split_top_level(inner, ',');
             if args.len() != 2 {
@@ -561,6 +656,22 @@ fn parse_where_clause(
             let attr = unquote_ident(lhs.trim());
             let val = parse_value_expr(rhs.trim(), params, param_idx)?;
             conds.push(WhereCond::Ne(attr, val));
+        } else if let Some((lhs, rhs)) = part.split_once(">=") {
+            let attr = unquote_ident(lhs.trim());
+            let val = parse_value_expr(rhs.trim(), params, param_idx)?;
+            conds.push(WhereCond::Ge(attr, val));
+        } else if let Some((lhs, rhs)) = part.split_once("<=") {
+            let attr = unquote_ident(lhs.trim());
+            let val = parse_value_expr(rhs.trim(), params, param_idx)?;
+            conds.push(WhereCond::Le(attr, val));
+        } else if let Some((lhs, rhs)) = part.split_once('>') {
+            let attr = unquote_ident(lhs.trim());
+            let val = parse_value_expr(rhs.trim(), params, param_idx)?;
+            conds.push(WhereCond::Gt(attr, val));
+        } else if let Some((lhs, rhs)) = part.split_once('<') {
+            let attr = unquote_ident(lhs.trim());
+            let val = parse_value_expr(rhs.trim(), params, param_idx)?;
+            conds.push(WhereCond::Lt(attr, val));
         } else if let Some((lhs, rhs)) = part.split_once('=') {
             let attr = unquote_ident(lhs.trim());
             let val = parse_value_expr(rhs.trim(), params, param_idx)?;
@@ -578,6 +689,33 @@ fn eval_where_cond(cond: &WhereCond, item: &HashMap<String, AttributeValue>) -> 
     match cond {
         WhereCond::Eq(attr, expected) => item.get(attr) == Some(expected),
         WhereCond::Ne(attr, forbidden) => item.get(attr) != Some(forbidden),
+        WhereCond::Lt(attr, rhs) => item
+            .get(attr)
+            .is_some_and(|lhs| cmp_attr_same_type(lhs, rhs) == Some(std::cmp::Ordering::Less)),
+        WhereCond::Le(attr, rhs) => item.get(attr).is_some_and(|lhs| {
+            matches!(
+                cmp_attr_same_type(lhs, rhs),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            )
+        }),
+        WhereCond::Gt(attr, rhs) => item
+            .get(attr)
+            .is_some_and(|lhs| cmp_attr_same_type(lhs, rhs) == Some(std::cmp::Ordering::Greater)),
+        WhereCond::Ge(attr, rhs) => item.get(attr).is_some_and(|lhs| {
+            matches!(
+                cmp_attr_same_type(lhs, rhs),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            )
+        }),
+        WhereCond::Between(attr, low, high) => item.get(attr).is_some_and(|lhs| {
+            matches!(
+                cmp_attr_same_type(lhs, low),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            ) && matches!(
+                cmp_attr_same_type(lhs, high),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            )
+        }),
         WhereCond::BeginsWith(attr, prefix) => matches!(
             item.get(attr),
             Some(AttributeValue::S(s)) if s.starts_with(prefix)
@@ -585,6 +723,19 @@ fn eval_where_cond(cond: &WhereCond, item: &HashMap<String, AttributeValue>) -> 
         WhereCond::In(attr, list) => item
             .get(attr)
             .is_some_and(|actual| list.iter().any(|cand| cand == actual)),
+    }
+}
+
+fn cmp_attr_same_type(a: &AttributeValue, b: &AttributeValue) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (AttributeValue::N(na), AttributeValue::N(nb)) => {
+            let fa = na.parse::<f64>().ok()?;
+            let fb = nb.parse::<f64>().ok()?;
+            Some(fa.total_cmp(&fb))
+        }
+        (AttributeValue::S(sa), AttributeValue::S(sb)) => Some(sa.cmp(sb)),
+        (AttributeValue::B(ba), AttributeValue::B(bb)) => Some(ba.cmp(bb)),
+        _ => None,
     }
 }
 

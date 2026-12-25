@@ -4439,6 +4439,7 @@ dependencies = [
 name = "rustack-stepfunctions-core"
 version = "0.9.1"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "ciborium",

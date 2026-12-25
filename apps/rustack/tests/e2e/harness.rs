@@ -43,49 +43,60 @@ impl TestServer {
     }
 
     /// Spawn a fresh `rustack` server with custom CLI arguments and environment variables.
+    /// Retries on transient ephemeral port collisions (`EADDRINUSE`) under heavy test parallelism.
     pub async fn spawn_with(args: &[&str], env_vars: &[(&str, &str)]) -> Self {
-        let port = pick_free_port();
-        let host_port = format!("127.0.0.1:{port}");
-        let endpoint = format!("http://{host_port}");
-        let data_dir = TempDir::new().expect("temp data dir");
+        for attempt in 0..4 {
+            let port = pick_free_port();
+            let host_port = format!("127.0.0.1:{port}");
+            let endpoint = format!("http://{host_port}");
+            let data_dir = TempDir::new().expect("temp data dir");
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustack"));
-        cmd.args(args)
-            .env("GATEWAY_LISTEN", &host_port)
-            .env("DATA_DIR", data_dir.path())
-            .env("LOG_LEVEL", "warn")
-            .kill_on_drop(true)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for (k, v) in env_vars {
-            cmd.env(k, v);
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustack"));
+            cmd.args(args)
+                .env("GATEWAY_LISTEN", &host_port)
+                .env("DATA_DIR", data_dir.path())
+                .env("LOG_LEVEL", "warn")
+                .kill_on_drop(true)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            for (k, v) in env_vars {
+                cmd.env(k, v);
+            }
+            let child = cmd.spawn().expect("spawn rustack binary");
+            let mut server = Self {
+                child,
+                endpoint,
+                host_port,
+                _data_dir: data_dir,
+            };
+            if server.wait_ready().await {
+                return server;
+            }
+            assert!(
+                attempt != 3,
+                "rustack test server failed to become healthy at {} after 4 attempts",
+                server.endpoint
+            );
         }
-        let child = cmd.spawn().expect("spawn rustack binary");
-        let server = Self {
-            child,
-            endpoint,
-            host_port,
-            _data_dir: data_dir,
-        };
-        server.wait_ready().await;
-        server
+        unreachable!()
     }
 
-    async fn wait_ready(&self) {
+    async fn wait_ready(&mut self) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
+            if let Ok(Some(_exit)) = self.child.try_wait() {
+                return false;
+            }
             if let Ok((st, _)) = self
                 .raw_http(Method::GET, "/_localstack/health", &[], None)
                 .await
                 && st == StatusCode::OK
             {
-                return;
+                return true;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "rustack test server failed to become healthy at {}",
-                self.endpoint
-            );
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }

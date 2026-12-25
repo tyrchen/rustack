@@ -68,8 +68,14 @@ enum Function {
     ArrayGetItem,
     ArrayContains,
     ArrayPartition,
+    ArrayRange,
+    ArrayUnique,
     StringSplit,
     MathAdd,
+    MathRandom,
+    Base64Encode,
+    Base64Decode,
+    Hash,
     Uuid,
     JsonMerge,
 }
@@ -85,8 +91,14 @@ impl Function {
             "States.ArrayGetItem" => Ok(Self::ArrayGetItem),
             "States.ArrayContains" => Ok(Self::ArrayContains),
             "States.ArrayPartition" => Ok(Self::ArrayPartition),
+            "States.ArrayRange" => Ok(Self::ArrayRange),
+            "States.ArrayUnique" => Ok(Self::ArrayUnique),
             "States.StringSplit" => Ok(Self::StringSplit),
             "States.MathAdd" => Ok(Self::MathAdd),
+            "States.MathRandom" => Ok(Self::MathRandom),
+            "States.Base64Encode" => Ok(Self::Base64Encode),
+            "States.Base64Decode" => Ok(Self::Base64Decode),
+            "States.Hash" => Ok(Self::Hash),
             "States.UUID" => Ok(Self::Uuid),
             "States.JsonMerge" => Ok(Self::JsonMerge),
             _ => Err(AslError::InvalidExpression),
@@ -97,14 +109,21 @@ impl Function {
         match self {
             Self::Format => (1..=128).contains(&count),
             Self::Array => count <= 128,
-            Self::StringToJson | Self::JsonToString | Self::ArrayLength => count == 1,
+            Self::StringToJson
+            | Self::JsonToString
+            | Self::ArrayLength
+            | Self::ArrayUnique
+            | Self::Base64Encode
+            | Self::Base64Decode => count == 1,
             Self::ArrayGetItem
             | Self::ArrayContains
             | Self::ArrayPartition
             | Self::StringSplit
-            | Self::MathAdd => count == 2,
+            | Self::MathAdd
+            | Self::Hash => count == 2,
+            Self::MathRandom => count == 2 || count == 3,
             Self::Uuid => count == 0,
-            Self::JsonMerge => count == 3,
+            Self::JsonMerge | Self::ArrayRange => count == 3,
         }
     }
 }

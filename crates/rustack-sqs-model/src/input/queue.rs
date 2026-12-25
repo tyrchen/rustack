@@ -13,8 +13,8 @@ pub struct CreateQueueInput {
     /// Queue attributes.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub attributes: HashMap<String, String>,
-    /// Tags for the queue.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    /// Tags for the queue (`aws-sdk-sqs` sends lowercase `"tags"` on wire).
+    #[serde(default, alias = "tags", skip_serializing_if = "HashMap::is_empty")]
     pub tags: HashMap<String, String>,
 }
 

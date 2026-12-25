@@ -413,8 +413,19 @@ impl FaultRegistry {
     /// provider can consume them.
     #[must_use]
     pub fn evaluate_gateway(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
-        self.evaluate_filtered(ctx, |action| {
-            !matches!(action, FaultAction::PartialBatch { .. })
+        self.evaluate_filtered(ctx, |rule| {
+            !matches!(rule.spec.action, FaultAction::PartialBatch { .. })
+        })
+    }
+
+    /// Evaluate only resource-scoped rules (`rule.spec.resource.is_some()`)
+    /// inside a service provider (e.g. DynamoDB table-scoped rules where the
+    /// resource name lives in the JSON request body rather than the HTTP URL).
+    #[must_use]
+    pub fn evaluate_resource_scoped(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
+        self.evaluate_filtered(ctx, |rule| {
+            rule.spec.resource.is_some()
+                && !matches!(rule.spec.action, FaultAction::PartialBatch { .. })
         })
     }
 
@@ -457,7 +468,7 @@ impl FaultRegistry {
     fn evaluate_filtered(
         &self,
         ctx: &FaultContext<'_>,
-        action_filter: impl Fn(&FaultAction) -> bool,
+        rule_filter: impl Fn(&InstalledRule) -> bool,
     ) -> Option<FaultAction> {
         if !self.has_active_rules() {
             return None;
@@ -468,10 +479,7 @@ impl FaultRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now_ms = crate::clock::global().now_millis();
         for rule in rules.iter() {
-            if !action_filter(&rule.spec.action)
-                || !rule.is_within_window(now_ms)
-                || !rule.matches(ctx)
-            {
+            if !rule_filter(rule) || !rule.is_within_window(now_ms) || !rule.matches(ctx) {
                 continue;
             }
             if self.try_trigger_rule(rule) {
