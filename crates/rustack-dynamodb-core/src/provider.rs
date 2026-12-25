@@ -7,8 +7,9 @@ use std::{
 };
 
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rustack_auth::hash_payload;
+use rustack_core::faults::FaultRegistry;
 use rustack_dynamodb_model::{
     AttributeValue,
     error::{DynamoDBError, DynamoDBErrorCode},
@@ -33,16 +34,21 @@ use rustack_dynamodb_model::{
         AttributeAction, AttributeDefinition, AttributeValueUpdate, BillingMode,
         CancellationReason, ComparisonOperator, Condition, ConditionalOperator,
         ContinuousBackupsDescription, ContinuousBackupsStatus, ExpectedAttributeValue,
-        ItemResponse, KeyType, PointInTimeRecoveryDescription, PointInTimeRecoverySpecification,
-        PointInTimeRecoveryStatus, ReturnValue, ScalarAttributeType, Select, TableStatus,
-        TimeToLiveDescription, TransactWriteItem,
+        ItemResponse, KeyType, KeysAndAttributes, PointInTimeRecoveryDescription,
+        PointInTimeRecoverySpecification, PointInTimeRecoveryStatus, ReturnValue,
+        ScalarAttributeType, Select, TableStatus, TimeToLiveDescription, TransactWriteItem,
+        WriteRequest,
     },
 };
 use tokio::task::spawn_blocking;
 
 use crate::{
+    capacity::{
+        BatchCapacityAccumulator, range_read_capacity, read_units, single_read_capacity,
+        single_write_capacity, transact_read_units,
+    },
     config::DynamoDBConfig,
-    coordination::{OperationGuard, RequestTracker},
+    coordination::{KeyLockStripes, OperationGuard, RequestTracker},
     error::{expression_error_to_dynamodb, storage_error_to_dynamodb},
     expression::{
         AttributePath, EvalContext, PathElement, UpdateExpr, collect_names_from_expr,
@@ -50,15 +56,17 @@ use crate::{
         collect_values_from_expr, collect_values_from_update, parse_condition, parse_projection,
         parse_update,
     },
-    state::{DynamoDBServiceState, DynamoDBTable},
+    index::{SecondaryIndex, SecondaryIndexKind, TableIndexSet},
+    state::{DynamoDBServiceState, DynamoDBStats, DynamoDBTable, DynamoDBTableStats},
     storage::{
         KeyAttribute, KeySchema, PrimaryKey, SortKeyCondition, SortableAttributeValue,
         TableStorage, calculate_item_size, extract_primary_key, partition_key_segment,
     },
     stream::{
         ChangeEvent, ChangeEventName, NoopStreamEmitter, NoopStreamLifecycle, StreamEmitter,
-        StreamLifecycle,
+        StreamLifecycle, StreamUserIdentity,
     },
+    ttl::{TtlIndex, TtlMode, is_item_expired, parse_ttl_epoch},
 };
 
 /// Maximum item size in bytes (400 KB).
@@ -389,13 +397,29 @@ fn validate_select(
     select: Option<&Select>,
     has_projection: bool,
     has_attributes_to_get: bool,
+    has_index: bool,
 ) -> Result<(), DynamoDBError> {
     if let Some(sel) = select {
         match sel {
             Select::AllProjectedAttributes => {
-                return Err(DynamoDBError::validation(
-                    "ALL_PROJECTED_ATTRIBUTES is only supported for queries on secondary indexes",
-                ));
+                if !has_index {
+                    return Err(DynamoDBError::validation(
+                        "ALL_PROJECTED_ATTRIBUTES is only supported for queries on secondary \
+                         indexes",
+                    ));
+                }
+                if has_attributes_to_get {
+                    return Err(DynamoDBError::validation(
+                        "Cannot specify the AttributesToGet when choosing to get \
+                         ALL_PROJECTED_ATTRIBUTES results",
+                    ));
+                }
+                if has_projection {
+                    return Err(DynamoDBError::validation(
+                        "Cannot specify the ProjectionExpression when choosing to get \
+                         ALL_PROJECTED_ATTRIBUTES results",
+                    ));
+                }
             }
             Select::SpecificAttributes => {
                 if !has_projection && !has_attributes_to_get {
@@ -496,10 +520,16 @@ pub(crate) struct CompletedTransaction {
 pub struct RustackDynamoDB {
     /// Service state owning all tables.
     pub(crate) state: Arc<DynamoDBServiceState>,
-    /// Serializes complete provider operations, never held across await.
-    pub(crate) operation_gate: Arc<Mutex<()>>,
+    /// Shared read lock for normal operations; exclusive write lock for
+    /// snapshots, resets, and quiesce barriers.
+    pub(crate) operation_gate: Arc<RwLock<()>>,
+    /// Fine-grained striped locks serializing conflicting key writes and
+    /// multi-key transactions without blocking unrelated keys or reads.
+    key_locks: KeyLockStripes,
+    /// Serializes `ClientRequestToken` idempotency admission and insertion.
+    token_lock: Mutex<()>,
     pub(crate) requests: RequestTracker,
-    /// Completed tokens; admission and mutation are protected by operation_gate.
+    /// Completed tokens; admission and mutation are protected by `token_lock`.
     pub(crate) tokens: DashMap<String, CompletedTransaction>,
     /// Configuration.
     pub config: Arc<DynamoDBConfig>,
@@ -507,6 +537,8 @@ pub struct RustackDynamoDB {
     emitter: Arc<dyn StreamEmitter>,
     /// Stream lifecycle manager.
     lifecycle: Arc<dyn StreamLifecycle>,
+    /// Optional chaos fault registry (zero overhead when disabled or empty).
+    faults: Arc<FaultRegistry>,
 }
 
 impl std::fmt::Debug for RustackDynamoDB {
@@ -524,13 +556,21 @@ impl RustackDynamoDB {
     pub fn new(config: DynamoDBConfig) -> Self {
         Self {
             state: Arc::new(DynamoDBServiceState::new()),
-            operation_gate: Arc::new(Mutex::new(())),
+            operation_gate: Arc::new(RwLock::new(())),
+            key_locks: KeyLockStripes::default(),
+            token_lock: Mutex::new(()),
             requests: RequestTracker::default(),
             tokens: DashMap::new(),
             config: Arc::new(config),
             emitter: Arc::new(NoopStreamEmitter),
             lifecycle: Arc::new(NoopStreamLifecycle),
+            faults: Arc::new(FaultRegistry::default()),
         }
+    }
+
+    /// Set the fault injection registry used for `PartialBatch` simulation.
+    pub fn set_faults(&mut self, faults: Arc<FaultRegistry>) {
+        self.faults = faults;
     }
 
     /// Set the stream emitter for change data capture.
@@ -555,7 +595,7 @@ impl RustackDynamoDB {
     }
 
     fn begin_operation(&self) -> Result<OperationGuard<'_>, DynamoDBError> {
-        self.requests.guard(self.operation_gate.lock())
+        self.requests.guard(self.operation_gate.read())
     }
 
     /// Close request admission and drain blocking work, including cancelled HTTP requests.
@@ -570,7 +610,7 @@ impl RustackDynamoDB {
         self.requests.ensure_healthy()?;
         let gate = Arc::clone(&self.operation_gate);
         spawn_blocking(move || {
-            let _operation = gate.lock();
+            let _operation = gate.write();
         })
         .await
         .map_err(|error| {
@@ -581,9 +621,155 @@ impl RustackDynamoDB {
 
     /// Reset all state (administrative operation).
     pub fn reset(&self) {
-        let _operation = self.operation_gate.lock();
+        let _operation = self.operation_gate.write();
         self.tokens.clear();
         self.state.reset();
+    }
+
+    /// Collect runtime statistics across all tables for `/_rustack/admin/stats`.
+    #[must_use]
+    pub fn stats(&self) -> DynamoDBStats {
+        let tables_snapshot = self.state.snapshot_tables();
+        let mut total_items = 0u64;
+        let mut total_size_bytes = 0u64;
+        let mut total_partitions = 0usize;
+        let mut total_ttl_indexed = 0usize;
+        let mut tables = Vec::with_capacity(tables_snapshot.len());
+
+        for table in tables_snapshot {
+            let item_count = table.storage.item_count();
+            let size_bytes = table.storage.total_size_bytes();
+            let partition_count = table.storage.partition_count();
+            let ttl_enabled = table.active_ttl_attribute().is_some();
+            let ttl_index_len = table.ttl_index.len();
+
+            total_items = total_items.saturating_add(item_count);
+            total_size_bytes = total_size_bytes.saturating_add(size_bytes);
+            total_partitions = total_partitions.saturating_add(partition_count);
+            total_ttl_indexed = total_ttl_indexed.saturating_add(ttl_index_len);
+
+            tables.push(DynamoDBTableStats {
+                name: table.name.clone(),
+                item_count,
+                total_size_bytes: size_bytes,
+                partition_count,
+                ttl_enabled,
+                ttl_index_len,
+            });
+        }
+
+        DynamoDBStats {
+            table_count: tables.len(),
+            total_items,
+            total_size_bytes,
+            total_partitions,
+            total_ttl_indexed,
+            active_tokens: self.tokens.len(),
+            tables,
+        }
+    }
+
+    /// Physically delete up to `max_per_table` expired TTL items per table and
+    /// emit DynamoDB Streams `REMOVE` events with the AWS TTL service identity.
+    ///
+    /// Returns the total number of items physically deleted in this sweep.
+    pub fn reap_expired_ttl_items(&self, max_per_table: usize) -> usize {
+        if max_per_table == 0 {
+            return 0;
+        }
+        let Ok(_operation) = self.begin_operation() else {
+            return 0;
+        };
+        let now = chrono::Utc::now().timestamp();
+        let tables = self.state.snapshot_tables();
+        let mut reaped = 0usize;
+
+        for table in tables {
+            let Some(ttl_attr) = table.active_ttl_attribute() else {
+                continue;
+            };
+            let candidates = table.ttl_index.pop_expired(now, max_per_table);
+            if candidates.is_empty() {
+                continue;
+            }
+            let stream_enabled = table
+                .stream_specification
+                .read()
+                .as_ref()
+                .is_some_and(|s| s.stream_enabled);
+
+            for pk in candidates {
+                let _key_lock = self.key_locks.lock_one(&table.name, &pk);
+                // Re-verify against live storage to defend against stale index entries.
+                let Some(current) = table.storage.get_item(&pk) else {
+                    continue;
+                };
+                if !is_item_expired(&current, &ttl_attr, now) {
+                    if let Some(exp) = parse_ttl_epoch(&current, &ttl_attr) {
+                        table.ttl_index.upsert(&pk, Some(exp));
+                    }
+                    continue;
+                }
+                if let Some(deleted) = table.storage.delete_item(&pk) {
+                    table.indexes.apply_mutation(&pk, Some(&deleted), None);
+                    reaped += 1;
+                    if stream_enabled {
+                        let keys = extract_key_attributes(&deleted, &table.key_schema_elements);
+                        let size = calculate_item_size(&deleted);
+                        self.emitter.emit(ChangeEvent {
+                            table_name: table.name.clone(),
+                            event_name: ChangeEventName::Remove,
+                            keys,
+                            old_image: Some(deleted),
+                            new_image: None,
+                            size_bytes: size,
+                            user_identity: Some(StreamUserIdentity::dynamodb_ttl()),
+                        });
+                    }
+                }
+            }
+        }
+
+        reaped
+    }
+
+    fn get_visible_item(
+        &self,
+        table: &DynamoDBTable,
+        pk: &PrimaryKey,
+    ) -> Option<HashMap<String, AttributeValue>> {
+        let item = table.storage.get_item(pk)?;
+        if self.is_eagerly_expired(table, &item) {
+            None
+        } else {
+            Some(item)
+        }
+    }
+
+    fn is_eagerly_expired(
+        &self,
+        table: &DynamoDBTable,
+        item: &HashMap<String, AttributeValue>,
+    ) -> bool {
+        if self.config.ttl_mode != TtlMode::Eager {
+            return false;
+        }
+        let Some(ttl_attr) = table.active_ttl_attribute() else {
+            return false;
+        };
+        is_item_expired(item, &ttl_attr, chrono::Utc::now().timestamp())
+    }
+
+    fn sync_ttl_index(
+        table: &DynamoDBTable,
+        pk: &PrimaryKey,
+        item: Option<&HashMap<String, AttributeValue>>,
+    ) {
+        let Some(ttl_attr) = table.active_ttl_attribute() else {
+            return;
+        };
+        let expire_at = item.and_then(|attrs| parse_ttl_epoch(attrs, &ttl_attr));
+        table.ttl_index.upsert(pk, expire_at);
     }
 }
 
@@ -635,6 +821,31 @@ impl RustackDynamoDB {
             &input.local_secondary_indexes,
         )?;
 
+        // Build live sparse secondary indexes for every GSI and LSI.
+        let indexes = TableIndexSet::default();
+        for gsi in &input.global_secondary_indexes {
+            validate_key_schema_structure(&gsi.key_schema)?;
+            let idx_schema = parse_key_schema(&gsi.key_schema, &input.attribute_definitions)?;
+            indexes.insert(SecondaryIndex::new(
+                gsi.index_name.clone(),
+                SecondaryIndexKind::Global,
+                idx_schema,
+                gsi.projection.clone(),
+                key_schema.clone(),
+            ));
+        }
+        for lsi in &input.local_secondary_indexes {
+            validate_key_schema_structure(&lsi.key_schema)?;
+            let idx_schema = parse_key_schema(&lsi.key_schema, &input.attribute_definitions)?;
+            indexes.insert(SecondaryIndex::new(
+                lsi.index_name.clone(),
+                SecondaryIndexKind::Local,
+                idx_schema,
+                lsi.projection.clone(),
+                key_schema.clone(),
+            ));
+        }
+
         // Build storage.
         let storage = TableStorage::new(key_schema.clone());
 
@@ -649,15 +860,17 @@ impl RustackDynamoDB {
             status: TableStatus::Active,
             key_schema_elements: input.key_schema,
             key_schema,
-            attribute_definitions: input.attribute_definitions,
-            billing_mode: billing,
-            provisioned_throughput: input.provisioned_throughput,
-            gsi_definitions: input.global_secondary_indexes,
+            attribute_definitions: RwLock::new(input.attribute_definitions),
+            billing_mode: RwLock::new(billing),
+            provisioned_throughput: RwLock::new(input.provisioned_throughput),
+            gsi_definitions: RwLock::new(input.global_secondary_indexes),
             lsi_definitions: input.local_secondary_indexes,
-            stream_specification: input.stream_specification,
+            indexes,
+            stream_specification: parking_lot::RwLock::new(input.stream_specification),
             sse_specification: input.sse_specification,
             tags: parking_lot::RwLock::new(input.tags),
             ttl: parking_lot::RwLock::new(None),
+            ttl_index: TtlIndex::default(),
             point_in_time_recovery: parking_lot::RwLock::new(
                 PointInTimeRecoverySpecification::default(),
             ),
@@ -671,11 +884,11 @@ impl RustackDynamoDB {
 
         // Create stream if StreamSpecification is enabled.
         let mut desc = table.to_description();
-        if let Some(ref spec) = table.stream_specification {
+        let stream_spec = table.stream_specification.read().clone();
+        if let Some(spec) = stream_spec {
             if spec.stream_enabled {
                 let svt = spec
                     .stream_view_type
-                    .clone()
                     .unwrap_or(rustack_dynamodb_model::types::StreamViewType::NewAndOldImages);
                 let stream_arn = self.lifecycle.on_stream_enabled(
                     &table.name,
@@ -721,11 +934,14 @@ impl RustackDynamoDB {
         let mut desc = table.to_description();
 
         // Add stream ARN/label if stream is enabled.
-        if let Some(ref spec) = table.stream_specification {
-            if spec.stream_enabled {
-                desc.latest_stream_arn = self.lifecycle.get_stream_arn(&table.name);
-                desc.latest_stream_label = self.lifecycle.get_stream_label(&table.name);
-            }
+        if table
+            .stream_specification
+            .read()
+            .as_ref()
+            .is_some_and(|spec| spec.stream_enabled)
+        {
+            desc.latest_stream_arn = self.lifecycle.get_stream_arn(&table.name);
+            desc.latest_stream_label = self.lifecycle.get_stream_label(&table.name);
         }
 
         Ok(DescribeTableOutput { table: Some(desc) })
@@ -780,7 +996,7 @@ impl RustackDynamoDB {
     }
 
     /// Handle `UpdateTable`.
-    #[allow(clippy::needless_pass_by_value)]
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
     pub fn handle_update_table(
         &self,
         input: UpdateTableInput,
@@ -788,12 +1004,131 @@ impl RustackDynamoDB {
         let _operation = self.begin_operation()?;
         let table = self.state.require_table(&input.table_name)?;
 
-        // For our in-memory emulator, UpdateTable is accepted but most changes
-        // are not enforced (billing mode, provisioned throughput, attribute
-        // definitions are metadata-only in DynamoDB local emulation). We return
-        // the current table description with ACTIVE status, which matches
-        // LocalStack behaviour.
-        let desc = table.to_description();
+        // Merge any new attribute definitions.
+        if !input.attribute_definitions.is_empty() {
+            validate_attribute_definitions(&input.attribute_definitions)?;
+            let mut defs = table.attribute_definitions.write();
+            for new_def in input.attribute_definitions {
+                if let Some(existing) = defs
+                    .iter_mut()
+                    .find(|d| d.attribute_name == new_def.attribute_name)
+                {
+                    existing.attribute_type = new_def.attribute_type;
+                } else {
+                    defs.push(new_def);
+                }
+            }
+        }
+
+        // Apply BillingMode and ProvisionedThroughput updates.
+        if let Some(billing) = input.billing_mode {
+            *table.billing_mode.write() = billing;
+        }
+        if let Some(pt) = input.provisioned_throughput {
+            *table.provisioned_throughput.write() = Some(pt);
+        }
+
+        // Apply GlobalSecondaryIndexUpdates (Create / Delete / Update).
+        for update in input.global_secondary_index_updates {
+            if let Some(create) = update.create {
+                validate_key_schema_structure(&create.key_schema)?;
+                let defs = table.attribute_definitions.read();
+                let idx_schema = parse_key_schema(&create.key_schema, &defs)?;
+                drop(defs);
+
+                let mut gsis = table.gsi_definitions.write();
+                if gsis.iter().any(|g| g.index_name == create.index_name) {
+                    return Err(DynamoDBError::validation(format!(
+                        "Global Secondary Index already exists: {}",
+                        create.index_name
+                    )));
+                }
+                let index = SecondaryIndex::new(
+                    create.index_name.clone(),
+                    SecondaryIndexKind::Global,
+                    idx_schema,
+                    create.projection.clone(),
+                    table.key_schema.clone(),
+                );
+                index.backfill_from(&table.storage);
+                table.indexes.insert(index);
+                gsis.push(rustack_dynamodb_model::types::GlobalSecondaryIndex {
+                    index_name: create.index_name,
+                    key_schema: create.key_schema,
+                    projection: create.projection,
+                    provisioned_throughput: create.provisioned_throughput,
+                });
+            }
+            if let Some(delete) = update.delete {
+                let mut gsis = table.gsi_definitions.write();
+                let before = gsis.len();
+                gsis.retain(|g| g.index_name != delete.index_name);
+                if gsis.len() == before {
+                    return Err(DynamoDBError::resource_not_found(format!(
+                        "Requested resource not found: Index: {} not found",
+                        delete.index_name
+                    )));
+                }
+                let _ = table.indexes.remove(&delete.index_name);
+            }
+            if let Some(upd) = update.update {
+                let mut gsis = table.gsi_definitions.write();
+                let Some(gsi) = gsis.iter_mut().find(|g| g.index_name == upd.index_name) else {
+                    return Err(DynamoDBError::resource_not_found(format!(
+                        "Requested resource not found: Index: {} not found",
+                        upd.index_name
+                    )));
+                };
+                if let Some(pt) = upd.provisioned_throughput {
+                    gsi.provisioned_throughput = Some(pt);
+                }
+            }
+        }
+
+        // Apply StreamSpecification changes (enable or disable DynamoDB Streams).
+        if let Some(spec) = input.stream_specification {
+            let currently_enabled = table
+                .stream_specification
+                .read()
+                .as_ref()
+                .is_some_and(|s| s.stream_enabled);
+
+            if spec.stream_enabled {
+                if currently_enabled {
+                    return Err(DynamoDBError::validation(
+                        "Table already has an enabled stream",
+                    ));
+                }
+                let svt = spec
+                    .stream_view_type
+                    .clone()
+                    .unwrap_or(rustack_dynamodb_model::types::StreamViewType::NewAndOldImages);
+                self.lifecycle.on_stream_enabled(
+                    &table.name,
+                    &table.arn,
+                    table.key_schema_elements.clone(),
+                    svt,
+                );
+                *table.stream_specification.write() = Some(spec);
+            } else {
+                if currently_enabled {
+                    self.lifecycle.on_stream_disabled(&table.name);
+                }
+                *table.stream_specification.write() = Some(spec);
+            }
+        }
+
+        let mut desc = table.to_description();
+        if table
+            .stream_specification
+            .read()
+            .as_ref()
+            .is_some_and(|s| s.stream_enabled)
+        {
+            desc.latest_stream_arn = self.lifecycle.get_stream_arn(&table.name);
+            desc.latest_stream_label = self.lifecycle.get_stream_label(&table.name);
+        }
+
         Ok(UpdateTableOutput {
             table_description: Some(desc),
         })
@@ -865,35 +1200,38 @@ impl RustackDynamoDB {
         // Reject empty condition expression.
         validate_condition_not_empty(input.condition_expression.as_deref())?;
 
-        // Validate unused expression attribute names/values.
-        {
+        // Parse and validate condition expression once (reused during evaluation).
+        let parsed_condition = {
             let mut used_names = HashSet::new();
             let mut used_values = HashSet::new();
-            if let Some(ref condition) = input.condition_expression {
+            let parsed = if let Some(ref condition) = input.condition_expression {
                 let expr = parse_condition(condition).map_err(expression_error_to_dynamodb)?;
                 collect_names_from_expr(&expr, &mut used_names);
                 collect_values_from_expr(&expr, &mut used_values);
-            }
+                Some(expr)
+            } else {
+                None
+            };
             validate_no_unused_names(&input.expression_attribute_names, &used_names)?;
             validate_no_unused_values(&input.expression_attribute_values, &used_values)?;
-        }
+            parsed
+        };
+
+        let pk = extract_primary_key(&table.key_schema, &input.item)
+            .map_err(storage_error_to_dynamodb)?;
+        let _key_lock = self.key_locks.lock_one(&table.name, &pk);
 
         // Evaluate condition expression if present.
-        if let Some(ref condition) = input.condition_expression {
-            let existing = {
-                let pk = extract_primary_key(&table.key_schema, &input.item)
-                    .map_err(storage_error_to_dynamodb)?;
-                table.storage.get_item(&pk)
-            };
+        if let Some(ref expr) = parsed_condition {
+            let existing = self.get_visible_item(&table, &pk);
             let empty = HashMap::new();
             let item_ref = existing.as_ref().unwrap_or(&empty);
-            let expr = parse_condition(condition).map_err(expression_error_to_dynamodb)?;
             let ctx = EvalContext {
                 item: item_ref,
                 names: &input.expression_attribute_names,
                 values: &input.expression_attribute_values,
             };
-            let result = ctx.evaluate(&expr).map_err(expression_error_to_dynamodb)?;
+            let result = ctx.evaluate(expr).map_err(expression_error_to_dynamodb)?;
             if !result {
                 let mut err =
                     DynamoDBError::conditional_check_failed("The conditional request failed");
@@ -907,14 +1245,23 @@ impl RustackDynamoDB {
         }
 
         let new_item = input.item.clone();
-        let old = table
-            .storage
-            .put_item(input.item)
-            .map_err(storage_error_to_dynamodb)?;
+        let old = table.storage.put_prepared(pk.clone(), input.item);
+        table
+            .indexes
+            .apply_mutation(&pk, old.as_ref(), Some(&new_item));
+        Self::sync_ttl_index(&table, &pk, Some(&new_item));
+
+        let consumed_capacity = single_write_capacity(
+            input.return_consumed_capacity.as_ref(),
+            &table,
+            old.as_ref(),
+            Some(&new_item),
+        );
 
         // Emit stream event if stream is enabled for this table.
         if table
             .stream_specification
+            .read()
             .as_ref()
             .is_some_and(|s| s.stream_enabled)
         {
@@ -932,6 +1279,7 @@ impl RustackDynamoDB {
                 old_image: old.clone(),
                 new_image: Some(new_item),
                 size_bytes: size,
+                user_identity: None,
             });
         }
 
@@ -943,7 +1291,7 @@ impl RustackDynamoDB {
 
         Ok(PutItemOutput {
             attributes,
-            consumed_capacity: None,
+            consumed_capacity,
             item_collection_metrics: None,
         })
     }
@@ -988,28 +1336,38 @@ impl RustackDynamoDB {
             }
         }
 
-        // Validate unused expression attribute names.
-        {
+        // Parse and validate projection expression once.
+        let parsed_projection = {
             let mut used_names = HashSet::new();
-            if let Some(ref proj) = input.projection_expression {
+            let parsed = if let Some(ref proj) = input.projection_expression {
                 let paths = parse_projection(proj).map_err(projection_error_to_dynamodb)?;
                 collect_names_from_projection(&paths, &mut used_names);
-            }
+                Some(paths)
+            } else {
+                None
+            };
             validate_no_unused_names(&input.expression_attribute_names, &used_names)?;
-        }
+            parsed
+        };
 
-        let item = table.storage.get_item(&pk);
+        let item = self.get_visible_item(&table, &pk);
+        let item_bytes = item.as_ref().map_or(0, calculate_item_size);
+        let consumed_capacity = single_read_capacity(
+            input.return_consumed_capacity.as_ref(),
+            &table.name,
+            item_bytes,
+            input.consistent_read.unwrap_or(false),
+        );
 
         // Apply projection if specified.
-        let projected = match (item, &input.projection_expression) {
-            (Some(item), Some(proj_expr)) => {
-                let paths = parse_projection(proj_expr).map_err(projection_error_to_dynamodb)?;
+        let projected = match (item, parsed_projection.as_deref()) {
+            (Some(item), Some(paths)) => {
                 let ctx = EvalContext {
                     item: &item,
                     names: &input.expression_attribute_names,
                     values: &HashMap::new(),
                 };
-                Some(ctx.apply_projection(&paths))
+                Some(ctx.apply_projection(paths))
             }
             (Some(item), None) => Some(item),
             (None, _) => None,
@@ -1017,11 +1375,12 @@ impl RustackDynamoDB {
 
         Ok(GetItemOutput {
             item: projected,
-            consumed_capacity: None,
+            consumed_capacity,
         })
     }
 
     /// Handle `DeleteItem`.
+    #[allow(clippy::too_many_lines)]
     pub fn handle_delete_item(
         &self,
         mut input: DeleteItemInput,
@@ -1076,30 +1435,36 @@ impl RustackDynamoDB {
         validate_condition_not_empty(input.condition_expression.as_deref())?;
 
         // Validate unused expression attribute names/values.
-        {
+        // Parse and validate condition expression once.
+        let parsed_condition = {
             let mut used_names = HashSet::new();
             let mut used_values = HashSet::new();
-            if let Some(ref condition) = input.condition_expression {
+            let parsed = if let Some(ref condition) = input.condition_expression {
                 let expr = parse_condition(condition).map_err(expression_error_to_dynamodb)?;
                 collect_names_from_expr(&expr, &mut used_names);
                 collect_values_from_expr(&expr, &mut used_values);
-            }
+                Some(expr)
+            } else {
+                None
+            };
             validate_no_unused_names(&input.expression_attribute_names, &used_names)?;
             validate_no_unused_values(&input.expression_attribute_values, &used_values)?;
-        }
+            parsed
+        };
+
+        let _key_lock = self.key_locks.lock_one(&table.name, &pk);
 
         // Evaluate condition expression if present.
-        if let Some(ref condition) = input.condition_expression {
-            let existing = table.storage.get_item(&pk);
+        if let Some(ref expr) = parsed_condition {
+            let existing = self.get_visible_item(&table, &pk);
             let empty = HashMap::new();
             let item_ref = existing.as_ref().unwrap_or(&empty);
-            let expr = parse_condition(condition).map_err(expression_error_to_dynamodb)?;
             let ctx = EvalContext {
                 item: item_ref,
                 names: &input.expression_attribute_names,
                 values: &input.expression_attribute_values,
             };
-            let result = ctx.evaluate(&expr).map_err(expression_error_to_dynamodb)?;
+            let result = ctx.evaluate(expr).map_err(expression_error_to_dynamodb)?;
             if !result {
                 let mut err =
                     DynamoDBError::conditional_check_failed("The conditional request failed");
@@ -1113,11 +1478,23 @@ impl RustackDynamoDB {
         }
 
         let old = table.storage.delete_item(&pk);
+        if old.is_some() {
+            table.indexes.apply_mutation(&pk, old.as_ref(), None);
+        }
+        table.ttl_index.remove(&pk);
+
+        let consumed_capacity = single_write_capacity(
+            input.return_consumed_capacity.as_ref(),
+            &table,
+            old.as_ref(),
+            None,
+        );
 
         // Emit stream event if an item was actually deleted and stream is enabled.
         if let Some(ref old_item) = old {
             if table
                 .stream_specification
+                .read()
                 .as_ref()
                 .is_some_and(|s| s.stream_enabled)
             {
@@ -1130,6 +1507,7 @@ impl RustackDynamoDB {
                     old_image: Some(old_item.clone()),
                     new_image: None,
                     size_bytes: size,
+                    user_identity: None,
                 });
             }
         }
@@ -1142,7 +1520,7 @@ impl RustackDynamoDB {
 
         Ok(DeleteItemOutput {
             attributes,
-            consumed_capacity: None,
+            consumed_capacity,
             item_collection_metrics: None,
         })
     }
@@ -1216,8 +1594,9 @@ impl RustackDynamoDB {
         validate_numbers_in_item(&input.key)?;
         let pk = extract_primary_key(&table.key_schema, &input.key)
             .map_err(storage_error_to_dynamodb)?;
+        let _key_lock = self.key_locks.lock_one(&table.name, &pk);
 
-        let existing = table.storage.get_item(&pk);
+        let existing = self.get_visible_item(&table, &pk);
         let mut item = existing.clone().unwrap_or_else(|| input.key.clone());
 
         // Legacy API: convert Expected to ConditionExpression.
@@ -1378,9 +1757,11 @@ impl RustackDynamoDB {
         if item_not_stored {
             // Do not store the item. Return empty attributes for all ReturnValues
             // variants since there is no old item and no new item to return.
+            let consumed_capacity =
+                single_write_capacity(input.return_consumed_capacity.as_ref(), &table, None, None);
             return Ok(UpdateItemOutput {
                 attributes: HashMap::new(),
-                consumed_capacity: None,
+                consumed_capacity,
                 item_collection_metrics: None,
             });
         }
@@ -1396,14 +1777,22 @@ impl RustackDynamoDB {
         }
 
         // Store updated item.
-        let old_item = table
-            .storage
-            .put_item(item.clone())
-            .map_err(storage_error_to_dynamodb)?;
+        let old_item = table.storage.put_prepared(pk.clone(), item.clone());
+        let old_for_idx = old_item.as_ref().or(existing.as_ref());
+        table.indexes.apply_mutation(&pk, old_for_idx, Some(&item));
+        Self::sync_ttl_index(&table, &pk, Some(&item));
+
+        let consumed_capacity = single_write_capacity(
+            input.return_consumed_capacity.as_ref(),
+            &table,
+            old_for_idx,
+            Some(&item),
+        );
 
         // Emit stream event if stream is enabled for this table.
         if table
             .stream_specification
+            .read()
             .as_ref()
             .is_some_and(|s| s.stream_enabled)
         {
@@ -1420,6 +1809,7 @@ impl RustackDynamoDB {
                 old_image: old_item.clone().or_else(|| existing.clone()),
                 new_image: Some(item.clone()),
                 size_bytes: size,
+                user_identity: None,
             });
         }
 
@@ -1436,7 +1826,7 @@ impl RustackDynamoDB {
 
         Ok(UpdateItemOutput {
             attributes,
-            consumed_capacity: None,
+            consumed_capacity,
             item_collection_metrics: None,
         })
     }
@@ -1462,6 +1852,7 @@ impl RustackDynamoDB {
             input.select.as_ref(),
             input.projection_expression.is_some(),
             has_atg,
+            input.index_name.is_some(),
         )?;
 
         // Validate Limit: must be > 0 if specified.
@@ -1568,38 +1959,35 @@ impl RustackDynamoDB {
         // Reject empty filter expression (before parsing attempt).
         validate_filter_not_empty(input.filter_expression.as_deref())?;
 
-        // Resolve the effective key schema: use GSI key schema if querying an
-        // index, otherwise use the table's primary key schema.
-        let gsi_key_schema = if let Some(ref index_name) = input.index_name {
-            let gsi = table
-                .gsi_definitions
-                .iter()
-                .find(|g| g.index_name == *index_name)
-                .ok_or_else(|| {
-                    DynamoDBError::validation(format!(
-                        "The table does not have the specified index: {index_name}"
-                    ))
-                })?;
-            Some(parse_key_schema(
-                &gsi.key_schema,
-                &table.attribute_definitions,
-            )?)
+        // Resolve target secondary index (GSI or LSI) if IndexName is specified.
+        let target_index = if let Some(ref index_name) = input.index_name {
+            let idx = table.indexes.get(index_name).ok_or_else(|| {
+                DynamoDBError::validation(format!(
+                    "The table does not have the specified index: {index_name}"
+                ))
+            })?;
+            if idx.kind == SecondaryIndexKind::Global && input.consistent_read == Some(true) {
+                return Err(DynamoDBError::validation(
+                    "Consistent reads are not supported on global secondary indexes",
+                ));
+            }
+            Some(idx)
         } else {
             None
         };
-        let effective_key_schema = gsi_key_schema.as_ref().unwrap_or(&table.key_schema);
+        let effective_key_schema = target_index
+            .as_ref()
+            .map_or(&table.key_schema, |idx| &idx.key_schema);
 
-        // Validate unused expression attribute names/values.
-        {
+        // Parse and validate key condition, filter, and projection expressions once.
+        let (expr, parsed_filter, parsed_projection) = {
             let mut used_names = HashSet::new();
             let mut used_values = HashSet::new();
-            {
-                let parsed =
-                    parse_condition(key_condition).map_err(expression_error_to_dynamodb)?;
-                collect_names_from_expr(&parsed, &mut used_names);
-                collect_values_from_expr(&parsed, &mut used_values);
-            }
-            if let Some(ref filter) = input.filter_expression {
+            let key_expr = parse_condition(key_condition).map_err(expression_error_to_dynamodb)?;
+            collect_names_from_expr(&key_expr, &mut used_names);
+            collect_values_from_expr(&key_expr, &mut used_values);
+
+            let filter_expr = if let Some(ref filter) = input.filter_expression {
                 let parsed = parse_condition(filter).map_err(expression_error_to_dynamodb)?;
                 collect_names_from_expr(&parsed, &mut used_names);
                 collect_values_from_expr(&parsed, &mut used_values);
@@ -1611,17 +1999,22 @@ impl RustackDynamoDB {
                     effective_key_schema,
                     &input.expression_attribute_names,
                 )?;
-            }
-            if let Some(ref proj) = input.projection_expression {
+                Some(parsed)
+            } else {
+                None
+            };
+            let proj_paths = if let Some(ref proj) = input.projection_expression {
                 let paths = parse_projection(proj).map_err(projection_error_to_dynamodb)?;
                 collect_names_from_projection(&paths, &mut used_names);
-            }
+                Some(paths)
+            } else {
+                None
+            };
             validate_no_unresolved_names(&input.expression_attribute_names, &used_names)?;
             validate_no_unused_names(&input.expression_attribute_names, &used_names)?;
             validate_no_unused_values(&input.expression_attribute_values, &used_values)?;
-        }
-
-        let expr = parse_condition(key_condition).map_err(expression_error_to_dynamodb)?;
+            (key_expr, filter_expr, proj_paths)
+        };
 
         // Validate key condition against the effective key schema (table or GSI).
         validate_key_condition_expr(
@@ -1643,11 +2036,12 @@ impl RustackDynamoDB {
             .limit
             .map(|l| usize::try_from(l.max(0)).unwrap_or(usize::MAX));
 
-        // Branch: table query vs. GSI query.
-        let (mut items, last_evaluated_key) = if gsi_key_schema.is_some() {
-            query_gsi(
-                &table,
-                effective_key_schema,
+        // Branch: base table query vs. live secondary index (GSI/LSI) query.
+        let (mut items, last_evaluated_key, total_scanned_bytes) = if let Some(ref index) =
+            target_index
+        {
+            index.query(
+                &table.storage,
                 &partition_value,
                 sort_condition.as_ref(),
                 scan_forward,
@@ -1671,6 +2065,8 @@ impl RustackDynamoDB {
                 exclusive_start_sort.as_ref(),
             );
 
+            let scanned_bytes: u64 = items.iter().map(calculate_item_size).sum();
+
             let last_evaluated_key = last_key_sort.map(|pk| {
                 let sort_av = pk
                     .sort_key
@@ -1679,14 +2075,30 @@ impl RustackDynamoDB {
                 build_last_evaluated_key(&table.key_schema, &pk.partition_key, sort_av.as_ref())
             });
 
-            (items, last_evaluated_key)
+            (items, last_evaluated_key, scanned_bytes)
         };
+
+        let consumed_capacity = range_read_capacity(
+            input.return_consumed_capacity.as_ref(),
+            &table.name,
+            target_index
+                .as_ref()
+                .map(|idx| (idx.name.as_str(), idx.kind)),
+            total_scanned_bytes,
+            input.consistent_read.unwrap_or(false),
+        );
+
+        if self.config.ttl_mode == TtlMode::Eager {
+            if let Some(ttl_attr) = table.active_ttl_attribute() {
+                let now = chrono::Utc::now().timestamp();
+                items.retain(|item| !is_item_expired(item, &ttl_attr, now));
+            }
+        }
 
         let scanned_count = i32::try_from(items.len()).unwrap_or(i32::MAX);
 
-        // Apply filter expression if present.
-        if let Some(ref filter) = input.filter_expression {
-            let filter_expr = parse_condition(filter).map_err(expression_error_to_dynamodb)?;
+        // Apply filter expression if present (reusing parsed AST).
+        if let Some(ref filter_expr) = parsed_filter {
             items = items
                 .into_iter()
                 .map(|item| {
@@ -1696,7 +2108,7 @@ impl RustackDynamoDB {
                         values: &input.expression_attribute_values,
                     };
                     let matched = ctx
-                        .evaluate(&filter_expr)
+                        .evaluate(filter_expr)
                         .map_err(expression_error_to_dynamodb)?;
                     Ok((item, matched))
                 })
@@ -1706,18 +2118,18 @@ impl RustackDynamoDB {
                 .collect();
         }
 
-        // Apply projection expression if present.
-        if let Some(ref proj) = input.projection_expression {
-            let paths = parse_projection(proj).map_err(projection_error_to_dynamodb)?;
+        // Apply projection expression if present (reusing parsed AST).
+        if let Some(ref paths) = parsed_projection {
+            let empty_values = HashMap::new();
             items = items
                 .into_iter()
                 .map(|item| {
                     let ctx = EvalContext {
                         item: &item,
                         names: &input.expression_attribute_names,
-                        values: &HashMap::new(),
+                        values: &empty_values,
                     };
-                    ctx.apply_projection(&paths)
+                    ctx.apply_projection(paths)
                 })
                 .collect();
         }
@@ -1731,7 +2143,7 @@ impl RustackDynamoDB {
                 count,
                 scanned_count,
                 last_evaluated_key: last_evaluated_key.unwrap_or_default(),
-                consumed_capacity: None,
+                consumed_capacity,
             });
         }
 
@@ -1740,7 +2152,7 @@ impl RustackDynamoDB {
             count,
             scanned_count,
             last_evaluated_key: last_evaluated_key.unwrap_or_default(),
-            consumed_capacity: None,
+            consumed_capacity,
         })
     }
 
@@ -1759,6 +2171,7 @@ impl RustackDynamoDB {
             input.select.as_ref(),
             input.projection_expression.is_some(),
             has_atg,
+            input.index_name.is_some(),
         )?;
 
         // Reject both ProjectionExpression and AttributesToGet.
@@ -1801,27 +2214,51 @@ impl RustackDynamoDB {
         // Reject empty filter expression (before parsing attempt).
         validate_filter_not_empty(input.filter_expression.as_deref())?;
 
-        // Validate unused expression attribute names/values.
-        {
+        // Parse and validate filter & projection expressions once.
+        let (parsed_filter, parsed_projection) = {
             let mut used_names = HashSet::new();
             let mut used_values = HashSet::new();
-            if let Some(ref filter) = input.filter_expression {
+            let filter_expr = if let Some(ref filter) = input.filter_expression {
                 let parsed = parse_condition(filter).map_err(expression_error_to_dynamodb)?;
                 collect_names_from_expr(&parsed, &mut used_names);
                 collect_values_from_expr(&parsed, &mut used_values);
-            }
-            if let Some(ref proj) = input.projection_expression {
+                Some(parsed)
+            } else {
+                None
+            };
+            let proj_paths = if let Some(ref proj) = input.projection_expression {
                 let paths = parse_projection(proj).map_err(projection_error_to_dynamodb)?;
                 collect_names_from_projection(&paths, &mut used_names);
-            }
+                Some(paths)
+            } else {
+                None
+            };
             validate_no_unused_names(&input.expression_attribute_names, &used_names)?;
             validate_no_unused_values(&input.expression_attribute_values, &used_values)?;
-        }
+            (filter_expr, proj_paths)
+        };
+
+        // Resolve secondary index if Scan specifies IndexName.
+        let target_index = if let Some(ref index_name) = input.index_name {
+            let idx = table.indexes.get(index_name).ok_or_else(|| {
+                DynamoDBError::validation(format!(
+                    "The table does not have the specified index: {index_name}"
+                ))
+            })?;
+            if idx.kind == SecondaryIndexKind::Global && input.consistent_read == Some(true) {
+                return Err(DynamoDBError::validation(
+                    "Consistent reads are not supported on global secondary indexes",
+                ));
+            }
+            Some(idx)
+        } else {
+            None
+        };
 
         let limit = input
             .limit
             .map(|l| usize::try_from(l.max(0)).unwrap_or(usize::MAX));
-        let exclusive_start = if input.exclusive_start_key.is_empty() {
+        let exclusive_start = if input.exclusive_start_key.is_empty() || target_index.is_some() {
             None
         } else {
             Some(
@@ -1833,16 +2270,52 @@ impl RustackDynamoDB {
         // Validate and extract parallel scan parameters.
         let (segment, total_segments) = validate_parallel_scan(&input, exclusive_start.as_ref())?;
 
-        let (mut items, last_key) =
-            table
-                .storage
-                .scan(limit, exclusive_start.as_ref(), segment, total_segments);
+        let (mut items, last_evaluated_key, total_scanned_bytes) =
+            if let Some(ref index) = target_index {
+                index.scan(
+                    &table.storage,
+                    limit,
+                    &input.exclusive_start_key,
+                    segment,
+                    total_segments,
+                )
+            } else {
+                let (items, last_key) =
+                    table
+                        .storage
+                        .scan(limit, exclusive_start.as_ref(), segment, total_segments);
+                let scanned_bytes: u64 = items.iter().map(calculate_item_size).sum();
+                let lek = last_key.map(|pk| {
+                    let sort_av = pk
+                        .sort_key
+                        .as_ref()
+                        .and_then(SortableAttributeValue::to_attribute_value);
+                    build_last_evaluated_key(&table.key_schema, &pk.partition_key, sort_av.as_ref())
+                });
+                (items, lek, scanned_bytes)
+            };
+
+        let consumed_capacity = range_read_capacity(
+            input.return_consumed_capacity.as_ref(),
+            &table.name,
+            target_index
+                .as_ref()
+                .map(|idx| (idx.name.as_str(), idx.kind)),
+            total_scanned_bytes,
+            input.consistent_read.unwrap_or(false),
+        );
+
+        if self.config.ttl_mode == TtlMode::Eager {
+            if let Some(ttl_attr) = table.active_ttl_attribute() {
+                let now = chrono::Utc::now().timestamp();
+                items.retain(|item| !is_item_expired(item, &ttl_attr, now));
+            }
+        }
 
         let scanned_count = i32::try_from(items.len()).unwrap_or(i32::MAX);
 
-        // Apply filter expression if present.
-        if let Some(ref filter) = input.filter_expression {
-            let filter_expr = parse_condition(filter).map_err(expression_error_to_dynamodb)?;
+        // Apply filter expression if present (reusing parsed AST).
+        if let Some(ref filter_expr) = parsed_filter {
             items = items
                 .into_iter()
                 .map(|item| {
@@ -1852,7 +2325,7 @@ impl RustackDynamoDB {
                         values: &input.expression_attribute_values,
                     };
                     let matched = ctx
-                        .evaluate(&filter_expr)
+                        .evaluate(filter_expr)
                         .map_err(expression_error_to_dynamodb)?;
                     Ok((item, matched))
                 })
@@ -1862,31 +2335,23 @@ impl RustackDynamoDB {
                 .collect();
         }
 
-        // Apply projection expression if present.
-        if let Some(ref proj) = input.projection_expression {
-            let paths = parse_projection(proj).map_err(projection_error_to_dynamodb)?;
+        // Apply projection expression if present (reusing parsed AST).
+        if let Some(ref paths) = parsed_projection {
+            let empty_values = HashMap::new();
             items = items
                 .into_iter()
                 .map(|item| {
                     let ctx = EvalContext {
                         item: &item,
                         names: &input.expression_attribute_names,
-                        values: &HashMap::new(),
+                        values: &empty_values,
                     };
-                    ctx.apply_projection(&paths)
+                    ctx.apply_projection(paths)
                 })
                 .collect();
         }
 
         let count = i32::try_from(items.len()).unwrap_or(i32::MAX);
-
-        let last_evaluated_key = last_key.map(|pk| {
-            let sort_av = pk
-                .sort_key
-                .as_ref()
-                .and_then(SortableAttributeValue::to_attribute_value);
-            build_last_evaluated_key(&table.key_schema, &pk.partition_key, sort_av.as_ref())
-        });
 
         // If Select=COUNT, return only the count (no items).
         if input.select == Some(Select::Count) {
@@ -1895,7 +2360,7 @@ impl RustackDynamoDB {
                 count,
                 scanned_count,
                 last_evaluated_key: last_evaluated_key.unwrap_or_default(),
-                consumed_capacity: None,
+                consumed_capacity,
             });
         }
 
@@ -1904,7 +2369,7 @@ impl RustackDynamoDB {
             count,
             scanned_count,
             last_evaluated_key: last_evaluated_key.unwrap_or_default(),
-            consumed_capacity: None,
+            consumed_capacity,
         })
     }
 }
@@ -1930,9 +2395,22 @@ impl RustackDynamoDB {
         }
 
         let mut responses: HashMap<String, Vec<HashMap<String, AttributeValue>>> = HashMap::new();
+        let mut unprocessed_keys: HashMap<String, KeysAndAttributes> = HashMap::new();
+        let mut capacity = BatchCapacityAccumulator::new(input.return_consumed_capacity.as_ref());
+
+        let unprocessed_target = if self.faults.has_active_rules() {
+            let table_names: Vec<&str> = input.request_items.keys().map(String::as_str).collect();
+            self.faults
+                .evaluate_partial_batch("BatchGetItem", &table_names)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut remaining_to_process = total_keys.saturating_sub(unprocessed_target);
 
         for (table_name, keys_and_attrs) in &input.request_items {
             let table = self.state.require_table(table_name)?;
+            let consistent = keys_and_attrs.consistent_read.unwrap_or(false);
 
             // Detect duplicate keys within this table.
             detect_duplicate_keys(&table.key_schema, keys_and_attrs.keys.iter())?;
@@ -1947,42 +2425,75 @@ impl RustackDynamoDB {
                 None
             };
 
-            // Validate unused expression attribute names if projection is set.
-            if let Some(ref proj) = effective_projection {
+            // Parse projection once per table and validate expression names.
+            let parsed_projection = if let Some(ref proj) = effective_projection {
+                let paths = parse_projection(proj).map_err(projection_error_to_dynamodb)?;
                 if let Some(ref ean) = keys_and_attrs.expression_attribute_names {
                     if !ean.is_empty() {
-                        let paths = parse_projection(proj).map_err(projection_error_to_dynamodb)?;
                         let mut used_names = HashSet::new();
                         collect_names_from_projection(&paths, &mut used_names);
                         validate_no_unused_names(ean, &used_names)?;
                     }
                 }
-            }
+                Some(paths)
+            } else {
+                None
+            };
 
-            let mut table_items = Vec::new();
+            let empty_names = HashMap::new();
+            let names_ref = keys_and_attrs
+                .expression_attribute_names
+                .as_ref()
+                .unwrap_or(&empty_names);
+            let empty_values = HashMap::new();
+            let process_count = remaining_to_process.min(keys_and_attrs.keys.len());
+            remaining_to_process -= process_count;
+            let mut table_items = Vec::with_capacity(process_count);
 
-            for key in &keys_and_attrs.keys {
+            for key in &keys_and_attrs.keys[..process_count] {
                 let pk = extract_primary_key(&table.key_schema, key)
                     .map_err(storage_error_to_dynamodb)?;
-                if let Some(item) = table.storage.get_item(&pk) {
+                if let Some(item) = self.get_visible_item(&table, &pk) {
+                    capacity.add_read(
+                        table_name,
+                        read_units(calculate_item_size(&item), consistent),
+                    );
                     // Apply projection if specified.
-                    let item = if let Some(ref proj) = effective_projection {
-                        let paths = parse_projection(proj).map_err(projection_error_to_dynamodb)?;
-                        let names = keys_and_attrs
-                            .expression_attribute_names
-                            .clone()
-                            .unwrap_or_default();
+                    let item = if let Some(ref paths) = parsed_projection {
                         let ctx = EvalContext {
                             item: &item,
-                            names: &names,
-                            values: &HashMap::new(),
+                            names: names_ref,
+                            values: &empty_values,
                         };
-                        ctx.apply_projection(&paths)
+                        ctx.apply_projection(paths)
                     } else {
                         item
                     };
                     table_items.push(item);
+                } else {
+                    capacity.add_read(table_name, read_units(0, consistent));
                 }
+            }
+
+            if process_count < keys_and_attrs.keys.len() {
+                // Validate unprocessed keys too so invalid requests never hide behind fault
+                // injection.
+                for key in &keys_and_attrs.keys[process_count..] {
+                    extract_primary_key(&table.key_schema, key)
+                        .map_err(storage_error_to_dynamodb)?;
+                }
+                unprocessed_keys.insert(
+                    table_name.clone(),
+                    KeysAndAttributes {
+                        attributes_to_get: keys_and_attrs.attributes_to_get.clone(),
+                        consistent_read: keys_and_attrs.consistent_read,
+                        expression_attribute_names: keys_and_attrs
+                            .expression_attribute_names
+                            .clone(),
+                        keys: keys_and_attrs.keys[process_count..].to_vec(),
+                        projection_expression: keys_and_attrs.projection_expression.clone(),
+                    },
+                );
             }
 
             // Always include the table in responses (even if empty).
@@ -1991,29 +2502,18 @@ impl RustackDynamoDB {
 
         Ok(BatchGetItemOutput {
             responses,
-            unprocessed_keys: HashMap::new(),
-            consumed_capacity: Vec::new(),
+            unprocessed_keys,
+            consumed_capacity: capacity.finish(),
         })
     }
 
-    /// Handle `BatchWriteItem`.
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn handle_batch_write_item(
+    /// Validate all write requests in a `BatchWriteItem` call before acquiring
+    /// locks or mutating any table (atomic validation failure).
+    fn validate_batch_write_requests(
         &self,
-        input: BatchWriteItemInput,
-    ) -> Result<BatchWriteItemOutput, DynamoDBError> {
-        let _operation = self.begin_operation()?;
-        // Enforce 25-item limit across all tables.
-        let total_writes: usize = input.request_items.values().map(Vec::len).sum();
-        if total_writes > 25 {
-            return Err(DynamoDBError::validation(format!(
-                "Too many items in the BatchWriteItem request; the request length {total_writes} \
-                 exceeds the limit of 25"
-            )));
-        }
-
-        // Validation pass: validate all items before writing any (atomic failure).
-        for (table_name, write_requests) in &input.request_items {
+        request_items: &HashMap<String, Vec<WriteRequest>>,
+    ) -> Result<(), DynamoDBError> {
+        for (table_name, write_requests) in request_items {
             let table = self.state.require_table(table_name)?;
 
             // Detect duplicate keys within this table's write requests.
@@ -2045,7 +2545,6 @@ impl RustackDynamoDB {
                              {MAX_ITEM_SIZE_BYTES} bytes"
                         )));
                     }
-                    // Validate key schema compliance (catches wrong key types).
                     extract_primary_key(&table.key_schema, &put.item)
                         .map_err(storage_error_to_dynamodb)?;
                 } else if let Some(ref del) = wr.delete_request {
@@ -2057,11 +2556,65 @@ impl RustackDynamoDB {
                 }
             }
         }
+        Ok(())
+    }
 
-        let mut prepared = Vec::with_capacity(total_writes);
+    /// Handle `BatchWriteItem`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn handle_batch_write_item(
+        &self,
+        input: BatchWriteItemInput,
+    ) -> Result<BatchWriteItemOutput, DynamoDBError> {
+        let _operation = self.begin_operation()?;
+        // Enforce 25-item limit across all tables.
+        let total_writes: usize = input.request_items.values().map(Vec::len).sum();
+        if total_writes > 25 {
+            return Err(DynamoDBError::validation(format!(
+                "Too many items in the BatchWriteItem request; the request length {total_writes} \
+                 exceeds the limit of 25"
+            )));
+        }
+
+        self.validate_batch_write_requests(&input.request_items)?;
+
+        let mut lock_keys: Vec<(String, PrimaryKey)> = Vec::with_capacity(total_writes);
         for (table_name, write_requests) in &input.request_items {
             let table = self.state.require_table(table_name)?;
             for request in write_requests {
+                let item = if let Some(put) = &request.put_request {
+                    &put.item
+                } else if let Some(delete) = &request.delete_request {
+                    &delete.key
+                } else {
+                    return Err(DynamoDBError::validation("Batch write action is missing"));
+                };
+                let key = extract_primary_key(&table.key_schema, item)
+                    .map_err(storage_error_to_dynamodb)?;
+                lock_keys.push((table_name.clone(), key));
+            }
+        }
+        let _stripe_guards = self
+            .key_locks
+            .lock_many(lock_keys.iter().map(|(t, k)| (t.as_str(), k)));
+
+        let unprocessed_target = if self.faults.has_active_rules() {
+            let table_names: Vec<&str> = input.request_items.keys().map(String::as_str).collect();
+            self.faults
+                .evaluate_partial_batch("BatchWriteItem", &table_names)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut remaining_to_process = total_writes.saturating_sub(unprocessed_target);
+        let mut unprocessed_items: HashMap<String, Vec<WriteRequest>> = HashMap::new();
+
+        let mut capacity = BatchCapacityAccumulator::new(input.return_consumed_capacity.as_ref());
+        let mut prepared = Vec::with_capacity(remaining_to_process);
+        for (table_name, write_requests) in &input.request_items {
+            let table = self.state.require_table(table_name)?;
+            let process_count = remaining_to_process.min(write_requests.len());
+            remaining_to_process -= process_count;
+            for request in &write_requests[..process_count] {
                 let (item, new_image) = if let Some(put) = &request.put_request {
                     (&put.item, Some(put.item.clone()))
                 } else if let Some(delete) = &request.delete_request {
@@ -2072,6 +2625,7 @@ impl RustackDynamoDB {
                 let key = extract_primary_key(&table.key_schema, item)
                     .map_err(storage_error_to_dynamodb)?;
                 let old_image = table.storage.get_item(&key);
+                capacity.add_write(&table, old_image.as_ref(), new_image.as_ref(), 1.0);
                 prepared.push(PreparedChange {
                     table: Arc::clone(&table),
                     key,
@@ -2080,13 +2634,17 @@ impl RustackDynamoDB {
                     mutate: true,
                 });
             }
+            if process_count < write_requests.len() {
+                unprocessed_items
+                    .insert(table_name.clone(), write_requests[process_count..].to_vec());
+            }
         }
         self.commit_prepared(prepared);
 
         Ok(BatchWriteItemOutput {
-            unprocessed_items: HashMap::new(),
+            unprocessed_items,
             item_collection_metrics: HashMap::new(),
-            consumed_capacity: Vec::new(),
+            consumed_capacity: capacity.finish(),
         })
     }
 }
@@ -2224,6 +2782,14 @@ impl RustackDynamoDB {
 
         let spec = input.time_to_live_specification;
         *table.ttl.write() = Some(spec.clone());
+        table.ttl_index.clear();
+        if spec.enabled {
+            table.storage.for_each_item(|pk, item| {
+                if let Some(exp) = parse_ttl_epoch(item, &spec.attribute_name) {
+                    table.ttl_index.upsert(pk, Some(exp));
+                }
+            });
+        }
 
         Ok(UpdateTimeToLiveOutput {
             time_to_live_specification: Some(spec),
@@ -2469,6 +3035,7 @@ impl PreparedChange {
             || !self
                 .table
                 .stream_specification
+                .read()
                 .as_ref()
                 .is_some_and(|spec| spec.stream_enabled)
         {
@@ -2489,6 +3056,7 @@ impl PreparedChange {
             size_bytes: calculate_item_size(image),
             old_image: self.old_image,
             new_image: self.new_image,
+            user_identity: None,
         });
     }
 }
@@ -2515,8 +3083,8 @@ impl RustackDynamoDB {
             )));
         }
 
-        let mut responses = Vec::with_capacity(input.transact_items.len());
-
+        let mut lock_keys: Vec<(String, PrimaryKey)> =
+            Vec::with_capacity(input.transact_items.len());
         for transact_item in &input.transact_items {
             let get = &transact_item.get;
             validate_table_name(&get.table_name)?;
@@ -2526,8 +3094,21 @@ impl RustackDynamoDB {
             validate_key_not_empty(&table.key_schema, &get.key)?;
             let pk = extract_primary_key(&table.key_schema, &get.key)
                 .map_err(storage_error_to_dynamodb)?;
+            lock_keys.push((get.table_name.clone(), pk));
+        }
+        let _stripe_guards = self
+            .key_locks
+            .lock_many(lock_keys.iter().map(|(t, k)| (t.as_str(), k)));
 
-            let item = table.storage.get_item(&pk);
+        let mut capacity = BatchCapacityAccumulator::new(input.return_consumed_capacity.as_ref());
+        let mut responses = Vec::with_capacity(input.transact_items.len());
+
+        for (transact_item, (_, pk)) in input.transact_items.iter().zip(lock_keys.iter()) {
+            let get = &transact_item.get;
+            let table = self.state.require_table(&get.table_name)?;
+            let item = self.get_visible_item(&table, pk);
+            let item_bytes = item.as_ref().map_or(0, calculate_item_size);
+            capacity.add_read(&table.name, transact_read_units(item_bytes));
 
             // Apply projection if specified.
             let result_item = match (item, &get.projection_expression) {
@@ -2558,7 +3139,7 @@ impl RustackDynamoDB {
         }
 
         Ok(TransactGetItemsOutput {
-            consumed_capacity: Vec::new(),
+            consumed_capacity: capacity.finish(),
             responses: Some(responses),
         })
     }
@@ -2570,6 +3151,10 @@ impl RustackDynamoDB {
         input: TransactWriteItemsInput,
     ) -> Result<TransactWriteItemsOutput, DynamoDBError> {
         let _operation = self.begin_operation()?;
+        let _token_guard = input
+            .client_request_token
+            .as_ref()
+            .map(|_| self.token_lock.lock());
         let fingerprint = self.admit_transaction_token(&input)?;
         if let Some(token) = input.client_request_token.as_ref() {
             if let Some(completed) = self.tokens.get(token) {
@@ -2643,6 +3228,12 @@ impl RustackDynamoDB {
             }
         }
 
+        // Acquire deduplicated key stripe locks in strict ascending order so
+        // concurrent multi-key transactions are serializable and deadlock-free.
+        let _stripe_guards = self
+            .key_locks
+            .lock_many(seen_keys.iter().map(|(t, k)| (t.as_str(), k)));
+
         // Phase 2: Evaluate all condition expressions.
         let mut cancellation_reasons: Vec<CancellationReason> = vec![
             CancellationReason {
@@ -2670,6 +3261,7 @@ impl RustackDynamoDB {
         }
 
         // Prepare computes every final value without touching visible storage.
+        let mut capacity = BatchCapacityAccumulator::new(input.return_consumed_capacity.as_ref());
         let mut prepared = Vec::with_capacity(input.transact_items.len());
         let mut total_size = 0u64;
         for item in &input.transact_items {
@@ -2678,12 +3270,23 @@ impl RustackDynamoDB {
             if total_size > 4 * 1024 * 1024 {
                 return Err(DynamoDBError::validation("Transaction exceeds 4 MiB"));
             }
+            if change.mutate {
+                capacity.add_write(
+                    &change.table,
+                    change.old_image.as_ref(),
+                    change.new_image.as_ref(),
+                    2.0,
+                );
+            } else {
+                // ConditionCheck charges 2x WCU on the base table for the checked item.
+                capacity.add_write(&change.table, change.old_image.as_ref(), None, 2.0);
+            }
             prepared.push(change);
         }
 
         self.commit_prepared(prepared);
         let output = TransactWriteItemsOutput {
-            consumed_capacity: Vec::new(),
+            consumed_capacity: capacity.finish(),
             item_collection_metrics: HashMap::new(),
         };
         if let (Some(token), Some(fingerprint)) = (input.client_request_token, fingerprint) {
@@ -2710,8 +3313,22 @@ impl RustackDynamoDB {
                     .table
                     .storage
                     .put_prepared(change.key.clone(), item.clone());
+                change.table.indexes.apply_mutation(
+                    &change.key,
+                    change.old_image.as_ref(),
+                    Some(item),
+                );
+                Self::sync_ttl_index(&change.table, &change.key, Some(item));
             } else {
                 change.table.storage.delete_item(&change.key);
+                if change.old_image.is_some() {
+                    change.table.indexes.apply_mutation(
+                        &change.key,
+                        change.old_image.as_ref(),
+                        None,
+                    );
+                }
+                change.table.ttl_index.remove(&change.key);
             }
         }
         for change in prepared {
@@ -2920,7 +3537,7 @@ impl RustackDynamoDB {
             })?;
         let key_map: HashMap<String, AttributeValue> =
             extract_key_attributes(&put.item, &table.key_schema_elements);
-        let existing = table.storage.get_item(&pk);
+        let existing = self.get_visible_item(&table, &pk);
         let empty = HashMap::new();
         let item_ref = existing.as_ref().unwrap_or(&empty);
         let empty_names = HashMap::new();
@@ -2992,7 +3609,7 @@ impl RustackDynamoDB {
             message: Some(e.to_string()),
             item: None,
         })?;
-        let existing = table.storage.get_item(&pk);
+        let existing = self.get_visible_item(&table, &pk);
         let empty = HashMap::new();
         let item_ref = existing.as_ref().unwrap_or(&empty);
         let empty_names = HashMap::new();
@@ -4279,7 +4896,7 @@ fn validate_no_spurious_attribute_definitions(
 }
 
 /// Parse key schema elements and attribute definitions into a `KeySchema`.
-fn parse_key_schema(
+pub(crate) fn parse_key_schema(
     elements: &[rustack_dynamodb_model::types::KeySchemaElement],
     definitions: &[AttributeDefinition],
 ) -> Result<KeySchema, DynamoDBError> {
@@ -4839,236 +5456,6 @@ fn build_last_evaluated_key(
     key
 }
 
-/// Maximum response size for a single Query/Scan response (1 MB).
-const MAX_RESPONSE_BYTES: u64 = 1_048_576;
-
-/// Result type for GSI query operations.
-type GsiQueryResult = (
-    Vec<HashMap<String, AttributeValue>>,
-    Option<HashMap<String, AttributeValue>>,
-);
-
-/// Execute a query against a Global Secondary Index.
-///
-/// Because GSI items are not stored in a separate index structure, this
-/// function scans all items in the table's primary storage, filters by the
-/// GSI partition key, applies the sort condition on the GSI sort key, sorts
-/// the results, and applies pagination/limit.
-///
-/// Returns `(items, last_evaluated_key)` where `last_evaluated_key` contains
-/// both the GSI keys and the table's primary keys (matching DynamoDB
-/// behaviour for GSI query responses).
-fn query_gsi(
-    table: &DynamoDBTable,
-    gsi_key_schema: &KeySchema,
-    partition_value: &AttributeValue,
-    sort_condition: Option<&SortKeyCondition>,
-    scan_forward: bool,
-    limit: Option<usize>,
-    exclusive_start_key: &HashMap<String, AttributeValue>,
-) -> GsiQueryResult {
-    let gsi_pk_name = &gsi_key_schema.partition_key.name;
-
-    // Scan all items, filter by GSI partition key, apply sort condition, and sort.
-    let mut matching = gsi_filter_and_sort(
-        table,
-        gsi_key_schema,
-        gsi_pk_name,
-        partition_value,
-        sort_condition,
-        scan_forward,
-    );
-
-    // Apply exclusive_start_key pagination.
-    if !exclusive_start_key.is_empty() {
-        gsi_apply_pagination(
-            &mut matching,
-            exclusive_start_key,
-            gsi_pk_name,
-            gsi_key_schema,
-            &table.key_schema,
-        );
-    }
-
-    // Apply limit and 1 MB size cap.
-    let (selected, has_more) = gsi_apply_limit(matching, limit);
-
-    // Build last_evaluated_key containing both GSI keys and table primary keys.
-    let last_evaluated_key = if has_more {
-        selected
-            .last()
-            .map(|last_item| gsi_build_last_key(last_item, gsi_key_schema, &table.key_schema))
-    } else {
-        None
-    };
-
-    (selected, last_evaluated_key)
-}
-
-/// Scan, filter by GSI partition key, apply sort condition, and sort items.
-fn gsi_filter_and_sort(
-    table: &DynamoDBTable,
-    gsi_key_schema: &KeySchema,
-    gsi_pk_name: &str,
-    partition_value: &AttributeValue,
-    sort_condition: Option<&SortKeyCondition>,
-    scan_forward: bool,
-) -> Vec<HashMap<String, AttributeValue>> {
-    let (all_items, _) = table.storage.scan(None, None, None, None);
-
-    let mut matching: Vec<HashMap<String, AttributeValue>> = all_items
-        .into_iter()
-        .filter(|item| item.get(gsi_pk_name).is_some_and(|v| v == partition_value))
-        .collect();
-
-    // Apply GSI sort key condition if present.
-    if let Some(sk_def) = &gsi_key_schema.sort_key {
-        if let Some(condition) = sort_condition {
-            matching.retain(|item| {
-                item.get(&sk_def.name)
-                    .and_then(|v| {
-                        SortableAttributeValue::from_attribute_value(&sk_def.name, v).ok()
-                    })
-                    .is_some_and(|sv| condition.matches(&sv))
-            });
-        }
-        // Sort by the GSI sort key.
-        matching.sort_by(|a, b| {
-            let a_sk = a
-                .get(&sk_def.name)
-                .and_then(|v| SortableAttributeValue::from_attribute_value(&sk_def.name, v).ok());
-            let b_sk = b
-                .get(&sk_def.name)
-                .and_then(|v| SortableAttributeValue::from_attribute_value(&sk_def.name, v).ok());
-            match (a_sk, b_sk) {
-                (Some(av), Some(bv)) => av.cmp(&bv),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            }
-        });
-    }
-
-    if !scan_forward {
-        matching.reverse();
-    }
-
-    matching
-}
-
-/// Apply exclusive_start_key pagination to GSI query results.
-///
-/// Removes all items up to and including the item that matches the start key.
-fn gsi_apply_pagination(
-    items: &mut Vec<HashMap<String, AttributeValue>>,
-    start_key: &HashMap<String, AttributeValue>,
-    gsi_pk_name: &str,
-    gsi_key_schema: &KeySchema,
-    table_key_schema: &KeySchema,
-) {
-    // An item matches the start key when every key component present in
-    // `start_key` has an equal value in the item.
-    let matches_start = |item: &HashMap<String, AttributeValue>| -> bool {
-        start_key.iter().all(|(key_name, expected)| {
-            // For sort key attributes, compare via SortableAttributeValue to
-            // get correct DynamoDB ordering semantics.
-            let is_sort_attr = gsi_key_schema
-                .sort_key
-                .as_ref()
-                .is_some_and(|sk| sk.name == *key_name)
-                || table_key_schema
-                    .sort_key
-                    .as_ref()
-                    .is_some_and(|sk| sk.name == *key_name);
-
-            if is_sort_attr {
-                item.get(key_name).is_some_and(|v| v == expected)
-            } else {
-                // Partition key: direct equality.
-                item.get(key_name).is_some_and(|v| v == expected)
-            }
-        })
-    };
-
-    // Find the position of the start key item, then keep only items after it.
-    let skip_pos = items.iter().position(|item| {
-        // Must match GSI PK at minimum.
-        item.get(gsi_pk_name).is_some_and(|v| {
-            start_key
-                .get(gsi_pk_name)
-                .is_some_and(|expected| v == expected)
-        }) && matches_start(item)
-    });
-
-    if let Some(pos) = skip_pos {
-        // Remove everything up to and including the matched item.
-        items.drain(..=pos);
-    } else {
-        // Start key not found -- this shouldn't normally happen, but if it
-        // does, return no items (consistent with DynamoDB).
-        items.clear();
-    }
-}
-
-/// Apply count limit and 1 MB size cap, returning `(selected_items, has_more)`.
-fn gsi_apply_limit(
-    items: Vec<HashMap<String, AttributeValue>>,
-    limit: Option<usize>,
-) -> (Vec<HashMap<String, AttributeValue>>, bool) {
-    let effective_limit = limit.unwrap_or(usize::MAX);
-    let mut selected: Vec<HashMap<String, AttributeValue>> = Vec::new();
-    let mut cumulative_size: u64 = 0;
-
-    for item in items {
-        if selected.len() >= effective_limit {
-            return (selected, true);
-        }
-        let item_size = calculate_item_size(&item);
-        if !selected.is_empty() && cumulative_size + item_size > MAX_RESPONSE_BYTES {
-            return (selected, true);
-        }
-        cumulative_size += item_size;
-        selected.push(item);
-    }
-
-    (selected, false)
-}
-
-/// Build the `last_evaluated_key` for a GSI query response.
-///
-/// DynamoDB includes both the GSI keys and the table's primary keys in the
-/// last evaluated key for GSI query responses.
-fn gsi_build_last_key(
-    last_item: &HashMap<String, AttributeValue>,
-    gsi_key_schema: &KeySchema,
-    table_key_schema: &KeySchema,
-) -> HashMap<String, AttributeValue> {
-    let mut key = HashMap::new();
-
-    // Include GSI partition key.
-    if let Some(v) = last_item.get(&gsi_key_schema.partition_key.name) {
-        key.insert(gsi_key_schema.partition_key.name.clone(), v.clone());
-    }
-    // Include GSI sort key.
-    if let Some(sk_def) = &gsi_key_schema.sort_key {
-        if let Some(v) = last_item.get(&sk_def.name) {
-            key.insert(sk_def.name.clone(), v.clone());
-        }
-    }
-    // Include table primary partition key.
-    if let Some(v) = last_item.get(&table_key_schema.partition_key.name) {
-        key.insert(table_key_schema.partition_key.name.clone(), v.clone());
-    }
-    // Include table primary sort key.
-    if let Some(sk_def) = &table_key_schema.sort_key {
-        if let Some(v) = last_item.get(&sk_def.name) {
-            key.insert(sk_def.name.clone(), v.clone());
-        }
-    }
-
-    key
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -5442,6 +5829,679 @@ mod tests {
     }
 
     #[test]
+    fn test_should_reclaim_empty_partitions_on_delete() {
+        let provider = setup_provider_with_table();
+        for i in 0..50 {
+            provider
+                .handle_put_item(PutItemInput {
+                    table_name: "TestTable".to_owned(),
+                    item: HashMap::from([("pk".to_owned(), AttributeValue::S(format!("k{i}")))]),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(provider.stats().total_partitions, 50);
+
+        for i in 0..50 {
+            provider
+                .handle_delete_item(DeleteItemInput {
+                    table_name: "TestTable".to_owned(),
+                    key: HashMap::from([("pk".to_owned(), AttributeValue::S(format!("k{i}")))]),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let stats = provider.stats();
+        assert_eq!(stats.total_items, 0);
+        assert_eq!(stats.total_partitions, 0);
+    }
+
+    #[derive(Debug, Default)]
+    struct CaptureEmitter(std::sync::Mutex<Vec<ChangeEvent>>);
+    impl StreamEmitter for CaptureEmitter {
+        fn emit(&self, event: ChangeEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[derive(Debug)]
+    struct StubLifecycle;
+    impl StreamLifecycle for StubLifecycle {
+        fn on_stream_enabled(
+            &self,
+            table_name: &str,
+            _table_arn: &str,
+            _key_schema: Vec<rustack_dynamodb_model::types::KeySchemaElement>,
+            _stream_view_type: rustack_dynamodb_model::types::StreamViewType,
+        ) -> String {
+            format!("arn:aws:dynamodb:us-east-1:000000000000:table/{table_name}/stream/test")
+        }
+        fn on_stream_disabled(&self, _table_name: &str) {}
+        fn on_table_deleted(&self, _table_name: &str) {}
+        fn get_stream_arn(&self, table_name: &str) -> Option<String> {
+            Some(format!(
+                "arn:aws:dynamodb:us-east-1:000000000000:table/{table_name}/stream/test"
+            ))
+        }
+        fn get_stream_label(&self, _table_name: &str) -> Option<String> {
+            Some("test".to_owned())
+        }
+    }
+
+    fn create_pk_table(provider: &RustackDynamoDB, name: &str) {
+        provider
+            .handle_create_table(CreateTableInput {
+                table_name: name.to_owned(),
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "pk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                key_schema: vec![rustack_dynamodb_model::types::KeySchemaElement {
+                    attribute_name: "pk".to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_should_reap_expired_ttl_items_and_emit_service_identity() {
+        let emitter = Arc::new(CaptureEmitter::default());
+        let mut provider = RustackDynamoDB::new(DynamoDBConfig::default());
+        provider.set_emitter(Arc::clone(&emitter) as Arc<dyn StreamEmitter>);
+        provider.set_lifecycle(Arc::new(StubLifecycle));
+        create_pk_table(&provider, "TtlTable");
+
+        // Enable Streams dynamically via UpdateTable.
+        let upd = provider
+            .handle_update_table(UpdateTableInput {
+                table_name: "TtlTable".to_owned(),
+                stream_specification: Some(rustack_dynamodb_model::types::StreamSpecification {
+                    stream_enabled: true,
+                    stream_view_type: Some(
+                        rustack_dynamodb_model::types::StreamViewType::NewAndOldImages,
+                    ),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            upd.table_description
+                .as_ref()
+                .and_then(|d| d.latest_stream_arn.as_deref())
+                .is_some_and(|arn| arn.contains("TtlTable/stream/test"))
+        );
+
+        // Insert one already-expired item (ttl = 1) and one far-future item BEFORE enabling TTL.
+        provider
+            .handle_put_item(PutItemInput {
+                table_name: "TtlTable".to_owned(),
+                item: HashMap::from([
+                    ("pk".to_owned(), AttributeValue::S("expired".to_owned())),
+                    ("ttl".to_owned(), AttributeValue::N("1".to_owned())),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        provider
+            .handle_put_item(PutItemInput {
+                table_name: "TtlTable".to_owned(),
+                item: HashMap::from([
+                    ("pk".to_owned(), AttributeValue::S("alive".to_owned())),
+                    ("ttl".to_owned(), AttributeValue::N("9999999999".to_owned())),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Enable TTL -> should backfill existing items into TTL index.
+        provider
+            .handle_update_time_to_live(UpdateTimeToLiveInput {
+                table_name: "TtlTable".to_owned(),
+                time_to_live_specification:
+                    rustack_dynamodb_model::types::TimeToLiveSpecification {
+                        attribute_name: "ttl".to_owned(),
+                        enabled: true,
+                    },
+            })
+            .unwrap();
+
+        // In default AwsDelayed mode, expired item is still visible before reaping.
+        let before = provider
+            .handle_get_item(GetItemInput {
+                table_name: "TtlTable".to_owned(),
+                key: HashMap::from([("pk".to_owned(), AttributeValue::S("expired".to_owned()))]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(before.item.is_some());
+
+        // Trigger reaper sweep -> physically deletes expired item, reclaims empty partition,
+        // and emits REMOVE with dynamodb.amazonaws.com userIdentity.
+        let reaped = provider.reap_expired_ttl_items(100);
+        assert_eq!(reaped, 1);
+
+        let after = provider
+            .handle_get_item(GetItemInput {
+                table_name: "TtlTable".to_owned(),
+                key: HashMap::from([("pk".to_owned(), AttributeValue::S("expired".to_owned()))]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after.item.is_none());
+
+        let alive = provider
+            .handle_get_item(GetItemInput {
+                table_name: "TtlTable".to_owned(),
+                key: HashMap::from([("pk".to_owned(), AttributeValue::S("alive".to_owned()))]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(alive.item.is_some());
+
+        let stats = provider.stats();
+        assert_eq!(stats.total_items, 1);
+        assert_eq!(stats.total_partitions, 1);
+
+        let events = emitter.0.lock().unwrap();
+        let remove = events
+            .iter()
+            .find(|e| e.event_name == ChangeEventName::Remove)
+            .expect("TTL reap should emit REMOVE stream event");
+        assert_eq!(
+            remove.user_identity,
+            Some(StreamUserIdentity::dynamodb_ttl())
+        );
+    }
+
+    #[test]
+    fn test_should_hide_expired_items_immediately_in_eager_ttl_mode() {
+        let provider = RustackDynamoDB::new(DynamoDBConfig {
+            ttl_mode: TtlMode::Eager,
+            ..DynamoDBConfig::default()
+        });
+        provider
+            .handle_create_table(CreateTableInput {
+                table_name: "EagerTtl".to_owned(),
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "pk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                key_schema: vec![rustack_dynamodb_model::types::KeySchemaElement {
+                    attribute_name: "pk".to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                ..Default::default()
+            })
+            .unwrap();
+        provider
+            .handle_update_time_to_live(UpdateTimeToLiveInput {
+                table_name: "EagerTtl".to_owned(),
+                time_to_live_specification:
+                    rustack_dynamodb_model::types::TimeToLiveSpecification {
+                        attribute_name: "ttl".to_owned(),
+                        enabled: true,
+                    },
+            })
+            .unwrap();
+        provider
+            .handle_put_item(PutItemInput {
+                table_name: "EagerTtl".to_owned(),
+                item: HashMap::from([
+                    ("pk".to_owned(), AttributeValue::S("gone".to_owned())),
+                    ("ttl".to_owned(), AttributeValue::N("1".to_owned())),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let get = provider
+            .handle_get_item(GetItemInput {
+                table_name: "EagerTtl".to_owned(),
+                key: HashMap::from([("pk".to_owned(), AttributeValue::S("gone".to_owned()))]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(get.item.is_none());
+
+        let scan = provider
+            .handle_scan(ScanInput {
+                table_name: "EagerTtl".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(scan.count, 0);
+    }
+
+    #[test]
+    fn test_should_serialize_concurrent_crossing_transactions_without_deadlock() {
+        use rustack_dynamodb_model::types::TransactUpdate;
+
+        let provider = Arc::new(RustackDynamoDB::new(DynamoDBConfig::default()));
+        create_pk_table(&provider, "Ledger");
+        for key in ["acct-a", "acct-b"] {
+            provider
+                .handle_put_item(PutItemInput {
+                    table_name: "Ledger".to_owned(),
+                    item: HashMap::from([
+                        ("pk".to_owned(), AttributeValue::S(key.to_owned())),
+                        ("bal".to_owned(), AttributeValue::N("1000".to_owned())),
+                    ]),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let mut handles = Vec::new();
+        for worker in 0..8 {
+            let p = Arc::clone(&provider);
+            handles.push(std::thread::spawn(move || {
+                // Half transfer A->B, half transfer B->A to stress crossing key-stripe lock order.
+                let (from, to) = if worker % 2 == 0 {
+                    ("acct-a", "acct-b")
+                } else {
+                    ("acct-b", "acct-a")
+                };
+                for _ in 0..25 {
+                    let tx = TransactWriteItemsInput {
+                        transact_items: vec![
+                            TransactWriteItem {
+                                condition_check: None,
+                                put: None,
+                                delete: None,
+                                update: Some(TransactUpdate {
+                                    table_name: "Ledger".to_owned(),
+                                    key: HashMap::from([(
+                                        "pk".to_owned(),
+                                        AttributeValue::S(from.to_owned()),
+                                    )]),
+                                    update_expression: "SET bal = bal - :amt".to_owned(),
+                                    condition_expression: None,
+                                    expression_attribute_names: None,
+                                    expression_attribute_values: Some(HashMap::from([(
+                                        ":amt".to_owned(),
+                                        AttributeValue::N("1".to_owned()),
+                                    )])),
+                                    return_values_on_condition_check_failure: None,
+                                }),
+                            },
+                            TransactWriteItem {
+                                condition_check: None,
+                                put: None,
+                                delete: None,
+                                update: Some(TransactUpdate {
+                                    table_name: "Ledger".to_owned(),
+                                    key: HashMap::from([(
+                                        "pk".to_owned(),
+                                        AttributeValue::S(to.to_owned()),
+                                    )]),
+                                    update_expression: "SET bal = bal + :amt".to_owned(),
+                                    condition_expression: None,
+                                    expression_attribute_names: None,
+                                    expression_attribute_values: Some(HashMap::from([(
+                                        ":amt".to_owned(),
+                                        AttributeValue::N("1".to_owned()),
+                                    )])),
+                                    return_values_on_condition_check_failure: None,
+                                }),
+                            },
+                        ],
+                        ..Default::default()
+                    };
+                    p.handle_transact_write_items(tx).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let get_bal = |key: &str| -> i64 {
+            provider
+                .handle_get_item(GetItemInput {
+                    table_name: "Ledger".to_owned(),
+                    key: HashMap::from([("pk".to_owned(), AttributeValue::S(key.to_owned()))]),
+                    ..Default::default()
+                })
+                .unwrap()
+                .item
+                .unwrap()
+                .get("bal")
+                .and_then(AttributeValue::as_n)
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(get_bal("acct-a") + get_bal("acct-b"), 2000);
+    }
+
+    #[test]
+    fn test_should_report_accurate_consumed_capacity_across_operations() {
+        use rustack_dynamodb_model::types::{ReturnConsumedCapacity, TransactPut};
+
+        let provider = RustackDynamoDB::new(DynamoDBConfig::default());
+        create_pk_table(&provider, "CostTable");
+
+        // 2 KiB payload -> 3 WCU (pk + payload > 2048 bytes).
+        let payload = "x".repeat(2048);
+        let put = provider
+            .handle_put_item(PutItemInput {
+                table_name: "CostTable".to_owned(),
+                item: HashMap::from([
+                    ("pk".to_owned(), AttributeValue::S("k1".to_owned())),
+                    ("blob".to_owned(), AttributeValue::S(payload)),
+                ]),
+                return_consumed_capacity: Some(ReturnConsumedCapacity::Total),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            put.consumed_capacity
+                .as_ref()
+                .and_then(|c| c.capacity_units),
+            Some(3.0)
+        );
+
+        // Eventual GetItem of ~2 KiB -> 0.5 RCU; strong GetItem -> 1.0 RCU.
+        let get_ev = provider
+            .handle_get_item(GetItemInput {
+                table_name: "CostTable".to_owned(),
+                key: HashMap::from([("pk".to_owned(), AttributeValue::S("k1".to_owned()))]),
+                consistent_read: Some(false),
+                return_consumed_capacity: Some(ReturnConsumedCapacity::Total),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            get_ev
+                .consumed_capacity
+                .as_ref()
+                .and_then(|c| c.capacity_units),
+            Some(0.5)
+        );
+
+        let get_strong = provider
+            .handle_get_item(GetItemInput {
+                table_name: "CostTable".to_owned(),
+                key: HashMap::from([("pk".to_owned(), AttributeValue::S("k1".to_owned()))]),
+                consistent_read: Some(true),
+                return_consumed_capacity: Some(ReturnConsumedCapacity::Total),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            get_strong
+                .consumed_capacity
+                .as_ref()
+                .and_then(|c| c.capacity_units),
+            Some(1.0)
+        );
+
+        // TransactWriteItems of a <= 1 KiB item -> 2.0 WCU.
+        let tx = provider
+            .handle_transact_write_items(TransactWriteItemsInput {
+                transact_items: vec![TransactWriteItem {
+                    condition_check: None,
+                    put: Some(TransactPut {
+                        table_name: "CostTable".to_owned(),
+                        item: HashMap::from([(
+                            "pk".to_owned(),
+                            AttributeValue::S("k2".to_owned()),
+                        )]),
+                        condition_expression: None,
+                        expression_attribute_names: None,
+                        expression_attribute_values: None,
+                        return_values_on_condition_check_failure: None,
+                    }),
+                    delete: None,
+                    update: None,
+                }],
+                return_consumed_capacity: Some(ReturnConsumedCapacity::Total),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tx.consumed_capacity.len(), 1);
+        assert_eq!(tx.consumed_capacity[0].capacity_units, Some(2.0));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_should_support_sparse_gsi_lsi_projection_scan_and_update_table() {
+        use rustack_dynamodb_model::types::{
+            CreateGlobalSecondaryIndexAction, DeleteGlobalSecondaryIndexAction,
+            GlobalSecondaryIndex, GlobalSecondaryIndexUpdate, KeySchemaElement,
+            LocalSecondaryIndex, Projection, ProjectionType, ReturnConsumedCapacity,
+        };
+
+        let provider = RustackDynamoDB::new(DynamoDBConfig::default());
+        provider
+            .handle_create_table(CreateTableInput {
+                table_name: "IndexedTable".to_owned(),
+                attribute_definitions: vec![
+                    AttributeDefinition {
+                        attribute_name: "pk".to_owned(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                    AttributeDefinition {
+                        attribute_name: "sk".to_owned(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                    AttributeDefinition {
+                        attribute_name: "lsi_sk".to_owned(),
+                        attribute_type: ScalarAttributeType::N,
+                    },
+                    AttributeDefinition {
+                        attribute_name: "gsi_pk".to_owned(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                ],
+                key_schema: vec![
+                    KeySchemaElement {
+                        attribute_name: "pk".to_owned(),
+                        key_type: KeyType::Hash,
+                    },
+                    KeySchemaElement {
+                        attribute_name: "sk".to_owned(),
+                        key_type: KeyType::Range,
+                    },
+                ],
+                local_secondary_indexes: vec![LocalSecondaryIndex {
+                    index_name: "lsi-rank".to_owned(),
+                    key_schema: vec![
+                        KeySchemaElement {
+                            attribute_name: "pk".to_owned(),
+                            key_type: KeyType::Hash,
+                        },
+                        KeySchemaElement {
+                            attribute_name: "lsi_sk".to_owned(),
+                            key_type: KeyType::Range,
+                        },
+                    ],
+                    projection: Projection {
+                        projection_type: Some(ProjectionType::All),
+                        non_key_attributes: Vec::new(),
+                    },
+                }],
+                global_secondary_indexes: vec![GlobalSecondaryIndex {
+                    index_name: "gsi-keys-only".to_owned(),
+                    key_schema: vec![KeySchemaElement {
+                        attribute_name: "gsi_pk".to_owned(),
+                        key_type: KeyType::Hash,
+                    }],
+                    projection: Projection {
+                        projection_type: Some(ProjectionType::KeysOnly),
+                        non_key_attributes: Vec::new(),
+                    },
+                    provisioned_throughput: None,
+                }],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Item 1 has both LSI and GSI keys; Item 2 has neither (sparse).
+        provider
+            .handle_put_item(PutItemInput {
+                table_name: "IndexedTable".to_owned(),
+                item: HashMap::from([
+                    ("pk".to_owned(), AttributeValue::S("u1".to_owned())),
+                    ("sk".to_owned(), AttributeValue::S("a".to_owned())),
+                    ("lsi_sk".to_owned(), AttributeValue::N("10".to_owned())),
+                    ("gsi_pk".to_owned(), AttributeValue::S("active".to_owned())),
+                    ("secret".to_owned(), AttributeValue::S("hidden".to_owned())),
+                ]),
+                return_consumed_capacity: Some(ReturnConsumedCapacity::Indexes),
+                ..Default::default()
+            })
+            .unwrap();
+        provider
+            .handle_put_item(PutItemInput {
+                table_name: "IndexedTable".to_owned(),
+                item: HashMap::from([
+                    ("pk".to_owned(), AttributeValue::S("u1".to_owned())),
+                    ("sk".to_owned(), AttributeValue::S("b".to_owned())),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Query LSI with ConsistentRead = true (allowed on LSI!).
+        let lsi_q = provider
+            .handle_query(QueryInput {
+                table_name: "IndexedTable".to_owned(),
+                index_name: Some("lsi-rank".to_owned()),
+                consistent_read: Some(true),
+                key_condition_expression: Some("pk = :pk AND lsi_sk >= :n".to_owned()),
+                expression_attribute_values: HashMap::from([
+                    (":pk".to_owned(), AttributeValue::S("u1".to_owned())),
+                    (":n".to_owned(), AttributeValue::N("5".to_owned())),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(lsi_q.count, 1);
+
+        // Query GSI with ConsistentRead = true -> ValidationException.
+        assert!(
+            provider
+                .handle_query(QueryInput {
+                    table_name: "IndexedTable".to_owned(),
+                    index_name: Some("gsi-keys-only".to_owned()),
+                    consistent_read: Some(true),
+                    key_condition_expression: Some("gsi_pk = :g".to_owned()),
+                    expression_attribute_values: HashMap::from([(
+                        ":g".to_owned(),
+                        AttributeValue::S("active".to_owned()),
+                    )]),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+
+        // Query GSI with Select=ALL_PROJECTED_ATTRIBUTES strips non-key `secret`.
+        let gsi_q = provider
+            .handle_query(QueryInput {
+                table_name: "IndexedTable".to_owned(),
+                index_name: Some("gsi-keys-only".to_owned()),
+                select: Some(Select::AllProjectedAttributes),
+                key_condition_expression: Some("gsi_pk = :g".to_owned()),
+                expression_attribute_values: HashMap::from([(
+                    ":g".to_owned(),
+                    AttributeValue::S("active".to_owned()),
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        let gsi_items = gsi_q.items.unwrap();
+        assert_eq!(gsi_items.len(), 1);
+        assert!(!gsi_items[0].contains_key("secret"));
+        assert!(gsi_items[0].contains_key("gsi_pk"));
+
+        // Scan(IndexName) returns only sparse items present in the GSI.
+        let gsi_scan = provider
+            .handle_scan(ScanInput {
+                table_name: "IndexedTable".to_owned(),
+                index_name: Some("gsi-keys-only".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(gsi_scan.count, 1);
+
+        // Dynamically add a new GSI via UpdateTable -> backfills existing items, then delete it.
+        provider
+            .handle_update_table(UpdateTableInput {
+                table_name: "IndexedTable".to_owned(),
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "secret".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                global_secondary_index_updates: vec![GlobalSecondaryIndexUpdate {
+                    create: Some(CreateGlobalSecondaryIndexAction {
+                        index_name: "gsi-dynamic".to_owned(),
+                        key_schema: vec![KeySchemaElement {
+                            attribute_name: "secret".to_owned(),
+                            key_type: KeyType::Hash,
+                        }],
+                        projection: Projection {
+                            projection_type: Some(ProjectionType::All),
+                            non_key_attributes: Vec::new(),
+                        },
+                        provisioned_throughput: None,
+                    }),
+                    delete: None,
+                    update: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let dyn_q = provider
+            .handle_query(QueryInput {
+                table_name: "IndexedTable".to_owned(),
+                index_name: Some("gsi-dynamic".to_owned()),
+                key_condition_expression: Some("secret = :s".to_owned()),
+                expression_attribute_values: HashMap::from([(
+                    ":s".to_owned(),
+                    AttributeValue::S("hidden".to_owned()),
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(dyn_q.count, 1);
+
+        provider
+            .handle_update_table(UpdateTableInput {
+                table_name: "IndexedTable".to_owned(),
+                global_secondary_index_updates: vec![GlobalSecondaryIndexUpdate {
+                    create: None,
+                    delete: Some(DeleteGlobalSecondaryIndexAction {
+                        index_name: "gsi-dynamic".to_owned(),
+                    }),
+                    update: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            provider
+                .handle_query(QueryInput {
+                    table_name: "IndexedTable".to_owned(),
+                    index_name: Some("gsi-dynamic".to_owned()),
+                    key_condition_expression: Some("secret = :s".to_owned()),
+                    expression_attribute_values: HashMap::from([(
+                        ":s".to_owned(),
+                        AttributeValue::S("hidden".to_owned()),
+                    )]),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_should_compute_update_return_values_updated_old() {
         let key_schema = KeySchema {
             partition_key: KeyAttribute {
@@ -5620,5 +6680,116 @@ mod tests {
                 )])),
             )])
         );
+    }
+
+    #[test]
+    fn test_should_return_unprocessed_items_and_keys_on_partial_batch_fault() {
+        use rustack_core::faults::{FaultAction, FaultRuleSpec};
+        use rustack_dynamodb_model::types::{KeySchemaElement, PutRequest};
+
+        let faults = Arc::new(FaultRegistry::new(true));
+        let mut ddb = RustackDynamoDB::new(DynamoDBConfig::default());
+        ddb.set_faults(Arc::clone(&faults));
+
+        ddb.handle_create_table(CreateTableInput {
+            table_name: "batch-faults".to_owned(),
+            attribute_definitions: vec![AttributeDefinition {
+                attribute_name: "pk".to_owned(),
+                attribute_type: ScalarAttributeType::S,
+            }],
+            key_schema: vec![KeySchemaElement {
+                attribute_name: "pk".to_owned(),
+                key_type: KeyType::Hash,
+            }],
+            billing_mode: Some(BillingMode::PayPerRequest),
+            ..Default::default()
+        })
+        .unwrap();
+
+        faults
+            .add_rule(FaultRuleSpec {
+                service: "dynamodb".to_owned(),
+                operation: Some("BatchWriteItem".to_owned()),
+                resource: Some("batch-faults".to_owned()),
+                key_prefix: None,
+                after: 0,
+                count: Some(1),
+                probability: None,
+                action: FaultAction::PartialBatch {
+                    unprocessed_count: 2,
+                },
+            })
+            .unwrap();
+
+        let writes: Vec<WriteRequest> = (0..5)
+            .map(|i| WriteRequest {
+                put_request: Some(PutRequest {
+                    item: HashMap::from([("pk".to_owned(), AttributeValue::S(format!("k{i}")))]),
+                }),
+                delete_request: None,
+            })
+            .collect();
+        let write_out = ddb
+            .handle_batch_write_item(BatchWriteItemInput {
+                request_items: HashMap::from([("batch-faults".to_owned(), writes)]),
+                ..Default::default()
+            })
+            .unwrap();
+        let unprocessed = write_out
+            .unprocessed_items
+            .get("batch-faults")
+            .expect("expected 2 unprocessed items");
+        assert_eq!(unprocessed.len(), 2);
+
+        // Retrying the unprocessed items succeeds with empty UnprocessedItems.
+        let retry_out = ddb
+            .handle_batch_write_item(BatchWriteItemInput {
+                request_items: write_out.unprocessed_items,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(retry_out.unprocessed_items.is_empty());
+
+        // Inject PartialBatch on BatchGetItem (leave 1 of 3 keys unprocessed).
+        faults
+            .add_rule(FaultRuleSpec {
+                service: "dynamodb".to_owned(),
+                operation: Some("BatchGetItem".to_owned()),
+                resource: Some("batch-faults".to_owned()),
+                key_prefix: None,
+                after: 0,
+                count: Some(1),
+                probability: None,
+                action: FaultAction::PartialBatch {
+                    unprocessed_count: 1,
+                },
+            })
+            .unwrap();
+
+        let keys: Vec<HashMap<String, AttributeValue>> = (0..3)
+            .map(|i| HashMap::from([("pk".to_owned(), AttributeValue::S(format!("k{i}")))]))
+            .collect();
+        let get_out = ddb
+            .handle_batch_get_item(BatchGetItemInput {
+                request_items: HashMap::from([(
+                    "batch-faults".to_owned(),
+                    KeysAndAttributes {
+                        attributes_to_get: Vec::new(),
+                        consistent_read: Some(true),
+                        expression_attribute_names: None,
+                        keys,
+                        projection_expression: None,
+                    },
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(get_out.responses["batch-faults"].len(), 2);
+        let unproc_keys = get_out
+            .unprocessed_keys
+            .get("batch-faults")
+            .expect("expected 1 unprocessed key");
+        assert_eq!(unproc_keys.keys.len(), 1);
+        assert_eq!(unproc_keys.consistent_read, Some(true));
     }
 }

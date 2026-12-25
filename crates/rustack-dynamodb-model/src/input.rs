@@ -12,11 +12,11 @@ use crate::{
     attribute_value::AttributeValue,
     types::{
         AttributeDefinition, AttributeValueUpdate, BillingMode, Condition, ConditionalOperator,
-        ExpectedAttributeValue, GlobalSecondaryIndex, KeySchemaElement, KeysAndAttributes,
-        LocalSecondaryIndex, PointInTimeRecoverySpecification, ProvisionedThroughput,
-        ReturnConsumedCapacity, ReturnItemCollectionMetrics, ReturnValue, SSESpecification, Select,
-        StreamSpecification, Tag, TimeToLiveSpecification, TransactGetItem, TransactWriteItem,
-        WriteRequest,
+        ExpectedAttributeValue, GlobalSecondaryIndex, GlobalSecondaryIndexUpdate, KeySchemaElement,
+        KeysAndAttributes, LocalSecondaryIndex, PointInTimeRecoverySpecification,
+        ProvisionedThroughput, ReturnConsumedCapacity, ReturnItemCollectionMetrics, ReturnValue,
+        SSESpecification, Select, StreamSpecification, Tag, TimeToLiveSpecification,
+        TransactGetItem, TransactWriteItem, WriteRequest,
     },
 };
 
@@ -93,6 +93,14 @@ pub struct UpdateTableInput {
     /// New attribute definitions (for GSI changes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attribute_definitions: Vec<AttributeDefinition>,
+
+    /// DynamoDB Streams settings to enable or disable streaming on the table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_specification: Option<StreamSpecification>,
+
+    /// Global secondary index create/update/delete actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_secondary_index_updates: Vec<GlobalSecondaryIndexUpdate>,
 }
 
 /// Input for the `DescribeTable` operation.

@@ -33,6 +33,27 @@ impl ChangeEventName {
     }
 }
 
+/// Identity metadata attached to service-initiated stream events (such as TTL
+/// expiration deletes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamUserIdentity {
+    /// Identity type (e.g., `"Service"`).
+    pub r#type: String,
+    /// Principal identifier (e.g., `"dynamodb.amazonaws.com"`).
+    pub principal_id: String,
+}
+
+impl StreamUserIdentity {
+    /// Identity emitted by AWS DynamoDB when TTL physically deletes an item.
+    #[must_use]
+    pub fn dynamodb_ttl() -> Self {
+        Self {
+            r#type: "Service".to_owned(),
+            principal_id: "dynamodb.amazonaws.com".to_owned(),
+        }
+    }
+}
+
 /// A change event emitted by DynamoDB core after a successful write.
 ///
 /// Contains all the information needed to produce a DynamoDB Streams record.
@@ -54,6 +75,8 @@ pub struct ChangeEvent {
     pub new_image: Option<HashMap<String, AttributeValue>>,
     /// Approximate size of the affected item in bytes.
     pub size_bytes: u64,
+    /// Optional service identity (populated for TTL-triggered `REMOVE` events).
+    pub user_identity: Option<StreamUserIdentity>,
 }
 
 /// Trait for emitting DynamoDB change events to a stream consumer.

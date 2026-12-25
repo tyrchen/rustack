@@ -24,7 +24,8 @@ use hyper::{
     service::Service,
 };
 use rustack_core::{
-    http::{BodyBudget, BudgetedBody},
+    faults::{FaultAction, FaultContext, FaultRegistry, FaultRuleSpec},
+    http::{BodyBudget, BudgetedBody, collect_body},
     settings::RuntimeBudgets,
 };
 #[cfg(feature = "lambda")]
@@ -38,6 +39,10 @@ use crate::{
 };
 
 const RUNTIME_PROBE_PATH: &str = "/_rustack/runtime-probe";
+const ADMIN_STATS_PATH: &str = "/_rustack/admin/stats";
+const ADMIN_RESET_PATH: &str = "/_rustack/admin/reset";
+const FAULTS_PATH: &str = "/_rustack/faults";
+const FAULTS_PREFIX: &str = "/_rustack/faults/";
 
 /// Process state is independent from whether any service supports snapshots.
 #[derive(Debug)]
@@ -71,6 +76,7 @@ pub(crate) struct GatewayService {
     admission: Arc<Semaphore>,
     budgets: RuntimeBudgets,
     state: Arc<RuntimeStatus>,
+    faults: Arc<FaultRegistry>,
     health_only: bool,
 }
 
@@ -87,8 +93,14 @@ impl GatewayService {
                 ready: AtomicBool::new(true),
                 workers: Arc::new(RuntimeWorkers::default()),
             }),
+            faults: Arc::new(FaultRegistry::default()),
             health_only: false,
         }
+    }
+
+    pub(crate) fn with_faults(mut self, faults: Arc<FaultRegistry>) -> Self {
+        self.faults = faults;
+        self
     }
 
     pub(crate) fn with_workers(mut self, workers: Arc<RuntimeWorkers>) -> Self {
@@ -172,6 +184,39 @@ impl GatewayService {
             let reply = None::<serde_json::Value>;
             return Some(Self::runtime_probe(req.method(), reply));
         }
+        if path == ADMIN_STATS_PATH {
+            if !matches!(*req.method(), Method::GET | Method::HEAD) {
+                let mut reply = json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &serde_json::json!({"error": "admin stats requires GET or HEAD"}),
+                );
+                reply
+                    .headers_mut()
+                    .insert(ALLOW, http::HeaderValue::from_static("GET, HEAD"));
+                return Some(reply);
+            }
+            let mut response = json_response(StatusCode::OK, &self.state.workers.admin_stats());
+            if *req.method() == Method::HEAD {
+                *response.body_mut() = gateway_body_from_string("");
+            }
+            return Some(response);
+        }
+        if path == ADMIN_RESET_PATH {
+            if *req.method() != Method::POST {
+                let mut reply = json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &serde_json::json!({"error": "admin reset requires POST"}),
+                );
+                reply
+                    .headers_mut()
+                    .insert(ALLOW, http::HeaderValue::from_static("POST"));
+                return Some(reply);
+            }
+            return Some(json_response(
+                StatusCode::OK,
+                &self.state.workers.admin_reset(),
+            ));
+        }
         if !(is_health_check(req.method(), path)
             || matches!(*req.method(), Method::GET | Method::HEAD)
                 && path == "/_rustack/capabilities")
@@ -199,7 +244,7 @@ impl GatewayService {
             let workflows = None::<serde_json::Value>;
             json_response(
                 status,
-                &serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "ready": ready, "services": capabilities, "workers": workers, "workflows": workflows, "localEndpoints": {"apiGateway": "/_aws/execute-api/{apiId}/{stage}", "lambda": "/lambda-url/{functionName}/", "cloudFront": "/_aws/cloudfront/{distributionId}/"}, "limitations": ["No multi-tenant isolation or production IAM enforcement", "Snapshot resources-only services do not retain messages", "routed does not imply complete operation semantics"]}),
+                &serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "ready": ready, "faultsEnabled": self.faults.is_enabled(), "services": capabilities, "workers": workers, "workflows": workflows, "localEndpoints": {"apiGateway": "/_aws/execute-api/{apiId}/{stage}", "lambda": "/lambda-url/{functionName}/", "cloudFront": "/_aws/cloudfront/{distributionId}/"}, "limitations": ["No multi-tenant isolation or production IAM enforcement", "Snapshot resources-only services do not retain messages", "routed does not imply complete operation semantics"]}),
             )
         } else {
             let services: std::collections::BTreeMap<_, _> = self
@@ -224,12 +269,20 @@ impl GatewayService {
     }
 }
 
+type BoxedGatewayFuture =
+    Pin<Box<dyn Future<Output = Result<Response<GatewayBody>, Infallible>> + Send>>;
+
 impl Service<http::Request<Incoming>> for GatewayService {
     type Response = Response<GatewayBody>;
     type Error = Infallible;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = BoxedGatewayFuture;
 
     fn call(&self, req: http::Request<Incoming>) -> Self::Future {
+        let req_path = req.uri().path();
+        if req_path == FAULTS_PATH || req_path.starts_with(FAULTS_PREFIX) {
+            let faults = Arc::clone(&self.faults);
+            return Box::pin(async move { Ok(handle_faults_api(&faults, req).await) });
+        }
         if let Some(response) = self.diagnostics(&req) {
             return Box::pin(async { Ok(response) });
         }
@@ -243,61 +296,473 @@ impl Service<http::Request<Incoming>> for GatewayService {
         let Ok(permit) = Arc::clone(&self.admission).try_acquire_owned() else {
             return Box::pin(async { Ok(unavailable("request capacity is full")) });
         };
-        let selected = self.services.iter().find(|service| service.matches(&req));
-        // Object streams and synchronous invocations exceed the control deadline.
-        let request_seconds = match selected.map(|service| service.name()) {
-            Some("s3") => self.budgets.s3_body_total_seconds,
-            Some("lambda")
-                if req.uri().path().ends_with("/invocations")
-                    || req.uri().path().starts_with("/lambda-url/") =>
-            {
-                self.budgets.lambda_invoke_seconds
-            }
-            _ => self.budgets.request_seconds,
+        let selected_idx = self
+            .services
+            .iter()
+            .position(|service| service.matches(&req));
+        let selected = selected_idx.map(|idx| &self.services[idx]);
+        let selected_name = selected.map(|service| service.name());
+
+        // Zero-cost fast path: single atomic load when no chaos rules are installed.
+        let injected_fault = if self.faults.has_active_rules() {
+            selected_name
+                .and_then(|service_name| evaluate_request_fault(&self.faults, service_name, &req))
+        } else {
+            None
         };
+
+        if let Some(FaultAction::Error {
+            code,
+            message,
+            status_code,
+            cancellation_reason,
+        }) = injected_fault
+        {
+            let service_name = selected_name.unwrap_or("unknown");
+            let response = build_fault_error_response(
+                service_name,
+                &code,
+                message.as_deref(),
+                status_code,
+                cancellation_reason.as_deref(),
+            );
+            return Box::pin(async move {
+                drop(permit);
+                Ok(response)
+            });
+        }
+
+        // Object streams and synchronous invocations exceed the control deadline.
+        let request_seconds =
+            request_deadline_seconds(selected_name, req.uri().path(), &self.budgets);
         let owns_deadline = selected.is_some_and(|service| service.owns_request_deadline());
-        let service_future = selected.map(|service| service.call(req));
+        let (delay_ms, truncate_after) = match injected_fault {
+            Some(FaultAction::Delay { delay_ms }) => (Some(delay_ms), None),
+            Some(FaultAction::TruncateBody { after_bytes }) => (None, Some(after_bytes)),
+            _ => (None, None),
+        };
+        let (delayed_dispatch, immediate_future) =
+            if let (Some(ms), Some(idx)) = (delay_ms, selected_idx) {
+                (Some((ms, Arc::clone(&self.services), idx, req)), None)
+            } else {
+                (None, selected.map(|service| service.call(req)))
+            };
         let budget = self.budgets.clone();
         Box::pin(async move {
-            let response = match service_future {
-                Some(future) if owns_deadline => match future.await {
-                    Ok(response) => response,
-                    Err(never) => match never {},
-                },
-                Some(future) => {
-                    match tokio::time::timeout(Duration::from_secs(request_seconds), future).await {
-                        Ok(Ok(response)) => response,
-                        Err(_) => json_response(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            &serde_json::json!({"error": "request deadline exceeded"}),
-                        ),
-                        Ok(Err(never)) => match never {},
-                    }
-                }
-                None => json_response(
-                    StatusCode::NOT_FOUND,
-                    &serde_json::json!({"error": "no service matched the request"}),
-                ),
+            let service_future = if let Some((ms, services, idx, req)) = delayed_dispatch {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Some(services[idx].call(req))
+            } else {
+                immediate_future
             };
-            let Ok(response_budget) = BodyBudget::new(
-                budget.s3_object_body_bytes,
-                Duration::from_secs(budget.s3_body_total_seconds),
-                Duration::from_secs(budget.body_idle_seconds),
-            ) else {
-                return Ok(json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &serde_json::json!({"error": "invalid response budget"}),
-                ));
-            };
-            Ok(response.map(|body| {
-                PermitBody {
-                    inner: BudgetedBody::new(body, response_budget),
-                    permit: Some(permit),
-                }
-                .boxed()
-            }))
+            let response =
+                await_service_response(service_future, owns_deadline, request_seconds).await;
+            Ok(wrap_response_body(
+                response,
+                &budget,
+                truncate_after,
+                permit,
+            ))
         })
     }
+}
+
+fn request_deadline_seconds(
+    selected_name: Option<&str>,
+    path: &str,
+    budgets: &RuntimeBudgets,
+) -> u64 {
+    match selected_name {
+        Some("s3") => budgets.s3_body_total_seconds,
+        Some("lambda") if path.ends_with("/invocations") || path.starts_with("/lambda-url/") => {
+            budgets.lambda_invoke_seconds
+        }
+        _ => budgets.request_seconds,
+    }
+}
+
+async fn await_service_response(
+    service_future: Option<BoxedGatewayFuture>,
+    owns_deadline: bool,
+    request_seconds: u64,
+) -> Response<GatewayBody> {
+    match service_future {
+        Some(future) if owns_deadline => match future.await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        },
+        Some(future) => {
+            match tokio::time::timeout(Duration::from_secs(request_seconds), future).await {
+                Ok(Ok(response)) => response,
+                Err(_) => json_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    &serde_json::json!({"error": "request deadline exceeded"}),
+                ),
+                Ok(Err(never)) => match never {},
+            }
+        }
+        None => json_response(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({"error": "no service matched the request"}),
+        ),
+    }
+}
+
+fn wrap_response_body(
+    response: Response<GatewayBody>,
+    budget: &RuntimeBudgets,
+    truncate_after: Option<usize>,
+    permit: OwnedSemaphorePermit,
+) -> Response<GatewayBody> {
+    let Ok(response_budget) = BodyBudget::new(
+        budget.s3_object_body_bytes,
+        Duration::from_secs(budget.s3_body_total_seconds),
+        Duration::from_secs(budget.body_idle_seconds),
+    ) else {
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::json!({"error": "invalid response budget"}),
+        );
+    };
+    response.map(|body| {
+        let body = match truncate_after {
+            Some(after_bytes) => TruncatedBody {
+                inner: body,
+                remaining: after_bytes,
+                fail_next: false,
+                yield_before_fail: false,
+                truncated: false,
+            }
+            .boxed(),
+            None => body,
+        };
+        PermitBody {
+            inner: BudgetedBody::new(body, response_budget),
+            permit: Some(permit),
+        }
+        .boxed()
+    })
+}
+
+struct TruncatedBody {
+    inner: GatewayBody,
+    remaining: usize,
+    fail_next: bool,
+    yield_before_fail: bool,
+    truncated: bool,
+}
+
+impl Body for TruncatedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.truncated {
+            return Poll::Ready(None);
+        }
+        if this.fail_next {
+            // Yield once with Pending so hyper flushes HTTP headers and any
+            // buffered prefix bytes to the socket before terminating mid-body.
+            if this.yield_before_fail {
+                this.yield_before_fail = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.fail_next = false;
+            this.truncated = true;
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "injected body truncation",
+            ))));
+        }
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                Ok(data) => {
+                    if data.len() <= this.remaining {
+                        this.remaining -= data.len();
+                        Poll::Ready(Some(Ok(Frame::data(data))))
+                    } else if this.remaining > 0 {
+                        let prefix = data.slice(..this.remaining);
+                        this.remaining = 0;
+                        this.fail_next = true;
+                        this.yield_before_fail = true;
+                        Poll::Ready(Some(Ok(Frame::data(prefix))))
+                    } else {
+                        this.fail_next = true;
+                        this.yield_before_fail = true;
+                        Poll::Ready(Some(Ok(Frame::data(Bytes::new()))))
+                    }
+                }
+                Err(other) => Poll::Ready(Some(Ok(other))),
+            },
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.truncated || (!self.fail_next && self.inner.is_end_stream())
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn handle_faults_api(
+    faults: &FaultRegistry,
+    req: http::Request<Incoming>,
+) -> Response<GatewayBody> {
+    if !faults.is_enabled() {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({
+                "error": "fault injection is disabled; start rustack with --enable-faults or RUSTACK_ENABLE_FAULTS=true"
+            }),
+        );
+    }
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+
+    if path == FAULTS_PATH {
+        return match method {
+            Method::GET => json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "rules": faults.list_rules() }),
+            ),
+            Method::POST => {
+                let bytes = match collect_body(req.into_body(), BodyBudget::control()).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &serde_json::json!({ "error": format!("failed to read body: {error}") }),
+                        );
+                    }
+                };
+                let spec: FaultRuleSpec = match serde_json::from_slice(&bytes) {
+                    Ok(spec) => spec,
+                    Err(error) => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &serde_json::json!({ "error": format!("invalid fault rule JSON: {error}") }),
+                        );
+                    }
+                };
+                match faults.add_rule(spec) {
+                    Ok(view) => json_response(StatusCode::CREATED, &view),
+                    Err(message) => json_response(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({ "error": message }),
+                    ),
+                }
+            }
+            Method::DELETE => {
+                let cleared = faults.clear();
+                json_response(StatusCode::OK, &serde_json::json!({ "cleared": cleared }))
+            }
+            _ => {
+                let mut reply = json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &serde_json::json!({ "error": "faults endpoint supports GET, POST, DELETE" }),
+                );
+                reply
+                    .headers_mut()
+                    .insert(ALLOW, http::HeaderValue::from_static("GET, POST, DELETE"));
+                reply
+            }
+        };
+    }
+
+    if let Some(id) = path.strip_prefix(FAULTS_PREFIX) {
+        if id.is_empty() || id.contains('/') {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                &serde_json::json!({ "error": "invalid fault rule id" }),
+            );
+        }
+        if method != Method::DELETE {
+            let mut reply = json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &serde_json::json!({ "error": "fault rule item supports DELETE only" }),
+            );
+            reply
+                .headers_mut()
+                .insert(ALLOW, http::HeaderValue::from_static("DELETE"));
+            return reply;
+        }
+        return if faults.remove_rule(id) {
+            json_response(StatusCode::OK, &serde_json::json!({ "deleted": id }))
+        } else {
+            json_response(
+                StatusCode::NOT_FOUND,
+                &serde_json::json!({ "error": "fault rule not found" }),
+            )
+        };
+    }
+
+    json_response(
+        StatusCode::NOT_FOUND,
+        &serde_json::json!({ "error": "unknown fault endpoint" }),
+    )
+}
+
+fn evaluate_request_fault(
+    faults: &FaultRegistry,
+    service_name: &str,
+    req: &http::Request<Incoming>,
+) -> Option<FaultAction> {
+    if service_name == "s3" {
+        let trimmed = req.uri().path().trim_start_matches('/');
+        let (bucket, key) = match trimmed.split_once('/') {
+            Some((b, k)) if !b.is_empty() && !k.is_empty() => (Some(b), Some(k)),
+            Some((b, _)) if !b.is_empty() => (Some(b), None),
+            None if !trimmed.is_empty() => (Some(trimmed), None),
+            _ => (None, None),
+        };
+        let query = req.uri().query().unwrap_or("");
+        let operation = infer_s3_operation(req.method(), bucket.is_some(), key.is_some(), query);
+        let ctx = FaultContext {
+            service: "s3",
+            operation: Some(operation),
+            resource: bucket,
+            key,
+        };
+        return faults.evaluate_gateway(&ctx);
+    }
+
+    let target_op = req
+        .headers()
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.rsplit_once('.').map(|(_, op)| op));
+    let ctx = FaultContext {
+        service: service_name,
+        operation: target_op,
+        resource: None,
+        key: None,
+    };
+    faults.evaluate_gateway(&ctx)
+}
+
+fn infer_s3_operation(
+    method: &Method,
+    has_bucket: bool,
+    has_key: bool,
+    query: &str,
+) -> &'static str {
+    match (method.as_str(), has_bucket, has_key) {
+        ("GET", false, _) => "ListBuckets",
+        ("GET", true, false) => "ListObjectsV2",
+        ("GET", true, true) => "GetObject",
+        ("HEAD", true, false) => "HeadBucket",
+        ("HEAD", true, true) => "HeadObject",
+        ("PUT", true, false) => "CreateBucket",
+        ("PUT", true, true) if query.contains("partNumber=") => "UploadPart",
+        ("PUT", true, true) => "PutObject",
+        ("POST", true, false) if query.contains("delete") => "DeleteObjects",
+        ("POST", true, true) if query.contains("uploadId=") => "CompleteMultipartUpload",
+        ("POST", true, true) if query.contains("uploads") => "CreateMultipartUpload",
+        ("DELETE", true, false) => "DeleteBucket",
+        ("DELETE", true, true) if query.contains("uploadId=") => "AbortMultipartUpload",
+        ("DELETE", true, true) => "DeleteObject",
+        _ => "S3Request",
+    }
+}
+
+fn build_fault_error_response(
+    service_name: &str,
+    code: &str,
+    message: Option<&str>,
+    status_override: Option<u16>,
+    cancellation_reason: Option<&str>,
+) -> Response<GatewayBody> {
+    let msg = message.unwrap_or("Injected fault error");
+    if service_name == "s3" {
+        let default_status = match code {
+            "SlowDown" | "ServiceUnavailable" => 503,
+            "AccessDenied" => 403,
+            "NoSuchKey" | "NoSuchBucket" => 404,
+            "PreconditionFailed" => 412,
+            _ => 500,
+        };
+        let status = StatusCode::from_u16(status_override.unwrap_or(default_status))
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let xml = format!(
+            "<?xml version=\"1.0\" \
+             encoding=\"UTF-8\"?><Error><Code>{}</Code><Message>{}</Message></Error>",
+            escape_xml(code),
+            escape_xml(msg),
+        );
+        let mut response = Response::new(gateway_body_from_string(xml));
+        *response.status_mut() = status;
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            http::HeaderValue::from_static("application/xml"),
+        );
+        return response;
+    }
+
+    if service_name == "dynamodb" || service_name == "dynamodbstreams" {
+        let default_status = if code.contains("Internal") {
+            500
+        } else if code.contains("Unavailable") {
+            503
+        } else {
+            400
+        };
+        let status = StatusCode::from_u16(status_override.unwrap_or(default_status))
+            .unwrap_or(StatusCode::BAD_REQUEST);
+        let prefix = if service_name == "dynamodbstreams" {
+            "DynamoDBStreams_20120810"
+        } else {
+            "com.amazonaws.dynamodb.v20120810"
+        };
+        let payload = if let Some(reason) = cancellation_reason {
+            serde_json::json!({
+                "__type": format!("{prefix}#{code}"),
+                "message": msg,
+                "CancellationReasons": [{ "Code": reason, "Message": msg }],
+            })
+        } else {
+            serde_json::json!({
+                "__type": format!("{prefix}#{code}"),
+                "message": msg,
+            })
+        };
+        let mut response = json_response(status, &payload);
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            http::HeaderValue::from_static("application/x-amz-json-1.0"),
+        );
+        return response;
+    }
+
+    let status = StatusCode::from_u16(status_override.unwrap_or(500))
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    json_response(
+        status,
+        &serde_json::json!({ "__type": code, "message": msg }),
+    )
+}
+
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 struct PermitBody {

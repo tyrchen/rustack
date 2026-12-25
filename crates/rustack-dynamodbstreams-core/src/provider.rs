@@ -172,15 +172,15 @@ impl RustackDynamoDBStreams {
         }
 
         let position = match iter_type {
-            streams_types::ShardIteratorType::TrimHorizon => 0u64,
-            streams_types::ShardIteratorType::Latest => shard.records.len() as u64,
+            streams_types::ShardIteratorType::TrimHorizon => shard.base_sequence_number,
+            streams_types::ShardIteratorType::Latest => shard.next_sequence_number,
             streams_types::ShardIteratorType::AtSequenceNumber => {
                 let seq = input.sequence_number.as_deref().ok_or_else(|| {
                     DynamoDBStreamsError::validation(
                         "SequenceNumber is required for AT_SEQUENCE_NUMBER",
                     )
                 })?;
-                find_sequence_position(&shard.records, seq)?
+                find_sequence_number(&shard, seq)?
             }
             streams_types::ShardIteratorType::AfterSequenceNumber => {
                 let seq = input.sequence_number.as_deref().ok_or_else(|| {
@@ -188,7 +188,7 @@ impl RustackDynamoDBStreams {
                         "SequenceNumber is required for AFTER_SEQUENCE_NUMBER",
                     )
                 })?;
-                find_sequence_position(&shard.records, seq)? + 1
+                find_sequence_number(&shard, seq)?.saturating_add(1)
             }
         };
 
@@ -203,7 +203,8 @@ impl RustackDynamoDBStreams {
     ///
     /// # Errors
     ///
-    /// Returns `ExpiredIteratorException` if the shard iterator is invalid or expired.
+    /// Returns `ExpiredIteratorException` if the shard iterator is invalid or expired,
+    /// or `TrimmedDataAccessException` if the iterator points before the shard's trim horizon.
     #[allow(clippy::needless_pass_by_value)]
     pub fn handle_get_records(
         &self,
@@ -217,18 +218,33 @@ impl RustackDynamoDBStreams {
             DynamoDBStreamsError::expired_iterator("The shard iterator is expired or invalid.")
         })?;
 
-        let shard = stream.shard.read();
+        let mut shard = stream.shard.write();
         if shard.shard_id != shard_id {
             return Err(DynamoDBStreamsError::expired_iterator(
                 "The shard iterator is expired or invalid.",
             ));
         }
 
+        #[allow(clippy::cast_precision_loss)]
+        let now = chrono::Utc::now().timestamp() as f64;
+        shard.trim(
+            self.store.max_records_per_shard(),
+            self.store.max_record_age_seconds(),
+            now,
+        );
+
+        let Some(rel_start_u64) = position.checked_sub(shard.base_sequence_number) else {
+            return Err(DynamoDBStreamsError::trimmed_data_access(
+                "The requested shard iterator is beyond the trim horizon.",
+            ));
+        };
+
         #[allow(clippy::cast_sign_loss)]
         let limit = input.limit.map_or(1000, |l| (l as usize).clamp(1, 1000));
-        #[allow(clippy::cast_possible_truncation)]
-        let start = position as usize;
-        let end = (start + limit).min(shard.records.len());
+        let start = usize::try_from(rel_start_u64)
+            .unwrap_or(usize::MAX)
+            .min(shard.records.len());
+        let end = start.saturating_add(limit).min(shard.records.len());
 
         let records: Vec<Record> = shard
             .records
@@ -236,11 +252,14 @@ impl RustackDynamoDBStreams {
             .map(record_to_output)
             .collect();
 
-        let next_position = end as u64;
+        let next_position = shard
+            .base_sequence_number
+            .saturating_add(end as u64)
+            .max(position);
 
         // If shard is closed and we've read all records, no next iterator.
         let next_iterator = if stream.stream_status == StreamStatus::Disabled
-            && next_position >= shard.records.len() as u64
+            && next_position >= shard.next_sequence_number
         {
             None
         } else {
@@ -258,20 +277,21 @@ impl RustackDynamoDBStreams {
     }
 }
 
-/// Find the 0-based position of a record with the given sequence number.
-fn find_sequence_position(
-    records: &std::collections::VecDeque<StreamChangeRecord>,
+/// Find the logical sequence number matching the requested wire sequence string.
+fn find_sequence_number(
+    shard: &crate::storage::ShardRecord,
     sequence_number: &str,
 ) -> Result<u64, DynamoDBStreamsError> {
-    records
+    let offset = shard
+        .records
         .iter()
         .position(|r| r.dynamodb.sequence_number.as_deref() == Some(sequence_number))
-        .map(|p| p as u64)
         .ok_or_else(|| {
             DynamoDBStreamsError::trimmed_data_access(
                 "The requested sequence number is beyond the trim horizon.",
             )
-        })
+        })?;
+    Ok(shard.base_sequence_number.saturating_add(offset as u64))
 }
 
 /// Convert an internal `StreamChangeRecord` to the API output `Record` type.
@@ -308,7 +328,13 @@ fn record_to_output(record: &StreamChangeRecord) -> Record {
             stream_view_type: Some(record.dynamodb.stream_view_type.clone()),
             approximate_creation_date_time: Some(record.dynamodb.approximate_creation_date_time),
         }),
-        user_identity: None,
+        user_identity: record
+            .user_identity
+            .as_ref()
+            .map(|id| streams_types::Identity {
+                principal_id: Some(id.principal_id.clone()),
+                r#type: Some(id.r#type.clone()),
+            }),
     }
 }
 

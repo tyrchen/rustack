@@ -861,6 +861,55 @@ pub struct GlobalSecondaryIndex {
     pub provisioned_throughput: Option<ProvisionedThroughput>,
 }
 
+/// Request to create a new GSI during `UpdateTable`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CreateGlobalSecondaryIndexAction {
+    /// Name of the GSI to create.
+    pub index_name: String,
+    /// Key schema of the GSI.
+    pub key_schema: Vec<KeySchemaElement>,
+    /// Attribute projection for the GSI.
+    pub projection: Projection,
+    /// Optional provisioned throughput for the GSI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provisioned_throughput: Option<ProvisionedThroughput>,
+}
+
+/// Request to delete an existing GSI during `UpdateTable`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DeleteGlobalSecondaryIndexAction {
+    /// Name of the GSI to delete.
+    pub index_name: String,
+}
+
+/// Request to update an existing GSI's throughput during `UpdateTable`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UpdateGlobalSecondaryIndexAction {
+    /// Name of the GSI to update.
+    pub index_name: String,
+    /// New provisioned throughput settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provisioned_throughput: Option<ProvisionedThroughput>,
+}
+
+/// A single GSI change inside `UpdateTableInput::global_secondary_index_updates`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct GlobalSecondaryIndexUpdate {
+    /// Create a new GSI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub create: Option<CreateGlobalSecondaryIndexAction>,
+    /// Delete an existing GSI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete: Option<DeleteGlobalSecondaryIndexAction>,
+    /// Update an existing GSI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateGlobalSecondaryIndexAction>,
+}
+
 /// Global secondary index description (output from `DescribeTable`).
 ///
 /// Contains runtime metadata in addition to the index definition.

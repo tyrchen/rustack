@@ -42,14 +42,39 @@ impl DynamoDBHandler for RustackDynamoDBHandler {
         let provider = Arc::clone(&self.provider);
         Box::pin(async move {
             let permit = provider.requests.admit()?;
-            spawn_blocking(move || {
+            // Keep pure in-memory point/bounded reads inline to eliminate
+            // cross-thread scheduling hops; keep mutating operations (which may
+            // call pluggable StreamEmitter/StreamLifecycle traits and must
+            // survive HTTP cancellation cleanly) and full-table Scans on the
+            // blocking pool where KeyLockStripes allow full multi-core parallelism.
+            if matches!(
+                op,
+                DynamoDBOperation::GetItem
+                    | DynamoDBOperation::Query
+                    | DynamoDBOperation::BatchGetItem
+                    | DynamoDBOperation::TransactGetItems
+                    | DynamoDBOperation::DescribeTable
+                    | DynamoDBOperation::ListTables
+                    | DynamoDBOperation::DescribeTimeToLive
+                    | DynamoDBOperation::DescribeContinuousBackups
+                    | DynamoDBOperation::DescribeLimits
+                    | DynamoDBOperation::DescribeEndpoints
+                    | DynamoDBOperation::ListTagsOfResource
+            ) {
                 let _permit = permit;
                 dispatch(provider.as_ref(), op, &body)
-            })
-            .await
-            .map_err(|error| {
-                DynamoDBError::internal_error(format!("DynamoDB operation task failed: {error}"))
-            })?
+            } else {
+                spawn_blocking(move || {
+                    let _permit = permit;
+                    dispatch(provider.as_ref(), op, &body)
+                })
+                .await
+                .map_err(|error| {
+                    DynamoDBError::internal_error(format!(
+                        "DynamoDB operation task failed: {error}"
+                    ))
+                })?
+            }
         })
     }
 }

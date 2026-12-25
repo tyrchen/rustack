@@ -157,22 +157,37 @@ impl SortableAttributeValue {
 // Arbitrary-precision decimal number comparison
 // ---------------------------------------------------------------------------
 
-/// A normalized representation of a decimal number for comparison.
+/// Maximum decimal digits stored inline on the stack during number
+/// normalization (DynamoDB allows up to 38 significant digits).
+const MAX_NORMALIZED_DIGITS: usize = 64;
+
+/// A zero-allocation, stack-resident normalized representation of a decimal
+/// number for comparison and hashing.
 ///
-/// The number is represented as `sign * 0.{digits} * 10^exponent`, where
-/// `digits` is a string of significant digits with no leading or trailing zeros.
-/// Zero is represented as `(false, "", 0)`.
-#[derive(Debug)]
+/// The number is represented as `sign * 0.{digits[..len]} * 10^exponent`, where
+/// `digits[..len]` contains significant digits with no leading or trailing
+/// zeros. Zero is represented as `(false, len = 0, 0)`.
+#[derive(Debug, Clone, Copy)]
 struct NormalizedNumber {
     /// `true` if the number is negative.
     negative: bool,
-    /// The significant digits (no leading/trailing zeros). Empty for zero.
-    digits: Vec<u8>,
+    /// Number of significant digits stored in `digits[..len]`.
+    len: u8,
+    /// Significant base-10 digits (0..=9), stored inline with zero heap allocation.
+    digits: [u8; MAX_NORMALIZED_DIGITS],
     /// The base-10 exponent such that the value is `0.{digits} * 10^exponent`.
     exponent: i64,
 }
 
-/// Parse a DynamoDB number string into a normalized form for comparison.
+impl NormalizedNumber {
+    #[inline]
+    fn as_digits(&self) -> &[u8] {
+        &self.digits[..usize::from(self.len)]
+    }
+}
+
+/// Parse a DynamoDB number string into a stack-resident normalized form for
+/// comparison with zero heap allocations.
 ///
 /// Handles integers, decimals, and scientific notation (e.g., "1.5e10", "-3.14", "0.001").
 fn normalize_number(s: &str) -> NormalizedNumber {
@@ -200,64 +215,82 @@ fn normalize_number(s: &str) -> NormalizedNumber {
         (mantissa_str, "")
     };
 
-    // Collect all digits and compute the exponent.
-    // The number is `int_part.frac_part * 10^explicit_exp`.
-    // We normalize to `0.{all_digits} * 10^exponent`.
-    let mut all_digits: Vec<u8> = Vec::new();
-    for c in int_part.chars() {
-        if c.is_ascii_digit() {
-            all_digits.push(c as u8 - b'0');
+    let mut digits = [0u8; MAX_NORMALIZED_DIGITS];
+    let mut len: usize = 0;
+    let mut int_digits_len: i64 = 0;
+    let mut leading_zeros: i64 = 0;
+    let mut seen_nonzero = false;
+
+    for b in int_part.bytes() {
+        if b.is_ascii_digit() {
+            int_digits_len += 1;
+            let d = b - b'0';
+            if !seen_nonzero {
+                if d == 0 {
+                    leading_zeros += 1;
+                    continue;
+                }
+                seen_nonzero = true;
+            }
+            if len < MAX_NORMALIZED_DIGITS {
+                digits[len] = d;
+                len += 1;
+            }
         }
     }
-    // The exponent starts at int_part length (since we treat all digits as
-    // fractional: `0.{int_part}{frac_part} * 10^(len(int_part) + explicit_exp)`).
-    // Safety: digit string length is bounded by input and always far below i64::MAX.
-    #[allow(clippy::cast_possible_wrap)]
-    let int_digits_len = all_digits.len() as i64;
-    for c in frac_part.chars() {
-        if c.is_ascii_digit() {
-            all_digits.push(c as u8 - b'0');
+
+    for b in frac_part.bytes() {
+        if b.is_ascii_digit() {
+            let d = b - b'0';
+            if !seen_nonzero {
+                if d == 0 {
+                    leading_zeros += 1;
+                    continue;
+                }
+                seen_nonzero = true;
+            }
+            if len < MAX_NORMALIZED_DIGITS {
+                digits[len] = d;
+                len += 1;
+            }
         }
     }
 
-    let exponent = int_digits_len + explicit_exp;
-
-    // Strip leading zeros from all_digits, adjusting exponent.
-    let leading_zeros = all_digits.iter().take_while(|&&d| d == 0).count();
-    let digits: Vec<u8> = all_digits[leading_zeros..].to_vec();
-    // Safety: leading_zeros count is bounded by digit string length.
-    #[allow(clippy::cast_possible_wrap)]
-    let exponent = exponent - leading_zeros as i64;
-
-    // Strip trailing zeros from digits.
-    let mut digits = digits;
-    while digits.last() == Some(&0) {
-        digits.pop();
+    // Strip trailing zeros.
+    while len > 0 && digits[len - 1] == 0 {
+        len -= 1;
     }
 
-    // If no significant digits remain, the number is zero.
-    if digits.is_empty() {
+    if len == 0 {
         return NormalizedNumber {
             negative: false,
-            digits: Vec::new(),
+            len: 0,
+            digits,
             exponent: 0,
         };
     }
 
+    let exponent = int_digits_len
+        .saturating_add(explicit_exp)
+        .saturating_sub(leading_zeros);
+
+    #[allow(clippy::cast_possible_truncation)]
     NormalizedNumber {
         negative,
+        len: len as u8,
         digits,
         exponent,
     }
 }
 
-/// Compare two DynamoDB number strings with arbitrary precision.
+/// Compare two DynamoDB number strings with arbitrary precision and zero heap
+/// allocations.
 fn compare_number_strings(a: &str, b: &str) -> Ordering {
     let na = normalize_number(a);
     let nb = normalize_number(b);
 
-    let a_zero = na.digits.is_empty();
-    let b_zero = nb.digits.is_empty();
+    let a_zero = na.len == 0;
+    let b_zero = nb.len == 0;
 
     // Handle zeros.
     if a_zero && b_zero {
@@ -304,17 +337,7 @@ fn compare_magnitude(a: &NormalizedNumber, b: &NormalizedNumber) -> Ordering {
     }
 
     // Same exponent: compare digit-by-digit.
-    let max_len = a.digits.len().max(b.digits.len());
-    for i in 0..max_len {
-        let da = a.digits.get(i).copied().unwrap_or(0);
-        let db = b.digits.get(i).copied().unwrap_or(0);
-        match da.cmp(&db) {
-            Ordering::Equal => {}
-            other => return other,
-        }
-    }
-
-    Ordering::Equal
+    a.as_digits().cmp(b.as_digits())
 }
 
 impl PartialEq for SortableAttributeValue {
@@ -360,7 +383,7 @@ impl std::hash::Hash for SortableAttributeValue {
                 // (e.g., "1e2" and "100") produce the same hash.
                 let norm = normalize_number(n);
                 norm.negative.hash(state);
-                norm.digits.hash(state);
+                norm.as_digits().hash(state);
                 norm.exponent.hash(state);
             }
             Self::B(b) => b.hash(state),
@@ -433,11 +456,14 @@ impl SortKeyCondition {
 // StoredItem
 // ---------------------------------------------------------------------------
 
-/// An item stored in the table, containing all attributes.
+/// An item stored in the table, containing all attributes and its cached
+/// DynamoDB byte size so reads, pagination, and deletes avoid recomputation.
 #[derive(Debug, Clone)]
 struct StoredItem {
     /// The full set of attributes for this item, including key attributes.
     attributes: HashMap<String, AttributeValue>,
+    /// Precomputed DynamoDB item size in bytes.
+    size_bytes: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -490,6 +516,30 @@ impl TableStorage {
         self.total_size.load(AtomicOrdering::Relaxed)
     }
 
+    /// Returns the number of live partition buckets currently allocated.
+    #[must_use]
+    pub fn partition_count(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Visit every stored item with its primary key without cloning item payloads.
+    pub fn for_each_item(&self, mut f: impl FnMut(&PrimaryKey, &HashMap<String, AttributeValue>)) {
+        for entry in &self.data {
+            let pk = entry.key();
+            for (sk, stored) in entry.value() {
+                let primary_key = PrimaryKey {
+                    partition_key: pk.clone(),
+                    sort_key: if matches!(sk, SortableAttributeValue::Sentinel) {
+                        None
+                    } else {
+                        Some(sk.clone())
+                    },
+                };
+                f(&primary_key, &stored.attributes);
+            }
+        }
+    }
+
     /// Return all items in deterministic scan order for snapshot export.
     #[must_use]
     pub fn snapshot_items(&self) -> Vec<HashMap<String, AttributeValue>> {
@@ -524,7 +574,10 @@ impl TableStorage {
             .unwrap_or(SortableAttributeValue::Sentinel);
         let new_size = calculate_item_size(&item);
 
-        let stored = StoredItem { attributes: item };
+        let stored = StoredItem {
+            attributes: item,
+            size_bytes: new_size,
+        };
 
         let old_item = {
             let mut partition = self.data.entry(primary_key.partition_key).or_default();
@@ -532,7 +585,7 @@ impl TableStorage {
         };
 
         if let Some(old) = old_item {
-            let old_size = calculate_item_size(&old.attributes);
+            let old_size = old.size_bytes;
             // Update total size: add new, subtract old.
             self.total_size.fetch_add(new_size, AtomicOrdering::Relaxed);
             self.total_size.fetch_sub(old_size, AtomicOrdering::Relaxed);
@@ -563,22 +616,28 @@ impl TableStorage {
 
     /// Deletes an item by its primary key.
     ///
-    /// Returns the deleted item if it existed.
+    /// Returns the deleted item if it existed. Empty partitions are atomically
+    /// reclaimed from the underlying [`DashMap`] so unique-partition deletes do
+    /// not leak empty maps.
     pub fn delete_item(&self, key: &PrimaryKey) -> Option<HashMap<String, AttributeValue>> {
         let sort_key = key
             .sort_key
             .as_ref()
             .map_or(&SortableAttributeValue::Sentinel, |sk| sk);
 
-        let removed = {
+        let (removed, became_empty) = {
             let mut partition = self.data.get_mut(&key.partition_key)?;
-            // If the partition is now empty, we can clean it up later.
-            // For now, leave it to avoid holding the DashMap write lock
-            // longer than necessary.
-            partition.remove(sort_key)?
+            let item = partition.remove(sort_key)?;
+            (item, partition.is_empty())
         };
 
-        let size = calculate_item_size(&removed.attributes);
+        if became_empty {
+            let _ = self
+                .data
+                .remove_if(&key.partition_key, |_, partition| partition.is_empty());
+        }
+
+        let size = removed.size_bytes;
         self.item_count.fetch_sub(1, AtomicOrdering::Relaxed);
         self.total_size.fetch_sub(size, AtomicOrdering::Relaxed);
         debug!(size, "deleted item");
@@ -607,22 +666,26 @@ impl TableStorage {
             return (Vec::new(), None);
         };
 
-        let all_items = collect_matching_items(
+        // Only collect up to `limit + 1` entries from the BTreeMap so bounded
+        // queries (e.g. `Limit = 1`) run in O(log N + K) instead of O(N).
+        let effective_limit = limit.unwrap_or(usize::MAX);
+        let probe_limit = limit.map(|l| l.saturating_add(1));
+
+        let matching = collect_matching_items(
             &partition,
             sort_condition,
             scan_forward,
-            None, // collect all matching items first
+            probe_limit,
             exclusive_start_key,
         );
 
-        // Apply the 1 MB size cap and optional count limit.
-        let effective_limit = limit.unwrap_or(usize::MAX);
-        let mut selected: Vec<&StoredItem> = Vec::new();
+        let mut selected: Vec<&StoredItem> =
+            Vec::with_capacity(matching.len().min(effective_limit));
         let mut cumulative_size: u64 = 0;
         let mut size_limited = false;
 
-        for item in all_items.iter().take(effective_limit) {
-            let item_size = calculate_item_size(&item.attributes);
+        for item in matching.iter().take(effective_limit) {
+            let item_size = item.size_bytes;
             // Always include at least one item even if it exceeds 1 MB on its
             // own, matching DynamoDB behaviour.
             if !selected.is_empty() && cumulative_size + item_size > MAX_RESPONSE_BYTES {
@@ -634,7 +697,7 @@ impl TableStorage {
         }
 
         let count_limited =
-            !size_limited && selected.len() == effective_limit && effective_limit < all_items.len();
+            !size_limited && selected.len() == effective_limit && matching.len() > effective_limit;
         let has_more = size_limited || count_limited;
 
         let last_key = if has_more {
@@ -675,99 +738,107 @@ impl TableStorage {
         /// DynamoDB caps a single Scan/Query response at 1 MB.
         const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
-        // Collect all items sorted deterministically by partition key then sort key.
-        let mut all_items: Vec<(AttributeValue, SortableAttributeValue, &StoredItem)> = Vec::new();
-
-        // We need to hold all partition refs alive while iterating.
-        // Collect partition keys first, then iterate in sorted order.
-        let mut partition_entries: Vec<_> = self.data.iter().collect();
-        // Sort partitions deterministically by partition key display string.
-        partition_entries.sort_by(|a, b| format!("{}", a.key()).cmp(&format!("{}", b.key())));
-
-        // For parallel scan, filter partitions by segment assignment.
+        // Collect partition refs and sort deterministically without heap string
+        // formatting on every comparator call.
         let parallel_filter = segment.zip(total_segments);
-
-        for entry in &partition_entries {
-            // When parallel scan is active, skip partitions not assigned to this segment.
-            if let Some((seg, total)) = parallel_filter {
-                let pk_hash = partition_key_segment(entry.key(), total);
-                if pk_hash != seg {
-                    continue;
-                }
-            }
-            for (sk, item) in entry.value() {
-                all_items.push((entry.key().clone(), sk.clone(), item));
-            }
-        }
-
-        // Apply exclusive_start_key: skip items up to and including the start key.
-        let start_idx = if let Some(start_key) = exclusive_start_key {
-            let start_sk = start_key
-                .sort_key
-                .as_ref()
-                .map_or(&SortableAttributeValue::Sentinel, |sk| sk);
-
-            all_items
-                .iter()
-                .position(|(pk, sk, _)| *pk == start_key.partition_key && *sk == *start_sk)
-                .map_or(0, |idx| idx + 1)
-        } else {
-            0
-        };
+        let mut partition_entries: Vec<_> = self
+            .data
+            .iter()
+            .filter(|entry| {
+                parallel_filter
+                    .is_none_or(|(seg, total)| partition_key_segment(entry.key(), total) == seg)
+            })
+            .collect();
+        partition_entries.sort_by(|a, b| compare_partition_keys(a.key(), b.key()));
 
         let effective_limit = limit.unwrap_or(usize::MAX);
-
-        // Select items respecting both the count limit and the 1 MB size cap.
-        let mut selected: Vec<&(AttributeValue, SortableAttributeValue, &StoredItem)> = Vec::new();
+        let mut selected: Vec<HashMap<String, AttributeValue>> = Vec::new();
+        let mut last_selected_key: Option<(AttributeValue, SortableAttributeValue)> = None;
         let mut cumulative_size: u64 = 0;
-        let mut size_limited = false;
+        let mut has_more = false;
 
-        for entry in all_items.iter().skip(start_idx).take(effective_limit) {
-            let item_size = calculate_item_size(&entry.2.attributes);
-            // Always include at least one item even if it exceeds 1 MB on its
-            // own, matching DynamoDB behaviour.
-            if !selected.is_empty() && cumulative_size + item_size > MAX_RESPONSE_BYTES {
-                size_limited = true;
-                break;
+        let start_sk = exclusive_start_key.map(|k| {
+            k.sort_key
+                .as_ref()
+                .unwrap_or(&SortableAttributeValue::Sentinel)
+        });
+
+        'outer: for entry in &partition_entries {
+            let pk = entry.key();
+            if let Some(start_key) = exclusive_start_key {
+                match compare_partition_keys(pk, &start_key.partition_key) {
+                    Ordering::Less => continue,
+                    Ordering::Equal => {
+                        let start = start_sk.unwrap_or(&SortableAttributeValue::Sentinel);
+                        for (sk, item) in entry
+                            .value()
+                            .range((Bound::Excluded(start.clone()), Bound::Unbounded))
+                        {
+                            if selected.len() >= effective_limit {
+                                has_more = true;
+                                break 'outer;
+                            }
+                            if !selected.is_empty()
+                                && cumulative_size + item.size_bytes > MAX_RESPONSE_BYTES
+                            {
+                                has_more = true;
+                                break 'outer;
+                            }
+                            cumulative_size += item.size_bytes;
+                            selected.push(item.attributes.clone());
+                            last_selected_key = Some((pk.clone(), sk.clone()));
+                        }
+                        continue;
+                    }
+                    Ordering::Greater => {}
+                }
             }
-            cumulative_size += item_size;
-            selected.push(entry);
+
+            for (sk, item) in entry.value() {
+                if selected.len() >= effective_limit {
+                    has_more = true;
+                    break 'outer;
+                }
+                if !selected.is_empty() && cumulative_size + item.size_bytes > MAX_RESPONSE_BYTES {
+                    has_more = true;
+                    break 'outer;
+                }
+                cumulative_size += item.size_bytes;
+                selected.push(item.attributes.clone());
+                last_selected_key = Some((pk.clone(), sk.clone()));
+            }
         }
 
-        let count_limited = !size_limited
-            && selected.len() == effective_limit
-            && start_idx + effective_limit < all_items.len();
-        let has_more = size_limited || count_limited;
-
         let last_key = if has_more {
-            selected.last().map(|(pk, sk, _)| {
-                PrimaryKey {
-                    partition_key: pk.clone(),
-                    sort_key: sk.to_attribute_value().map(|av| {
-                        // This conversion is safe because we know the sort key
-                        // came from a valid SortableAttributeValue.
-                        SortableAttributeValue::from_attribute_value(
-                            &self
-                                .key_schema
-                                .sort_key
-                                .as_ref()
-                                .map_or_else(String::new, |k| k.name.clone()),
-                            &av,
-                        )
-                        .unwrap_or(SortableAttributeValue::Sentinel)
-                    }),
-                }
+            last_selected_key.map(|(pk, sk)| PrimaryKey {
+                partition_key: pk,
+                sort_key: if matches!(sk, SortableAttributeValue::Sentinel) {
+                    None
+                } else {
+                    Some(sk)
+                },
             })
         } else {
             None
         };
 
-        let result: Vec<_> = selected
-            .into_iter()
-            .map(|(_, _, item)| item.attributes.clone())
-            .collect();
+        (selected, last_key)
+    }
+}
 
-        (result, last_key)
+/// Deterministic zero-allocation ordering for partition keys (`S`, `N`, `B`).
+fn compare_partition_keys(a: &AttributeValue, b: &AttributeValue) -> Ordering {
+    match (a, b) {
+        (AttributeValue::S(x), AttributeValue::S(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (AttributeValue::N(x), AttributeValue::N(y)) => compare_number_strings(x, y),
+        (AttributeValue::B(x), AttributeValue::B(y)) => x.as_ref().cmp(y.as_ref()),
+        (AttributeValue::S(_), _) => Ordering::Less,
+        (_, AttributeValue::S(_)) => Ordering::Greater,
+        (AttributeValue::N(_), _) => Ordering::Less,
+        (_, AttributeValue::N(_)) => Ordering::Greater,
+        (AttributeValue::B(_), _) => Ordering::Less,
+        (_, AttributeValue::B(_)) => Ordering::Greater,
+        _ => Ordering::Equal,
     }
 }
 

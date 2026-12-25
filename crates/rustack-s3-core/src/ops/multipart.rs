@@ -42,7 +42,7 @@ use crate::{
 /// must be at least this size per the S3 specification.
 const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
 
-use super::bucket::to_model_owner;
+use super::{bucket::to_model_owner, object::check_put_preconditions};
 
 // AWS S3 DTOs use signed integers (i32/i64) for inherently non-negative values.
 // These handler methods must remain async for consistency.
@@ -250,7 +250,7 @@ impl RustackS3 {
         }
         let compute = |algorithm| -> Result<String, S3ServiceError> {
             match &staged {
-                Some(upload) => upload.checksum(algorithm).map(str::to_owned),
+                Some(upload) => upload.checksum(algorithm),
                 None => Ok(compute_checksum(algorithm, &body_data)),
             }
         };
@@ -526,7 +526,6 @@ impl RustackS3 {
                     prepared
                         .staged_checksum(algo)
                         .map_err(S3ServiceError::into_s3_error)?
-                        .to_owned()
                 } else {
                     // Collect part checksums in order for composite calculation.
                     let part_checksums: Vec<String> = part_numbers
@@ -583,6 +582,12 @@ impl RustackS3 {
 
         let write_result = {
             let mut store = bucket.objects.write();
+            check_put_preconditions(
+                &store,
+                &key,
+                input.if_match.as_deref(),
+                input.if_none_match.as_deref(),
+            )?;
             let result = self
                 .storage
                 .publish_object(&bucket_name, &key, &version_id, prepared);
@@ -927,5 +932,118 @@ mod tests {
     fn test_should_fail_on_empty_bucket() {
         let result = parse_copy_source("/");
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_should_enforce_if_none_match_and_if_match_on_complete_multipart_upload() {
+        use bytes::Bytes;
+        use rustack_s3_model::{
+            input::{CreateBucketInput, PutObjectInput},
+            request::StreamingBlob,
+            types::{CompletedMultipartUpload, CompletedPart},
+        };
+
+        let s3 = RustackS3::new(crate::S3Config::default());
+        s3.handle_create_bucket(CreateBucketInput {
+            bucket: "mpu-cond".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Seed an existing object at the target key.
+        let existing = s3
+            .handle_put_object(PutObjectInput {
+                bucket: "mpu-cond".to_owned(),
+                key: "manifest.json".to_owned(),
+                body: Some(StreamingBlob::new(Bytes::from_static(b"v1"))),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let existing_etag = existing.e_tag.unwrap();
+
+        let created = s3
+            .handle_create_multipart_upload(CreateMultipartUploadInput {
+                bucket: "mpu-cond".to_owned(),
+                key: "manifest.json".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let upload_id = created.upload_id.unwrap();
+
+        let part = s3
+            .handle_upload_part(UploadPartInput {
+                bucket: "mpu-cond".to_owned(),
+                key: "manifest.json".to_owned(),
+                part_number: 1,
+                upload_id: upload_id.clone(),
+                body: Some(StreamingBlob::new(Bytes::from_static(b"v2-body"))),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let part_etag = part.e_tag.unwrap();
+
+        // If-None-Match: * fails with PreconditionFailed because key already exists.
+        let err = s3
+            .handle_complete_multipart_upload(CompleteMultipartUploadInput {
+                bucket: "mpu-cond".to_owned(),
+                key: "manifest.json".to_owned(),
+                upload_id: upload_id.clone(),
+                if_none_match: Some("*".to_owned()),
+                multipart_upload: Some(CompletedMultipartUpload {
+                    parts: vec![CompletedPart {
+                        e_tag: Some(part_etag.clone()),
+                        part_number: Some(1),
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, S3ErrorCode::PreconditionFailed);
+
+        // Wrong If-Match fails with PreconditionFailed, keeping the upload intact.
+        let err = s3
+            .handle_complete_multipart_upload(CompleteMultipartUploadInput {
+                bucket: "mpu-cond".to_owned(),
+                key: "manifest.json".to_owned(),
+                upload_id: upload_id.clone(),
+                if_match: Some("\"stale-etag\"".to_owned()),
+                multipart_upload: Some(CompletedMultipartUpload {
+                    parts: vec![CompletedPart {
+                        e_tag: Some(part_etag.clone()),
+                        part_number: Some(1),
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, S3ErrorCode::PreconditionFailed);
+
+        // Matching If-Match succeeds and atomically replaces the object.
+        let completed = s3
+            .handle_complete_multipart_upload(CompleteMultipartUploadInput {
+                bucket: "mpu-cond".to_owned(),
+                key: "manifest.json".to_owned(),
+                upload_id,
+                if_match: Some(existing_etag),
+                multipart_upload: Some(CompletedMultipartUpload {
+                    parts: vec![CompletedPart {
+                        e_tag: Some(part_etag),
+                        part_number: Some(1),
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(completed.e_tag.is_some());
     }
 }

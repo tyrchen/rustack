@@ -32,19 +32,14 @@ pub enum S3ResponseBody {
 }
 
 impl S3ResponseBody {
-    /// Open a validated immutable object range without reading it into memory.
+    /// Open a validated immutable object range without reading on-disk payloads
+    /// into memory; in-memory staged objects are sliced zero-copy.
     /// # Errors
     /// Returns file-open/seek or budget validation failures.
     pub async fn from_staged(
         read: rustack_s3_core::storage::StagedRead,
     ) -> Result<Self, std::io::Error> {
         use tokio::io::AsyncSeekExt as _;
-        let mut file = read.upload.open().await?;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            file.seek(std::io::SeekFrom::Start(read.offset)),
-        )
-        .await??;
         if read
             .offset
             .checked_add(read.length)
@@ -55,6 +50,17 @@ impl S3ResponseBody {
                 "invalid stored object range",
             ));
         }
+        if let Some(bytes) = read.upload.as_bytes() {
+            let start = usize::try_from(read.offset).map_err(std::io::Error::other)?;
+            let end = usize::try_from(read.offset + read.length).map_err(std::io::Error::other)?;
+            return Ok(Self::Buffered(Full::new(bytes.slice(start..end))));
+        }
+        let mut file = read.upload.open().await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            file.seek(std::io::SeekFrom::Start(read.offset)),
+        )
+        .await??;
         let budget = rustack_core::http::BodyBudget::s3_object();
         let body = FileBody {
             file,
@@ -190,10 +196,11 @@ mod tests {
         use http_body_util::BodyExt;
         use rustack_s3_core::storage::{StagedRead, UploadWriter};
         let data = vec![42; 200_000];
-        let mut writer = UploadWriter::new().await.unwrap();
+        // Force on-disk staging (memory_threshold = 0) to verify bounded file streaming.
+        let mut writer = UploadWriter::with_options(0, UploadWriter::ALL_CHECKSUMS, false);
         writer.write(&data).await.unwrap();
         let upload = Arc::new(writer.finish().await.unwrap());
-        let path = upload.path().to_owned();
+        let path = upload.path().expect("disk spill path").to_owned();
         let mut body = S3ResponseBody::from_staged(StagedRead {
             upload,
             offset: 10,
@@ -210,7 +217,36 @@ mod tests {
         }
         assert_eq!(count, 150_000);
         drop(body);
+        // On-disk TempPath unlink runs asynchronously via spawn_blocking; yield to let it complete.
+        tokio::task::yield_now().await;
+        for _ in 0..20 {
+            if !path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_should_serve_in_memory_staged_range_zero_copy() {
+        use std::sync::Arc;
+
+        use http_body_util::BodyExt;
+        use rustack_s3_core::storage::{StagedRead, UploadWriter};
+        let mut writer = UploadWriter::new().await.unwrap();
+        writer.write(b"0123456789abcdef").await.unwrap();
+        let upload = Arc::new(writer.finish().await.unwrap());
+        assert!(upload.path().is_none(), "small object must stay in memory");
+        let body = S3ResponseBody::from_staged(StagedRead {
+            upload,
+            offset: 4,
+            length: 6,
+        })
+        .await
+        .unwrap();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), b"456789");
     }
 
     #[test]

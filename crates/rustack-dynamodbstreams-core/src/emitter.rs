@@ -79,8 +79,7 @@ impl StreamLifecycle for DynamoDBStreamLifecycleManager {
     }
 
     fn on_table_deleted(&self, table_name: &str) {
-        self.store.disable_stream(table_name);
-        self.store.remove_stream(table_name);
+        self.store.detach_table_stream(table_name);
     }
 
     fn get_stream_arn(&self, table_name: &str) -> Option<String> {

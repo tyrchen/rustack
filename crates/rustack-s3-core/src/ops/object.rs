@@ -83,8 +83,74 @@ fn lookup_object<'a>(
     })
 }
 
+/// Evaluate conditional read preconditions (`If-Match`, `If-Unmodified-Since`,
+/// `If-None-Match`, `If-Modified-Since`) following RFC 9110 §13.2.2 and AWS S3
+/// precedence rules.
+fn check_read_preconditions(
+    etag: &str,
+    last_modified: chrono::DateTime<chrono::Utc>,
+    if_match: Option<&str>,
+    if_unmodified_since: Option<chrono::DateTime<chrono::Utc>>,
+    if_none_match: Option<&str>,
+    if_modified_since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(), S3Error> {
+    let obj_secs = last_modified.timestamp();
+
+    if let Some(if_match) = if_match {
+        if !is_valid_if_match(etag, if_match) {
+            return Err(S3ServiceError::PreconditionFailed.into_s3_error());
+        }
+    } else if let Some(unmodified_since) = if_unmodified_since {
+        if obj_secs > unmodified_since.timestamp() {
+            return Err(S3ServiceError::PreconditionFailed.into_s3_error());
+        }
+    }
+
+    if let Some(if_none_match) = if_none_match {
+        if !is_valid_if_none_match(etag, if_none_match) {
+            return Err(S3ServiceError::NotModified.into_s3_error());
+        }
+    } else if let Some(modified_since) = if_modified_since {
+        if obj_secs <= modified_since.timestamp() {
+            return Err(S3ServiceError::NotModified.into_s3_error());
+        }
+    }
+
+    Ok(())
+}
+
+/// Evaluate `CopyObject` source preconditions (`x-amz-copy-source-if-*`).
+///
+/// Unlike `GetObject`/`HeadObject`, AWS S3 returns `412 PreconditionFailed`
+/// whenever ANY copy-source precondition fails (including `CopySourceIfNoneMatch`
+/// and `CopySourceIfModifiedSince`).
+fn check_copy_source_preconditions(
+    etag: &str,
+    last_modified: chrono::DateTime<chrono::Utc>,
+    if_match: Option<&str>,
+    if_unmodified_since: Option<chrono::DateTime<chrono::Utc>>,
+    if_none_match: Option<&str>,
+    if_modified_since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(), S3Error> {
+    check_read_preconditions(
+        etag,
+        last_modified,
+        if_match,
+        if_unmodified_since,
+        if_none_match,
+        if_modified_since,
+    )
+    .map_err(|err| {
+        if err.code == S3ErrorCode::NotModified {
+            S3ServiceError::PreconditionFailed.into_s3_error()
+        } else {
+            err
+        }
+    })
+}
+
 /// Evaluate write preconditions against the current version while holding the object lock.
-fn check_put_preconditions(
+pub(crate) fn check_put_preconditions(
     store: &ObjectStore,
     key: &str,
     if_match: Option<&str>,
@@ -330,7 +396,9 @@ impl RustackS3 {
         let key = input.key;
         let version_id_param = input.version_id;
         let if_match_param = input.if_match;
+        let if_unmodified_since_param = input.if_unmodified_since;
         let if_none_match_param = input.if_none_match;
+        let if_modified_since_param = input.if_modified_since;
         let range_param = input.range;
         let checksum_mode = input.checksum_mode;
 
@@ -365,16 +433,14 @@ impl RustackS3 {
             let obj = lookup_object(&store, &key, version_id_param.as_deref())?;
 
             // Conditional request checks.
-            if let Some(ref if_match) = if_match_param {
-                if !is_valid_if_match(&obj.etag, if_match) {
-                    return Err(S3ServiceError::PreconditionFailed.into_s3_error());
-                }
-            }
-            if let Some(ref if_none_match) = if_none_match_param {
-                if !is_valid_if_none_match(&obj.etag, if_none_match) {
-                    return Err(S3ServiceError::NotModified.into_s3_error());
-                }
-            }
+            check_read_preconditions(
+                &obj.etag,
+                obj.last_modified,
+                if_match_param.as_deref(),
+                if_unmodified_since_param,
+                if_none_match_param.as_deref(),
+                if_modified_since_param,
+            )?;
 
             let version_id_opt = if obj.version_id == "null" {
                 None
@@ -534,6 +600,33 @@ impl RustackS3 {
         let store = bucket.objects.read();
         let obj = lookup_object(&store, &key, version_id_param.as_deref())?;
 
+        // Conditional request checks (matching GetObject semantics).
+        check_read_preconditions(
+            &obj.etag,
+            obj.last_modified,
+            input.if_match.as_deref(),
+            input.if_unmodified_since,
+            input.if_none_match.as_deref(),
+            input.if_modified_since,
+        )?;
+
+        // Parse range header if provided.
+        let range = if let Some(ref range_value) = input.range {
+            let (start, end) =
+                parse_range_header(range_value, obj.size).map_err(S3ServiceError::into_s3_error)?;
+            Some((start, end))
+        } else {
+            None
+        };
+
+        let (content_length, content_range) = match range {
+            Some((start, end)) => (
+                end.saturating_sub(start).saturating_add(1) as i64,
+                Some(format!("bytes {start}-{end}/{}", obj.size)),
+            ),
+            None => (obj.size as i64, None),
+        };
+
         let obj_version_id = if obj.version_id == "null" {
             None
         } else {
@@ -553,11 +646,12 @@ impl RustackS3 {
             obj.metadata.user_metadata.clone()
         };
 
-        // Only return checksums when ChecksumMode=ENABLED (matching AWS behavior).
+        // Only return checksums when ChecksumMode=ENABLED (matching AWS behavior)
+        // and the request is for the full object (not a range request).
         let checksum_enabled = checksum_mode
             .as_ref()
             .is_some_and(|m| m.as_str() == "ENABLED");
-        let cksum = if checksum_enabled {
+        let cksum = if checksum_enabled && range.is_none() {
             obj.checksum.as_ref().map(checksum_to_fields)
         } else {
             None
@@ -575,7 +669,8 @@ impl RustackS3 {
                 .or(obj.metadata.content_disposition.clone()),
             content_encoding: override_content_encoding.or(obj.metadata.content_encoding.clone()),
             content_language: override_content_language.or(obj.metadata.content_language.clone()),
-            content_length: Some(obj.size as i64),
+            content_length: Some(content_length),
+            content_range,
             content_type: override_content_type.or(content_type),
             expires: override_expires.map(|dt| dt.to_rfc2822()),
             e_tag: Some(obj.etag.clone()),
@@ -680,51 +775,57 @@ impl RustackS3 {
 
         let mut deleted: Vec<DeletedObject> = Vec::with_capacity(objects.len());
         let mut errors: Vec<rustack_s3_model::types::Error> = Vec::new();
+        let mut storage_deletes: Vec<(String, String)> = Vec::with_capacity(objects.len());
 
-        for obj_id in objects {
-            let key = obj_id.key;
-            let version_id = obj_id.version_id;
+        // Acquire the bucket metadata write lock once for the whole batch
+        // instead of re-acquiring up to 1,000 times, then remove object payloads
+        // from storage outside the metadata lock.
+        {
+            let mut store = bucket.objects.write();
+            for obj_id in objects {
+                let key = obj_id.key;
+                let version_id = obj_id.version_id;
 
-            if let Some(ref vid) = version_id {
-                // Delete a specific version.
-                let mut store = bucket.objects.write();
-                if let Err(lock_err) = check_object_lock_for_delete(&store, &key, vid, bypass) {
-                    errors.push(rustack_s3_model::types::Error {
-                        code: Some(lock_err.code.as_str().to_owned()),
+                if let Some(ref vid) = version_id {
+                    if let Err(lock_err) = check_object_lock_for_delete(&store, &key, vid, bypass) {
+                        errors.push(rustack_s3_model::types::Error {
+                            code: Some(lock_err.code.as_str().to_owned()),
+                            key: Some(key),
+                            message: Some(lock_err.message),
+                            version_id: Some(vid.clone()),
+                        });
+                        continue;
+                    }
+                    let removed = store.delete_version(&key, vid);
+                    if let Some(ref version) = removed {
+                        storage_deletes.push((key.clone(), version.version_id().to_owned()));
+                    }
+                    let is_dm = removed
+                        .as_ref()
+                        .is_some_and(crate::state::object::ObjectVersion::is_delete_marker);
+                    deleted.push(DeletedObject {
+                        delete_marker: if is_dm { Some(true) } else { None },
+                        delete_marker_version_id: if is_dm { Some(vid.clone()) } else { None },
                         key: Some(key),
-                        message: Some(lock_err.message),
                         version_id: Some(vid.clone()),
                     });
-                    continue;
+                } else {
+                    let (dm_id, _had) = store.delete_versioned(&key, &InternalOwner::default());
+                    if dm_id.is_none() {
+                        storage_deletes.push((key.clone(), "null".to_owned()));
+                    }
+                    deleted.push(DeletedObject {
+                        delete_marker: dm_id.as_ref().map(|_| true),
+                        delete_marker_version_id: dm_id.clone(),
+                        key: Some(key),
+                        version_id: dm_id,
+                    });
                 }
-                let removed = store.delete_version(&key, vid);
-                if let Some(ref version) = removed {
-                    self.storage
-                        .delete_object(&bucket_name, &key, version.version_id());
-                }
-                let is_dm = removed
-                    .as_ref()
-                    .is_some_and(crate::state::object::ObjectVersion::is_delete_marker);
-                deleted.push(DeletedObject {
-                    delete_marker: if is_dm { Some(true) } else { None },
-                    delete_marker_version_id: if is_dm { Some(vid.clone()) } else { None },
-                    key: Some(key),
-                    version_id: Some(vid.clone()),
-                });
-            } else {
-                // Delete without version.
-                let mut store = bucket.objects.write();
-                let (dm_id, _had) = store.delete_versioned(&key, &InternalOwner::default());
-                if dm_id.is_none() {
-                    self.storage.delete_object(&bucket_name, &key, "null");
-                }
-                deleted.push(DeletedObject {
-                    delete_marker: dm_id.as_ref().map(|_| true),
-                    delete_marker_version_id: dm_id.clone(),
-                    key: Some(key),
-                    version_id: dm_id,
-                });
             }
+        }
+
+        for (key, version_id) in storage_deletes {
+            self.storage.delete_object(&bucket_name, &key, &version_id);
         }
 
         debug!(
@@ -780,6 +881,15 @@ impl RustackS3 {
                     .into_s3_error()
                 })?
             };
+
+            check_copy_source_preconditions(
+                &src_obj.etag,
+                src_obj.last_modified,
+                input.copy_source_if_match.as_deref(),
+                input.copy_source_if_unmodified_since,
+                input.copy_source_if_none_match.as_deref(),
+                input.copy_source_if_modified_since,
+            )?;
 
             (
                 src_obj.metadata.clone(),
@@ -847,6 +957,12 @@ impl RustackS3 {
             .map_err(S3ServiceError::into_s3_error)?;
         let write_result = {
             let mut store = dst_bucket_ref.objects.write();
+            check_put_preconditions(
+                &store,
+                &dst_key,
+                input.if_match.as_deref(),
+                input.if_none_match.as_deref(),
+            )?;
             let result =
                 self.storage
                     .publish_object(&dst_bucket, &dst_key, &dst_version_id, prepared);
@@ -1055,7 +1171,7 @@ fn resolve_put_checksum(
     body: &[u8],
 ) -> Result<ChecksumData, S3ServiceError> {
     let compute = |algorithm| match upload {
-        Some(upload) => upload.checksum(algorithm).map(str::to_owned),
+        Some(upload) => upload.checksum(algorithm),
         None => Ok(compute_checksum(algorithm, body)),
     };
     if let Some(checksum) = extract_checksum_from_put(input)? {
@@ -1337,6 +1453,118 @@ mod tests {
         assert!(vid.is_none());
     }
 
+    #[tokio::test]
+    async fn test_should_support_range_and_preconditions_on_head_and_get_object() {
+        let provider = RustackS3::new(S3Config::default());
+        provider
+            .handle_create_bucket(rustack_s3_model::input::CreateBucketInput {
+                bucket: "range-test".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let put = provider
+            .handle_put_object(PutObjectInput {
+                bucket: "range-test".to_owned(),
+                key: "obj.bin".to_owned(),
+                body: Some(StreamingBlob::new(Bytes::from_static(b"0123456789abcdef"))),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let etag = put.e_tag.clone().unwrap();
+
+        // Range GET produces content_range and sliced body.
+        let get_range = provider
+            .handle_get_object(GetObjectInput {
+                bucket: "range-test".to_owned(),
+                key: "obj.bin".to_owned(),
+                range: Some("bytes=4-9".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(get_range.content_range.as_deref(), Some("bytes 4-9/16"));
+        assert_eq!(get_range.content_length, Some(6));
+        assert_eq!(get_range.body.unwrap().data.as_ref(), b"456789");
+
+        // Range HEAD mirrors Range GET headers.
+        let head_range = provider
+            .handle_head_object(HeadObjectInput {
+                bucket: "range-test".to_owned(),
+                key: "obj.bin".to_owned(),
+                range: Some("bytes=4-9".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(head_range.content_range.as_deref(), Some("bytes 4-9/16"));
+        assert_eq!(head_range.content_length, Some(6));
+
+        // Invalid range on HEAD returns 416 InvalidRange.
+        let head_invalid_range = provider
+            .handle_head_object(HeadObjectInput {
+                bucket: "range-test".to_owned(),
+                key: "obj.bin".to_owned(),
+                range: Some("bytes=100-200".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(head_invalid_range.code, S3ErrorCode::InvalidRange);
+
+        // Conditional headers on HEAD and GET: If-Match / If-None-Match / date preconditions.
+        let past = Utc::now() - chrono::Duration::hours(1);
+        let future = Utc::now() + chrono::Duration::hours(1);
+
+        let err_unmod = provider
+            .handle_head_object(HeadObjectInput {
+                bucket: "range-test".to_owned(),
+                key: "obj.bin".to_owned(),
+                if_unmodified_since: Some(past),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_unmod.code, S3ErrorCode::PreconditionFailed);
+
+        // If-Match present and matching overrides failing If-Unmodified-Since per RFC 9110.
+        let ok_override = provider
+            .handle_get_object(GetObjectInput {
+                bucket: "range-test".to_owned(),
+                key: "obj.bin".to_owned(),
+                if_match: Some(etag.clone()),
+                if_unmodified_since: Some(past),
+                ..Default::default()
+            })
+            .await;
+        assert!(ok_override.is_ok());
+
+        // If-Modified-Since in the future triggers 304 NotModified.
+        let err_not_mod = provider
+            .handle_head_object(HeadObjectInput {
+                bucket: "range-test".to_owned(),
+                key: "obj.bin".to_owned(),
+                if_modified_since: Some(future),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_not_mod.code, S3ErrorCode::NotModified);
+
+        // If-None-Match non-matching overrides If-Modified-Since per RFC 9110.
+        let ok_none_match = provider
+            .handle_head_object(HeadObjectInput {
+                bucket: "range-test".to_owned(),
+                key: "obj.bin".to_owned(),
+                if_none_match: Some("\"different\"".to_owned()),
+                if_modified_since: Some(future),
+                ..Default::default()
+            })
+            .await;
+        assert!(ok_none_match.is_ok());
+    }
+
     #[test]
     fn test_should_parse_copy_source_with_leading_slash() {
         let (bucket, key, vid) = parse_copy_source("/my-bucket/my-key").unwrap();
@@ -1410,5 +1638,107 @@ mod tests {
         let tags = parse_tagging_header("key1");
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0], ("key1".to_owned(), String::new()));
+    }
+
+    #[tokio::test]
+    async fn test_should_enforce_copy_object_source_and_destination_preconditions() {
+        use rustack_s3_model::input::CreateBucketInput;
+
+        let s3 = RustackS3::new(crate::S3Config::default());
+        s3.handle_create_bucket(CreateBucketInput {
+            bucket: "copy-cond".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let put_src = s3
+            .handle_put_object(PutObjectInput {
+                bucket: "copy-cond".to_owned(),
+                key: "src.txt".to_owned(),
+                body: Some(StreamingBlob::new(Bytes::from_static(b"source"))),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let src_etag = put_src.e_tag.unwrap();
+
+        // CopySourceIfMatch mismatch -> 412 PreconditionFailed.
+        let err = s3
+            .handle_copy_object(CopyObjectInput {
+                bucket: "copy-cond".to_owned(),
+                key: "dst.txt".to_owned(),
+                copy_source: "/copy-cond/src.txt".to_owned(),
+                copy_source_if_match: Some("\"wrong-etag\"".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, S3ErrorCode::PreconditionFailed);
+
+        // CopySourceIfNoneMatch matching source ETag -> 412 PreconditionFailed (not 304).
+        let err = s3
+            .handle_copy_object(CopyObjectInput {
+                bucket: "copy-cond".to_owned(),
+                key: "dst.txt".to_owned(),
+                copy_source: "/copy-cond/src.txt".to_owned(),
+                copy_source_if_none_match: Some(src_etag.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, S3ErrorCode::PreconditionFailed);
+
+        // CopySourceIfModifiedSince in the future -> 412 PreconditionFailed.
+        let err = s3
+            .handle_copy_object(CopyObjectInput {
+                bucket: "copy-cond".to_owned(),
+                key: "dst.txt".to_owned(),
+                copy_source: "/copy-cond/src.txt".to_owned(),
+                copy_source_if_modified_since: Some(Utc::now() + chrono::Duration::hours(1)),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, S3ErrorCode::PreconditionFailed);
+
+        // CopySourceIfUnmodifiedSince in the past -> 412 PreconditionFailed.
+        let err = s3
+            .handle_copy_object(CopyObjectInput {
+                bucket: "copy-cond".to_owned(),
+                key: "dst.txt".to_owned(),
+                copy_source: "/copy-cond/src.txt".to_owned(),
+                copy_source_if_unmodified_since: Some(Utc::now() - chrono::Duration::hours(1)),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, S3ErrorCode::PreconditionFailed);
+
+        // Matching CopySourceIfMatch + destination If-None-Match: * succeeds once.
+        s3.handle_copy_object(CopyObjectInput {
+            bucket: "copy-cond".to_owned(),
+            key: "dst.txt".to_owned(),
+            copy_source: "/copy-cond/src.txt".to_owned(),
+            copy_source_if_match: Some(src_etag.clone()),
+            if_none_match: Some("*".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Second copy with destination If-None-Match: * fails with 412 PreconditionFailed.
+        let err = s3
+            .handle_copy_object(CopyObjectInput {
+                bucket: "copy-cond".to_owned(),
+                key: "dst.txt".to_owned(),
+                copy_source: "/copy-cond/src.txt".to_owned(),
+                copy_source_if_match: Some(src_etag),
+                if_none_match: Some("*".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, S3ErrorCode::PreconditionFailed);
     }
 }
