@@ -136,6 +136,7 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 
 # Serialization
+config = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ciborium = { workspace = true }

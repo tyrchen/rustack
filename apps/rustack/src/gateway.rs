@@ -27,6 +27,7 @@ use hyper::{
 use rustack_core::{
     faults::{FaultAction, FaultContext, FaultRegistry},
     finops::{FinOpsSample, FinOpsTracker},
+    health_guard::BenchmarkHealthGuard,
     http::{BodyBudget, BudgetedBody},
     iam_eval::{IamDecision, IamEvalContext, IamEvaluator},
     metrics::GatewayMetrics,
@@ -34,6 +35,8 @@ use rustack_core::{
     recorder::{RecordedRequest, RequestRecorder},
     settings::RuntimeBudgets,
     telemetry::RequestTelemetry,
+    tenant::NamespaceRegistry,
+    trace_ctx::{TraceContext, TraceSpan, TraceStore},
 };
 #[cfg(feature = "lambda")]
 use rustack_lambda_core::docker::{GatewayInstanceId, GatewayReply};
@@ -96,6 +99,9 @@ impl GatewayService {
             physics: Arc::new(PhysicsEngine::default()),
             finops: Arc::new(FinOpsTracker::default()),
             iam: Arc::new(IamEvaluator::default()),
+            health_guard: Arc::new(BenchmarkHealthGuard::new()),
+            namespaces: Arc::new(NamespaceRegistry::new()),
+            traces: Arc::new(TraceStore::default()),
             workers: Arc::clone(&workers),
             security: AdminSecurity::default(),
         });
@@ -329,6 +335,8 @@ struct RequestMeta {
     principal: Option<Box<str>>,
     session_token: Option<Box<str>>,
     region: Option<Box<str>>,
+    az: Option<Box<str>>,
+    trace: Option<TraceContext>,
 }
 
 #[derive(Clone, Copy)]
@@ -337,6 +345,8 @@ enum BodyModifier {
     Truncate(usize),
     Corrupt(usize),
     Throttle(u64),
+    Reset,
+    Blackhole(u64),
 }
 
 impl Service<http::Request<Incoming>> for GatewayService {
@@ -463,6 +473,18 @@ impl Service<http::Request<Incoming>> for GatewayService {
                 await_service_response(service_future, owns_deadline, request_seconds).await;
             control.metrics.dec_active();
             if let Some(ref m) = meta {
+                if let Some(ref tc) = m.trace {
+                    if let Ok(v) = http::HeaderValue::from_str(&tc.to_traceparent()) {
+                        response
+                            .headers_mut()
+                            .insert(http::header::HeaderName::from_static("traceparent"), v);
+                    }
+                    if let Ok(v) = http::HeaderValue::from_str(&tc.to_xray_header()) {
+                        response
+                            .headers_mut()
+                            .insert(http::header::HeaderName::from_static("x-amzn-trace-id"), v);
+                    }
+                }
                 let telemetry = response.extensions_mut().remove::<RequestTelemetry>();
                 let bytes_out = response
                     .headers()
@@ -587,6 +609,8 @@ impl GatewayService {
                 operation: Some(meta.operation.as_ref()),
                 resource: meta.resource.as_deref(),
                 key: meta.key.as_deref(),
+                region: meta.region.as_deref(),
+                az: meta.az.as_deref(),
             };
             self.control.faults.evaluate_gateway(&ctx)
         } else {
@@ -618,6 +642,10 @@ fn classify_fault_effect(
             BodyModifier::Throttle((*bytes_per_sec).max(1)),
             Some("bandwidthThrottle"),
         ),
+        Some(FaultAction::TcpReset) => (0, BodyModifier::Reset, Some("tcpReset")),
+        Some(FaultAction::Blackhole { duration_ms }) => {
+            (0, BodyModifier::Blackhole(*duration_ms), Some("blackhole"))
+        }
         _ => (0, BodyModifier::None, None),
     }
 }
@@ -665,6 +693,20 @@ fn record_observation(
         bytes_out,
         ..FinOpsSample::default()
     });
+    if let Some(ref tc) = meta.trace {
+        control.traces.record(TraceSpan {
+            trace_id: tc.trace_id.clone(),
+            span_id: tc.span_id.clone(),
+            parent_span_id: tc.parent_span_id.clone(),
+            service: meta.service.to_owned(),
+            operation: meta.operation.to_string(),
+            resource: effective_resource.map(str::to_owned),
+            start_ms: rustack_core::clock::global().now_millis(),
+            duration_us: latency_us,
+            status,
+            error: fault.or(physics).map(str::to_owned),
+        });
+    }
     if control.recorder.is_enabled() {
         let (method, path) = meta.recorder.as_ref().map_or_else(
             || ("UNKNOWN".to_owned(), "/".to_owned()),
@@ -720,6 +762,7 @@ fn intern_known_operation(op: &str) -> Cow<'static, str> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn extract_request_meta(
     service: &'static str,
     req: &http::Request<Incoming>,
@@ -732,7 +775,8 @@ fn extract_request_meta(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     let iam_active = control.iam.is_active();
-    let need_key = iam_active || control.faults.has_active_rules() || control.physics.is_active();
+    let faults_active = control.faults.has_active_rules();
+    let need_key = iam_active || faults_active || control.physics.is_active();
     let principal = iam_active.then(|| extract_principal(req));
     let session_token = if iam_active {
         req.headers()
@@ -743,8 +787,34 @@ fn extract_request_meta(
     } else {
         None
     };
-    let region = if iam_active {
+    let region = if iam_active || faults_active {
         extract_sigv4_region(req)
+    } else {
+        None
+    };
+    let az = if faults_active {
+        req.headers()
+            .get("x-rustack-az")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(Box::from)
+    } else {
+        None
+    };
+    if let Some(ns) = req
+        .headers()
+        .get("x-rustack-namespace")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+    {
+        control.namespaces.observe(ns);
+    }
+    let traceparent = req
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok());
+    let trace = if traceparent.is_some() || control.recorder.is_enabled() {
+        Some(TraceContext::from_traceparent_or_new(traceparent))
     } else {
         None
     };
@@ -782,6 +852,8 @@ fn extract_request_meta(
             principal,
             session_token,
             region,
+            az,
+            trace,
         };
     }
 
@@ -817,6 +889,8 @@ fn extract_request_meta(
         principal,
         session_token,
         region,
+        az,
+        trace,
     }
 }
 
@@ -938,6 +1012,12 @@ fn wrap_response_body(
                 pending_frame: None,
             }
             .boxed(),
+            BodyModifier::Reset => ResetBody.boxed(),
+            BodyModifier::Blackhole(duration_ms) => BlackholeBody {
+                sleep: Box::pin(tokio::time::sleep(Duration::from_millis(duration_ms))),
+                done: false,
+            }
+            .boxed(),
         };
         PermitBody {
             inner: BudgetedBody::new(body, response_budget),
@@ -945,6 +1025,53 @@ fn wrap_response_body(
         }
         .boxed()
     })
+}
+
+struct ResetBody;
+
+impl Body for ResetBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(Some(Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "injected transport TCP reset",
+        ))))
+    }
+}
+
+struct BlackholeBody {
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    done: bool,
+}
+
+impl Body for BlackholeBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        match this.sleep.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(()) => {
+                this.done = true;
+                Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "injected transport blackhole timeout",
+                ))))
+            }
+        }
+    }
 }
 
 struct TruncatedBody {

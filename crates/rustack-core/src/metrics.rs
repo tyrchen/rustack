@@ -180,12 +180,17 @@ pub struct MetricsSnapshot {
     pub operations: Vec<OperationMetricSnapshot>,
 }
 
+/// Cache-line padded atomic counter to avoid false sharing on the hot path.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct PaddedAtomicU64(AtomicU64);
+
 /// Shared lock-free gateway metrics collector.
 #[derive(Debug, Default)]
 pub struct GatewayMetrics {
     operations: DashMap<&'static str, DashMap<Box<str>, OperationCounters>>,
-    active_requests: AtomicU64,
-    internal_overload_total: AtomicU64,
+    active_requests: PaddedAtomicU64,
+    internal_overload_total: PaddedAtomicU64,
     s3_bytes_in_total: AtomicU64,
     s3_bytes_out_total: AtomicU64,
 }
@@ -198,22 +203,29 @@ impl GatewayMetrics {
     }
 
     /// Increment the in-flight request gauge.
+    #[inline]
     pub fn inc_active(&self) {
-        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        self.active_requests.0.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Decrement the in-flight request gauge.
+    /// Decrement the in-flight request gauge without CAS contention.
+    #[inline]
     pub fn dec_active(&self) {
-        let _ = self
-            .active_requests
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
+        self.active_requests.0.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Record an emulator internal overload rejection (`503` due to Rustack admission caps).
+    #[inline]
     pub fn record_internal_overload(&self) {
-        self.internal_overload_total.fetch_add(1, Ordering::Relaxed);
+        self.internal_overload_total
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current total internal overload rejections.
+    #[must_use]
+    pub fn internal_overload_total(&self) -> u64 {
+        self.internal_overload_total.0.load(Ordering::Relaxed)
     }
 
     /// Record S3 ingress bytes.
@@ -272,7 +284,7 @@ impl GatewayMetrics {
     /// Reset all counters (for example on `/_rustack/admin/reset`).
     pub fn reset(&self) {
         self.operations.clear();
-        self.internal_overload_total.store(0, Ordering::Relaxed);
+        self.internal_overload_total.0.store(0, Ordering::Relaxed);
         self.s3_bytes_in_total.store(0, Ordering::Relaxed);
         self.s3_bytes_out_total.store(0, Ordering::Relaxed);
     }
@@ -315,8 +327,8 @@ impl GatewayMetrics {
 
         MetricsSnapshot {
             total_requests,
-            active_requests: self.active_requests.load(Ordering::Relaxed),
-            internal_overload_total: self.internal_overload_total.load(Ordering::Relaxed),
+            active_requests: self.active_requests.0.load(Ordering::Relaxed),
+            internal_overload_total: self.internal_overload_total.0.load(Ordering::Relaxed),
             s3_bytes_in_total: self.s3_bytes_in_total.load(Ordering::Relaxed),
             s3_bytes_out_total: self.s3_bytes_out_total.load(Ordering::Relaxed),
             operations: ops,
@@ -335,7 +347,7 @@ impl GatewayMetrics {
         let _ = writeln!(
             out,
             "rustack_active_requests {}",
-            self.active_requests.load(Ordering::Relaxed)
+            self.active_requests.0.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
@@ -347,7 +359,7 @@ impl GatewayMetrics {
         let _ = writeln!(
             out,
             "rustack_internal_overload_total {}",
-            self.internal_overload_total.load(Ordering::Relaxed)
+            self.internal_overload_total.0.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
