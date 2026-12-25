@@ -521,6 +521,9 @@ pub struct EventSourceMappingRecord {
     pub parallelization_factor: Option<i32>,
     /// Function response types (e.g., `ReportBatchItemFailures`).
     pub function_response_types: Vec<String>,
+    /// Event filtering criteria applied before invoking the target function.
+    #[serde(default)]
+    pub filter_criteria: Option<rustack_lambda_model::types::FilterCriteria>,
     /// State of the mapping (`Enabled` or `Disabled`).
     pub state: String,
     /// Reason for the current state transition.
@@ -2713,6 +2716,7 @@ pub(crate) mod tests {
             maximum_retry_attempts: None,
             parallelization_factor: None,
             function_response_types: Vec::new(),
+            filter_criteria: None,
             state: "Enabled".to_owned(),
             state_transition_reason: "User action".to_owned(),
             last_modified: 1_700_000_000,

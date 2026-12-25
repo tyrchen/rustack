@@ -7,6 +7,7 @@
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -143,6 +144,21 @@ pub enum InvokeOutcome {
     Sync(crate::executor::InvokeResponse),
 }
 
+/// Application-owned sink that persists Lambda execution logs (e.g., to
+/// CloudWatch Logs `/aws/lambda/{function_name}`).
+pub trait LambdaLogSink: Send + Sync + std::fmt::Debug + 'static {
+    /// Record execution log output for a completed invocation.
+    fn emit_log(&self, function_name: &str, request_id: &str, log_output: &str);
+}
+
+/// Application-owned sink that delivers asynchronous Lambda `EventInvokeConfig`
+/// `OnSuccess` / `OnFailure` destination payloads (SQS, SNS, Lambda, EventBridge).
+#[async_trait]
+pub trait AsyncDestinationSink: Send + Sync + std::fmt::Debug + 'static {
+    /// Deliver an AWS Lambda async destination JSON payload to `destination_arn`.
+    async fn deliver(&self, destination_arn: &str, payload_json: &str) -> Result<(), String>;
+}
+
 /// Lambda business logic provider.
 ///
 /// Holds the function store, layer store, and service configuration.
@@ -155,6 +171,8 @@ pub struct RustackLambda {
     config: LambdaConfig,
     executor: Arc<dyn Executor>,
     code_fetcher: Arc<dyn S3CodeFetcher>,
+    log_sink: Option<Arc<dyn LambdaLogSink>>,
+    async_dest_sink: Option<Arc<dyn AsyncDestinationSink>>,
     work: crate::work::WorkManager,
     #[cfg(unix)]
     deployments: Option<ImageDeploymentManager>,
@@ -274,6 +292,8 @@ impl RustackLambda {
             config,
             executor,
             code_fetcher: Arc::new(UnavailableS3CodeFetcher),
+            log_sink: None,
+            async_dest_sink: None,
             work: crate::work::WorkManager::new(),
             #[cfg(unix)]
             deployments: None,
@@ -293,6 +313,8 @@ impl RustackLambda {
             config,
             executor,
             code_fetcher: Arc::new(UnavailableS3CodeFetcher),
+            log_sink: None,
+            async_dest_sink: None,
             work: crate::work::WorkManager::new(),
             #[cfg(unix)]
             deployments: None,
@@ -314,6 +336,8 @@ impl RustackLambda {
             config,
             executor,
             code_fetcher: Arc::new(UnavailableS3CodeFetcher),
+            log_sink: None,
+            async_dest_sink: None,
             work: crate::work::WorkManager::new(),
             #[cfg(unix)]
             deployments: None,
@@ -327,6 +351,20 @@ impl RustackLambda {
     #[must_use]
     pub fn with_code_fetcher(mut self, fetcher: Arc<dyn S3CodeFetcher>) -> Self {
         self.code_fetcher = fetcher;
+        self
+    }
+
+    /// Attach a CloudWatch Logs sink so invocation logs are persisted to `/aws/lambda/{fn}`.
+    #[must_use]
+    pub fn with_log_sink(mut self, sink: Arc<dyn LambdaLogSink>) -> Self {
+        self.log_sink = Some(sink);
+        self
+    }
+
+    /// Attach an async destination sink for `EventInvokeConfig` (`OnSuccess`/`OnFailure`) and DLQ.
+    #[must_use]
+    pub fn with_async_dest_sink(mut self, sink: Arc<dyn AsyncDestinationSink>) -> Self {
+        self.async_dest_sink = Some(sink);
         self
     }
 
@@ -1413,6 +1451,7 @@ impl RustackLambda {
     /// let result = provider.invoke_with_logs("worker", None, b"{}", InvokeKind::RequestResponse, true).await;
     /// # }
     /// ```
+    #[allow(clippy::too_many_lines)]
     pub async fn invoke_with_logs(
         &self,
         function_ref: &str,
@@ -1434,6 +1473,7 @@ impl RustackLambda {
         if invocation_type == InvokeKind::DryRun {
             return Ok(InvokeOutcome::DryRun);
         }
+        let wants_logs = capture_logs || self.log_sink.is_some();
         let handle = self
             .admit_invocation(
                 &record,
@@ -1441,19 +1481,155 @@ impl RustackLambda {
                 payload,
                 invocation_type == InvokeKind::Event,
                 None,
-                capture_logs && invocation_type == InvokeKind::RequestResponse,
+                wants_logs,
             )
             .await?;
         if invocation_type == InvokeKind::Event {
             let request_id = handle.id().to_string();
-            handle.detach();
+            let qual_key = qualifier.as_deref().unwrap_or("$LATEST");
+            let dest_config = record
+                .event_invoke_configs
+                .get(qual_key)
+                .or_else(|| record.event_invoke_configs.get("$LATEST"))
+                .and_then(|c| c.destination_config.clone());
+            let on_success_arn = dest_config
+                .as_ref()
+                .and_then(|d| d.on_success.as_ref())
+                .and_then(|d| d.destination.clone());
+            let on_failure_arn = dest_config
+                .as_ref()
+                .and_then(|d| d.on_failure.as_ref())
+                .and_then(|d| d.destination.clone())
+                .or_else(|| {
+                    record
+                        .latest
+                        .dead_letter_config
+                        .as_ref()
+                        .and_then(|d| d.target_arn.clone())
+                });
+            let has_dest = self.async_dest_sink.is_some()
+                && (on_success_arn.is_some() || on_failure_arn.is_some());
+            if has_dest || self.log_sink.is_some() {
+                let log_sink = self.log_sink.clone();
+                let dest_sink = self.async_dest_sink.clone();
+                let fn_name = record.name.clone();
+                let fn_arn = record.arn.clone();
+                let req_id_bg = request_id.clone();
+                let req_payload_val: serde_json::Value = serde_json::from_slice(payload)
+                    .unwrap_or_else(|_| {
+                        serde_json::Value::String(String::from_utf8_lossy(payload).into_owned())
+                    });
+                tokio::spawn(async move {
+                    let result = handle.wait().await;
+                    match result {
+                        Ok(outcome) => {
+                            if let (Some(sink), Some(log_out)) =
+                                (log_sink.as_ref(), outcome.log_tail.as_deref())
+                                && !log_out.is_empty()
+                            {
+                                sink.emit_log(&fn_name, &req_id_bg, log_out);
+                            }
+                            if let Some(sink) = dest_sink.as_ref() {
+                                let is_err = outcome.function_error.is_some();
+                                let target = if is_err {
+                                    on_failure_arn.as_deref()
+                                } else {
+                                    on_success_arn.as_deref()
+                                };
+                                if let Some(arn) = target {
+                                    let resp_val: serde_json::Value = serde_json::from_slice(
+                                        &outcome.payload,
+                                    )
+                                    .unwrap_or_else(|_| {
+                                        serde_json::Value::String(
+                                            String::from_utf8_lossy(&outcome.payload).into_owned(),
+                                        )
+                                    });
+                                    let envelope = serde_json::json!({
+                                        "version": "1.0",
+                                        "timestamp": rustack_core::clock::global()
+                                            .now_utc()
+                                            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                                            .to_string(),
+                                        "requestContext": {
+                                            "requestId": req_id_bg,
+                                            "functionArn": fn_arn,
+                                            "condition": if is_err { "RetriesExhausted" } else { "Success" },
+                                            "approximateInvokeCount": 1,
+                                        },
+                                        "requestPayload": req_payload_val,
+                                        "responseContext": {
+                                            "statusCode": 200,
+                                            "executedVersion": outcome.executed_version,
+                                            "functionError": outcome.function_error,
+                                        },
+                                        "responsePayload": resp_val,
+                                    })
+                                    .to_string();
+                                    if let Err(err) = sink.deliver(arn, &envelope).await {
+                                        tracing::warn!(
+                                            destination = %arn,
+                                            error = %err,
+                                            "Lambda async destination delivery failed"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let (Some(sink), Some(arn)) =
+                                (dest_sink.as_ref(), on_failure_arn.as_deref())
+                            {
+                                let envelope = serde_json::json!({
+                                    "version": "1.0",
+                                    "timestamp": rustack_core::clock::global()
+                                        .now_utc()
+                                        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                                        .to_string(),
+                                    "requestContext": {
+                                        "requestId": req_id_bg,
+                                        "functionArn": fn_arn,
+                                        "condition": "RetriesExhausted",
+                                        "approximateInvokeCount": 1,
+                                    },
+                                    "requestPayload": req_payload_val,
+                                    "responseContext": {
+                                        "statusCode": 500,
+                                        "executedVersion": "$LATEST",
+                                        "functionError": "Unhandled",
+                                    },
+                                    "responsePayload": {
+                                        "errorMessage": err.to_string(),
+                                    },
+                                })
+                                .to_string();
+                                if let Err(derr) = sink.deliver(arn, &envelope).await {
+                                    tracing::warn!(
+                                        destination = %arn,
+                                        error = %derr,
+                                        "Lambda async failure destination delivery failed"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            } else {
+                handle.detach();
+            }
             return Ok(InvokeOutcome::Async { request_id });
         }
-        handle
-            .wait()
-            .await
-            .map(InvokeOutcome::Sync)
-            .map_err(LambdaServiceError::from)
+        let req_id = handle.id().to_string();
+        let mut outcome = handle.wait().await.map_err(LambdaServiceError::from)?;
+        if let (Some(sink), Some(log_out)) = (self.log_sink.as_ref(), outcome.log_tail.as_deref())
+            && !log_out.is_empty()
+        {
+            sink.emit_log(&record.name, &req_id, log_out);
+        }
+        if !capture_logs {
+            outcome.log_tail = None;
+        }
+        Ok(InvokeOutcome::Sync(outcome))
     }
 
     /// Admit a cancellable synchronous invocation for an internal service adapter.
@@ -3115,6 +3291,7 @@ impl RustackLambda {
             maximum_retry_attempts: input.maximum_retry_attempts,
             parallelization_factor: input.parallelization_factor,
             function_response_types: input.function_response_types.clone().unwrap_or_default(),
+            filter_criteria: input.filter_criteria.clone(),
             state,
             state_transition_reason: "User action".to_owned(),
             last_modified: now,
@@ -3200,6 +3377,9 @@ impl RustackLambda {
             }
             if let Some(ref types) = input.function_response_types {
                 record.function_response_types.clone_from(types);
+            }
+            if let Some(ref criteria) = input.filter_criteria {
+                record.filter_criteria = Some(criteria.clone());
             }
             record.last_modified = now;
             "User action".clone_into(&mut record.state_transition_reason);
@@ -3301,6 +3481,7 @@ impl RustackLambda {
             } else {
                 Some(record.function_response_types.clone())
             },
+            filter_criteria: record.filter_criteria.clone(),
         }
     }
 

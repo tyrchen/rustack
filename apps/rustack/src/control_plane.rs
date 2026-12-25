@@ -697,11 +697,13 @@ impl ControlPlane {
                 } else {
                     0
                 };
+                let scheduled_fired = self.workers.fire_due_events_now(clock.now_millis());
                 json_response(
                     StatusCode::OK,
                     &serde_json::json!({
                         "clock": clock.snapshot(),
                         "reapedTtlItems": reaped,
+                        "scheduledRulesFired": scheduled_fired,
                     }),
                 )
             }

@@ -48,6 +48,16 @@ impl WorkflowStatus {
         let ready = ready && self.port.as_ref().is_none_or(|port| port.is_ready());
         ready
     }
+
+    #[cfg(feature = "lambda")]
+    pub(crate) fn attach_aws_sdk(
+        &self,
+        executor: Arc<dyn rustack_cli::stepfunctions_bridge::AwsSdkTaskExecutor>,
+    ) {
+        if let Some(ref port) = self.port {
+            port.attach_aws_sdk(executor);
+        }
+    }
     pub(crate) fn capabilities(&self) -> Value {
         #[cfg(feature = "lambda")]
         let lambda = self.port.is_some();

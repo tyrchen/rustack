@@ -8,8 +8,8 @@ use rustack_lambda_core::{
     invocation::InvocationHandle,
 };
 use rustack_stepfunctions_core::{
-    CallbackError, CallbackInvocationMetadata, CallbackInvocationReporter, LambdaTaskCommand,
-    SystemUuidSource, TaskFailure, TaskResponder,
+    CallbackError, CallbackInvocationMetadata, CallbackInvocationReporter, Integration,
+    LambdaTaskCommand, Payload, StateView, SystemUuidSource, TaskFailure, TaskResponder,
 };
 use tokio::{sync::watch, task::JoinSet, time::Instant};
 
@@ -47,6 +47,7 @@ fn checked(mapped: Result<Mapped, BridgeError>) -> Mapped {
     })
 }
 #[tracing::instrument(name = "stepfunctions.lambda", skip_all)]
+#[allow(clippy::too_many_lines)]
 pub(super) async fn invoke(
     shared: Arc<Shared>,
     mut command: LambdaTaskCommand,
@@ -55,6 +56,44 @@ pub(super) async fn invoke(
 ) -> WorkerExit {
     let mut core = responder.cancellation();
     let (relay, cancellation) = watch::channel(signal(&core) || signal(&manager));
+    if let Ok(StateView::Task {
+        resource: Integration::AwsSdk(target),
+        ..
+    }) = command.machine().state(command.dispatch().state())
+    {
+        if responder.started().is_err() {
+            return WorkerExit {
+                uncertain: None,
+                diagnostic: None,
+            };
+        }
+        let result = match shared.context.aws_sdk.get() {
+            Some(executor) => {
+                let exec = executor.execute(
+                    target.service(),
+                    target.action(),
+                    command.dispatch().parameters().value(),
+                );
+                match observe(exec, &mut core, &mut manager, &relay).await {
+                    Ok(value) => {
+                        Payload::from_value(&value).map_err(|_| TaskFailure::service_exception())
+                    }
+                    Err((err_code, cause)) => TaskFailure::new(&err_code, Some(&cause))
+                        .map_or_else(|_| Err(TaskFailure::service_exception()), Err),
+                }
+            }
+            None => Err(TaskFailure::new(
+                "States.Runtime",
+                Some("AWS SDK optimized task executor is not attached"),
+            )
+            .unwrap_or_else(|_| TaskFailure::service_exception())),
+        };
+        responder.finish(result);
+        return WorkerExit {
+            uncertain: None,
+            diagnostic: None,
+        };
+    }
     let plan = CallPlan::compile(&command);
     let mut reporter = match command.take_callback_reporter() {
         Ok(reporter) => reporter,

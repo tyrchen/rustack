@@ -15,19 +15,19 @@ name = "rustack"
 path = "src/main.rs"
 
 [features]
-default = ["s3", "dynamodb", "dynamodbstreams", "sqs", "ssm", "sns", "lambda", "events", "logs", "kms", "kinesis", "secretsmanager", "ses", "apigatewayv2", "cloudwatch", "iam", "sts", "cloudfront", "cloudfront-dataplane"]
+default = ["s3", "dynamodb", "dynamodbstreams", "sqs", "ssm", "sns", "lambda", "stepfunctions", "events", "logs", "kms", "kinesis", "secretsmanager", "ses", "apigatewayv2", "cloudwatch", "iam", "sts", "cloudfront", "cloudfront-dataplane"]
 s3 = ["dep:rustack-s3-core", "dep:rustack-s3-http", "dep:rustack-s3-model"]
-dynamodb = ["dep:rustack-dynamodb-core", "dep:rustack-dynamodb-http"]
+dynamodb = ["dep:rustack-dynamodb-core", "dep:rustack-dynamodb-http", "dep:rustack-dynamodb-model"]
 dynamodbstreams = ["dynamodb", "dep:rustack-dynamodbstreams-core", "dep:rustack-dynamodbstreams-http"]
 sqs = ["dep:rustack-sqs-core", "dep:rustack-sqs-http", "dep:rustack-sqs-model"]
 ssm = ["dep:rustack-ssm-core", "dep:rustack-ssm-http"]
 sns = ["dep:rustack-sns-core", "dep:rustack-sns-http", "dep:rustack-sns-model", "dep:rustack-sqs-model", "sqs"]
-lambda = ["dep:rustack-lambda-core", "dep:rustack-lambda-http"]
+lambda = ["dep:rustack-lambda-core", "dep:rustack-lambda-http", "dep:rustack-lambda-model"]
 stepfunctions = ["dep:rustack-stepfunctions-core", "dep:rustack-stepfunctions-http", "dep:rustack-stepfunctions-model", "dep:getrandom", "dep:thiserror"]
 events = ["dep:rustack-events-core", "dep:rustack-events-http", "dep:rustack-events-model", "dep:rustack-sqs-model", "sqs"]
-logs = ["dep:rustack-logs-core", "dep:rustack-logs-http"]
+logs = ["dep:rustack-logs-core", "dep:rustack-logs-http", "dep:rustack-logs-model"]
 kms = ["dep:rustack-kms-core", "dep:rustack-kms-http"]
-kinesis = ["dep:rustack-kinesis-core", "dep:rustack-kinesis-http"]
+kinesis = ["dep:rustack-kinesis-core", "dep:rustack-kinesis-http", "dep:rustack-kinesis-model"]
 secretsmanager = ["dep:rustack-secretsmanager-core", "dep:rustack-secretsmanager-http"]
 ses = ["dep:rustack-ses-core", "dep:rustack-ses-http"]
 apigatewayv2 = ["dep:rustack-apigatewayv2-core", "dep:rustack-apigatewayv2-http"]
@@ -50,6 +50,7 @@ rustack-s3-model = { workspace = true, optional = true }
 # Internal crates - DynamoDB (optional, gated by "dynamodb" feature)
 rustack-dynamodb-core = { workspace = true, optional = true }
 rustack-dynamodb-http = { workspace = true, optional = true }
+rustack-dynamodb-model = { workspace = true, optional = true }
 
 # Internal crates - SQS (optional, gated by "sqs" feature)
 rustack-sqs-core = { workspace = true, optional = true }
@@ -74,6 +75,7 @@ getrandom = { workspace = true, optional = true }
 # Internal crates - Lambda (optional, gated by "lambda" feature)
 rustack-lambda-core = { workspace = true, optional = true }
 rustack-lambda-http = { workspace = true, optional = true }
+rustack-lambda-model = { workspace = true, optional = true }
 
 # Internal crates - EventBridge (optional, gated by "events" feature)
 rustack-events-core = { workspace = true, optional = true }
@@ -83,6 +85,7 @@ rustack-events-model = { workspace = true, optional = true }
 # Internal crates - CloudWatch Logs (optional, gated by "logs" feature)
 rustack-logs-core = { workspace = true, optional = true }
 rustack-logs-http = { workspace = true, optional = true }
+rustack-logs-model = { workspace = true, optional = true }
 
 # Internal crates - KMS (optional, gated by "kms" feature)
 rustack-kms-core = { workspace = true, optional = true }
@@ -91,6 +94,7 @@ rustack-kms-http = { workspace = true, optional = true }
 # Internal crates - Kinesis (optional, gated by "kinesis" feature)
 rustack-kinesis-core = { workspace = true, optional = true }
 rustack-kinesis-http = { workspace = true, optional = true }
+rustack-kinesis-model = { workspace = true, optional = true }
 
 # Internal crates - Secrets Manager (optional, gated by "secretsmanager" feature)
 rustack-secretsmanager-core = { workspace = true, optional = true }

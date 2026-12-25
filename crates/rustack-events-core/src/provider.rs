@@ -79,6 +79,7 @@ struct RuleState {
     tags: HashMap<String, String>,
     targets: HashMap<String, TargetState>,
     created_at: String,
+    last_fired_ms: i64,
 }
 
 type TargetState = Target;
@@ -450,6 +451,7 @@ impl RustackEvents {
             .map(|r| r.targets.clone())
             .unwrap_or_default();
         let existing_created_at = bus.rules.get(&input.name).map(|r| r.created_at.clone());
+        let existing_last_fired = bus.rules.get(&input.name).map(|r| r.last_fired_ms);
 
         let state_str = input.state.as_deref().map_or_else(
             || "ENABLED".to_owned(),
@@ -491,6 +493,8 @@ impl RustackEvents {
             tags,
             targets: existing_targets,
             created_at: existing_created_at.unwrap_or(now),
+            last_fired_ms: existing_last_fired
+                .unwrap_or_else(|| rustack_core::clock::global().now_millis()),
         };
 
         bus.rules.insert(input.name, rule);
@@ -933,6 +937,58 @@ impl RustackEvents {
             failed_entry_count: failed_count,
             entries: result_entries,
         })
+    }
+
+    /// Evaluate all enabled scheduled rules (`rate(...)` / `cron(...)`) against
+    /// `now_ms` (from `SimClock`), emitting standard AWS `"Scheduled Event"`
+    /// envelopes to every configured target. Returns the total number of rule
+    /// firings submitted.
+    pub fn fire_due_scheduled_rules(&self, now_ms: i64) -> usize {
+        let mut total_firings = 0usize;
+        for mut bus in self.buses.iter_mut() {
+            for rule in bus.rules.values_mut() {
+                if rule.state != "ENABLED" || rule.targets.is_empty() {
+                    continue;
+                }
+                let Some(ref expr) = rule.schedule_expression else {
+                    continue;
+                };
+                let due_timestamps = compute_due_timestamps(expr, rule.last_fired_ms, now_ms);
+                if due_timestamps.is_empty() {
+                    continue;
+                }
+                rule.last_fired_ms = now_ms;
+                for fire_ms in due_timestamps {
+                    let fire_time = chrono::DateTime::from_timestamp_millis(fire_ms)
+                        .unwrap_or_else(chrono::Utc::now)
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string();
+                    let envelope = serde_json::json!({
+                        "version": "0",
+                        "id": uuid::Uuid::new_v4().to_string(),
+                        "detail-type": "Scheduled Event",
+                        "source": "aws.events",
+                        "account": self.config.account_id,
+                        "time": fire_time,
+                        "region": self.config.default_region,
+                        "resources": [rule.arn],
+                        "detail": {},
+                    });
+                    let mut jobs = Vec::with_capacity(rule.targets.len());
+                    for target in rule.targets.values() {
+                        let body = Self::apply_input_transform(target, &envelope);
+                        jobs.push(DeliveryJob {
+                            target: target.clone(),
+                            body,
+                        });
+                    }
+                    if self.delivery_queue.submit(jobs).is_ok() {
+                        total_firings += 1;
+                    }
+                }
+            }
+        }
+        total_firings
     }
 
     /// Handle `TestEventPattern`.
@@ -2028,20 +2084,16 @@ fn validate_target(target: &Target) -> Result<(), DeliveryError> {
             "Invalid target ID or ARN length".into(),
         ));
     }
-    if target.role_arn.is_some()
-        || target.retry_policy.is_some()
-        || target.dead_letter_config.is_some()
-        || target.run_command_parameters.is_some()
+    if target.run_command_parameters.is_some()
         || target.ecs_parameters.is_some()
         || target.batch_parameters.is_some()
-        || target.kinesis_parameters.is_some()
         || target.http_parameters.is_some()
         || target.redshift_data_parameters.is_some()
         || target.sage_maker_pipeline_parameters.is_some()
         || target.app_sync_parameters.is_some()
     {
         return Err(DeliveryError::Unsupported(
-            "Only SQS target and input transformation parameters are executable".into(),
+            "Unsupported target parameter block for local execution".into(),
         ));
     }
     if let Some(parameters) = &target.sqs_parameters {
@@ -2094,4 +2146,221 @@ fn validate_target(target: &Target) -> Result<(), DeliveryError> {
         }
     }
     Ok(())
+}
+
+/// Maximum number of scheduled firings emitted in a single clock jump.
+const MAX_SCHEDULE_FIRINGS_PER_TICK: usize = 16;
+
+/// Compute timestamps (in epoch milliseconds) when `expr` should fire in `(last_fired_ms, now_ms]`.
+fn compute_due_timestamps(expr: &str, last_fired_ms: i64, now_ms: i64) -> Vec<i64> {
+    if now_ms <= last_fired_ms {
+        return Vec::new();
+    }
+    let trimmed = expr.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("rate(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let mut parts = inner.split_whitespace();
+        let Some(n_str) = parts.next() else {
+            return Vec::new();
+        };
+        let Some(unit) = parts.next() else {
+            return Vec::new();
+        };
+        let Ok(n) = n_str.parse::<i64>() else {
+            return Vec::new();
+        };
+        if n <= 0 {
+            return Vec::new();
+        }
+        let unit_ms = match unit.to_ascii_lowercase().as_str() {
+            "second" | "seconds" => 1_000,
+            "minute" | "minutes" => 60_000,
+            "hour" | "hours" => 3_600_000,
+            "day" | "days" => 86_400_000,
+            _ => return Vec::new(),
+        };
+        let period_ms = n.saturating_mul(unit_ms);
+        let elapsed = now_ms.saturating_sub(last_fired_ms);
+        if elapsed < period_ms {
+            return Vec::new();
+        }
+        let count = i64::try_from(
+            usize::try_from(elapsed / period_ms)
+                .unwrap_or(MAX_SCHEDULE_FIRINGS_PER_TICK)
+                .min(MAX_SCHEDULE_FIRINGS_PER_TICK),
+        )
+        .unwrap_or(16);
+        return (1..=count)
+            .map(|i| last_fired_ms.saturating_add(i.saturating_mul(period_ms)))
+            .collect();
+    }
+
+    if let Some(inner) = trimmed
+        .strip_prefix("cron(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let fields: Vec<&str> = inner.split_whitespace().collect();
+        if fields.len() != 6 {
+            return Vec::new();
+        }
+        let start_min = last_fired_ms.div_euclid(60_000).saturating_add(1);
+        let end_min = now_ms.div_euclid(60_000);
+        if end_min < start_min {
+            return Vec::new();
+        }
+        // Bound scan window to 1440 minutes (24h) for large jumps so advancing by
+        // days never stalls the server.
+        let scan_start = start_min.max(end_min.saturating_sub(1_440));
+        let mut out = Vec::new();
+        for minute_tick in scan_start..=end_min {
+            let ts_ms = minute_tick.saturating_mul(60_000);
+            let Some(dt) = chrono::DateTime::from_timestamp_millis(ts_ms) else {
+                continue;
+            };
+            if matches_aws_cron(&fields, &dt) {
+                out.push(ts_ms);
+                if out.len() >= MAX_SCHEDULE_FIRINGS_PER_TICK {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    Vec::new()
+}
+
+fn matches_aws_cron(fields: &[&str], dt: &chrono::DateTime<chrono::Utc>) -> bool {
+    use chrono::{Datelike, Timelike};
+    let minute = dt.minute();
+    let hour = dt.hour();
+    let dom = dt.day();
+    let month = dt.month();
+    // AWS cron day-of-week: 1 = Sunday .. 7 = Saturday.
+    let dow = dt.weekday().num_days_from_sunday() + 1;
+    #[allow(clippy::cast_sign_loss)]
+    let year = dt.year().max(0) as u32;
+    match_cron_field(fields[0], minute)
+        && match_cron_field(fields[1], hour)
+        && match_cron_field(fields[2], dom)
+        && match_cron_field(fields[3], month)
+        && match_cron_field(fields[4], dow)
+        && match_cron_field(fields[5], year)
+}
+
+fn match_cron_field(spec: &str, value: u32) -> bool {
+    if spec == "*" || spec == "?" {
+        return true;
+    }
+    for part in spec.split(',') {
+        if let Some((base, step_str)) = part.split_once('/') {
+            let Ok(step) = step_str.parse::<u32>() else {
+                continue;
+            };
+            if step == 0 {
+                continue;
+            }
+            if base == "*" || base == "?" {
+                if value.is_multiple_of(step) {
+                    return true;
+                }
+            } else if let Ok(start) = base.parse::<u32>()
+                && value >= start
+                && (value - start).is_multiple_of(step)
+            {
+                return true;
+            }
+        } else if let Some((lo_s, hi_s)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (lo_s.parse::<u32>(), hi_s.parse::<u32>())
+                && (lo..=hi).contains(&value)
+            {
+                return true;
+            }
+        } else if let Ok(exact) = part.parse::<u32>()
+            && exact == value
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct CaptureDelivery {
+        bodies: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl TargetDelivery for CaptureDelivery {
+        fn validate(&self, _target: &Target) -> Result<(), DeliveryError> {
+            Ok(())
+        }
+        async fn deliver(&self, _target: &Target, event_json: &str) -> Result<(), DeliveryError> {
+            self.bodies.lock().unwrap().push(event_json.to_owned());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_should_fire_rate_and_cron_scheduled_rules_on_clock_advance() {
+        let capture = Arc::new(CaptureDelivery::default());
+        let events = RustackEvents::new(EventsConfig::default(), capture.clone());
+        events
+            .handle_put_rule(
+                serde_json::from_value(serde_json::json!({
+                    "Name": "every-5-min",
+                    "ScheduleExpression": "rate(5 minutes)",
+                    "State": "ENABLED",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        events
+            .handle_put_targets(
+                serde_json::from_value(serde_json::json!({
+                    "Rule": "every-5-min",
+                    "Targets": [{"Id": "t1", "Arn": "arn:aws:sqs:us-east-1:000000000000:q"}],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let base_ms = rustack_core::clock::global().now_millis();
+        // Advancing by 2 minutes should not fire rate(5 minutes).
+        assert_eq!(events.fire_due_scheduled_rules(base_ms + 120_000), 0);
+        // Advancing by 11 minutes should fire twice (5m and 10m).
+        assert_eq!(events.fire_due_scheduled_rules(base_ms + 660_000), 2);
+        events.quiesce().await.unwrap();
+        let bodies = capture.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("\"Scheduled Event\""));
+        assert!(bodies[0].contains("\"aws.events\""));
+    }
+
+    #[test]
+    fn test_should_parse_aws_6_field_cron() {
+        // 2026-06-01T11:55:00Z -> 2026-06-01T12:05:00Z, cron at minute 0 hour 12
+        let start = chrono::DateTime::parse_from_rfc3339("2026-06-01T11:55:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let end = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:05:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let due = compute_due_timestamps("cron(0 12 * * ? *)", start, end);
+        assert_eq!(due.len(), 1);
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(due[0], expected);
+    }
 }

@@ -166,7 +166,29 @@ impl ChildPattern {
         }
     }
 }
-/// Fully allowlisted M1 Lambda task pattern.
+/// Allowlisted AWS SDK / optimized service integration target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AwsSdkTarget {
+    service: &'static str,
+    action: &'static str,
+}
+
+impl AwsSdkTarget {
+    /// Service name (e.g., `"dynamodb"`, `"sqs"`, `"sns"`, `"events"`, `"s3"`).
+    #[must_use]
+    pub const fn service(self) -> &'static str {
+        self.service
+    }
+
+    /// Action name (e.g., `"getItem"`, `"putItem"`, `"sendMessage"`, `"publish"`).
+    #[must_use]
+    pub const fn action(self) -> &'static str {
+        self.action
+    }
+}
+
+/// Fully allowlisted M1 Lambda + AWS SDK optimized task pattern.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Integration {
@@ -178,6 +200,8 @@ pub enum Integration {
     LambdaCallback(TaskTimeout),
     /// Start or await an execution through the installed registry.
     StartExecution(ChildPattern),
+    /// Direct AWS SDK / optimized service integration (DynamoDB, SQS, SNS, EventBridge, S3).
+    AwsSdk(AwsSdkTarget),
 }
 impl fmt::Debug for Integration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -244,6 +268,15 @@ pub(super) fn compile(
         }
         optimized(parameters, scope, &location.field("Parameters")?)?;
         Integration::LambdaCallback(heartbeat)
+    } else if let Some(sdk_target) = parse_aws_sdk_target(value, &prefix) {
+        if let Some(params) = parameters
+            && !params.is_object()
+        {
+            return Err(location
+                .field("Parameters")?
+                .error(Code::InvalidSchema, "AWS SDK parameters must be an object"));
+        }
+        Integration::AwsSdk(sdk_target)
     } else {
         Integration::DirectLambda(FunctionArn::parse(
             value,
@@ -379,4 +412,25 @@ impl ChildPattern {
             Self::Sync2 => "startExecution.sync:2",
         }
     }
+}
+
+fn parse_aws_sdk_target(value: &str, prefix: &str) -> Option<AwsSdkTarget> {
+    const ALLOWLIST: &[(&str, &str)] = &[
+        ("dynamodb", "getItem"),
+        ("dynamodb", "putItem"),
+        ("dynamodb", "updateItem"),
+        ("dynamodb", "deleteItem"),
+        ("sqs", "sendMessage"),
+        ("sns", "publish"),
+        ("events", "putEvents"),
+        ("s3", "getObject"),
+        ("s3", "putObject"),
+    ];
+    let rest = value.strip_prefix(prefix)?;
+    let normalized = rest.strip_prefix("aws-sdk:").unwrap_or(rest);
+    let (service, action) = normalized.split_once(':')?;
+    ALLOWLIST
+        .iter()
+        .find(|&&(s, a)| s == service && a == action)
+        .map(|&(service, action)| AwsSdkTarget { service, action })
 }

@@ -65,7 +65,10 @@ use crate::{
     config::SnsConfig,
     delivery::{EnvelopeParams, build_sns_envelope},
     filter::{evaluate_filter_policy, resolve_protocol_message},
-    publisher::{DeliveryStats, PublishLifecycle, SqsPublisher, send_guarded},
+    publisher::{
+        DeliveryStats, PublishLifecycle, SqsPublisher, invoke_lambda_guarded, post_http_guarded,
+        send_guarded,
+    },
     state::TopicStore,
     subscription::{
         FilterPolicyScope, SubscriptionAttributes, SubscriptionProtocol, SubscriptionRecord,
@@ -407,6 +410,7 @@ impl RustackSns {
     // ---- Subscription Management ----
 
     /// Handle `Subscribe`.
+    #[allow(clippy::too_many_lines)]
     pub fn subscribe(&self, input: SubscribeInput) -> Result<SubscribeOutput, SnsError> {
         let mut topic = self
             .topics
@@ -414,9 +418,16 @@ impl RustackSns {
             .ok_or_else(|| SnsError::not_found("Topic does not exist"))?;
 
         let protocol = SubscriptionProtocol::parse(&input.protocol)?;
-        if protocol != SubscriptionProtocol::Sqs {
+        if !matches!(
+            protocol,
+            SubscriptionProtocol::Sqs
+                | SubscriptionProtocol::Lambda
+                | SubscriptionProtocol::Http
+                | SubscriptionProtocol::Https
+        ) {
             return Err(SnsError::invalid_parameter(
-                "Unsupported delivery protocol: only SQS subscriptions are executable",
+                "Unsupported delivery protocol: only SQS, Lambda, HTTP, and HTTPS subscriptions \
+                 are executable",
             ));
         }
         if input.attributes.keys().any(|key| {
@@ -436,18 +447,33 @@ impl RustackSns {
             ));
         }
 
-        if endpoint
-            .rsplit_once('.')
-            .is_some_and(|(_, suffix)| suffix == "fifo")
-            && !topic.is_fifo
-        {
-            return Err(SnsError::invalid_parameter(
-                "Unsupported delivery: FIFO queues require a FIFO SNS topic",
-            ));
+        match protocol {
+            SubscriptionProtocol::Sqs => {
+                if endpoint
+                    .rsplit_once('.')
+                    .is_some_and(|(_, suffix)| suffix == "fifo")
+                    && !topic.is_fifo
+                {
+                    return Err(SnsError::invalid_parameter(
+                        "Unsupported delivery: FIFO queues require a FIFO SNS topic",
+                    ));
+                }
+                self.sqs_publisher
+                    .validate(&endpoint)
+                    .map_err(|error| SnsError::invalid_parameter(error.to_string()))?;
+            }
+            SubscriptionProtocol::Lambda => {
+                self.sqs_publisher
+                    .validate_lambda(&endpoint)
+                    .map_err(|error| SnsError::invalid_parameter(error.to_string()))?;
+            }
+            SubscriptionProtocol::Http | SubscriptionProtocol::Https => {
+                self.sqs_publisher
+                    .validate_http(&endpoint)
+                    .map_err(|error| SnsError::invalid_parameter(error.to_string()))?;
+            }
+            _ => unreachable!("protocol validated above"),
         }
-        self.sqs_publisher
-            .validate(&endpoint)
-            .map_err(|error| SnsError::invalid_parameter(error.to_string()))?;
         // Idempotent: check for duplicate (same protocol + endpoint).
         for existing in &topic.subscriptions {
             if existing.protocol == protocol && existing.endpoint == endpoint {
@@ -474,7 +500,11 @@ impl RustackSns {
         let sub_id = uuid::Uuid::new_v4();
         let sub_arn = format!("{}:{sub_id}", input.topic_arn);
 
-        let confirmed = protocol.is_auto_confirmed();
+        let confirmed = protocol.is_auto_confirmed()
+            || (matches!(
+                protocol,
+                SubscriptionProtocol::Http | SubscriptionProtocol::Https
+            ) && self.sqs_publisher.auto_confirm_http());
         let confirmation_token = if confirmed {
             None
         } else {
@@ -1595,15 +1625,147 @@ impl RustackSns {
         is_fifo: bool,
     ) {
         for sub in subs {
-            if sub.protocol == SubscriptionProtocol::Sqs {
-                self.deliver_to_sqs(
-                    sub, input, topic_arn, message_id, region, host, port, is_fifo,
-                )
-                .await;
-            } else {
-                let _attempt = self.publish_lifecycle.attempt();
-                warn!(protocol = %sub.protocol, "Unsupported SNS delivery protocol");
+            match sub.protocol {
+                SubscriptionProtocol::Sqs => {
+                    self.deliver_to_sqs(
+                        sub, input, topic_arn, message_id, region, host, port, is_fifo,
+                    )
+                    .await;
+                }
+                SubscriptionProtocol::Lambda => {
+                    self.deliver_to_lambda(sub, input, topic_arn, message_id)
+                        .await;
+                }
+                SubscriptionProtocol::Http | SubscriptionProtocol::Https => {
+                    self.deliver_to_http(sub, input, topic_arn, message_id, region, host, port)
+                        .await;
+                }
+                _ => {
+                    let _attempt = self.publish_lifecycle.attempt();
+                    warn!(protocol = %sub.protocol, "Unsupported SNS delivery protocol");
+                }
             }
+        }
+    }
+
+    /// Deliver a single message to a Lambda subscriber in AWS SNS event format.
+    async fn deliver_to_lambda(
+        &self,
+        sub: &SubscriptionRecord,
+        input: &PublishInput,
+        topic_arn: &str,
+        message_id: &str,
+    ) {
+        let mut attempt = self.publish_lifecycle.attempt();
+        let effective_message =
+            resolve_effective_message(&input.message, input.message_structure.as_deref(), sub);
+        let timestamp = rustack_core::clock::global()
+            .now_utc()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let mut attrs_map = serde_json::Map::new();
+        for (k, v) in &input.message_attributes {
+            let mut entry = serde_json::Map::new();
+            entry.insert("Type".to_owned(), serde_json::json!(v.data_type));
+            if let Some(ref s) = v.string_value {
+                entry.insert("Value".to_owned(), serde_json::json!(s));
+            } else if let Some(ref b) = v.binary_value {
+                entry.insert("Value".to_owned(), serde_json::json!(b));
+            }
+            attrs_map.insert(k.clone(), serde_json::Value::Object(entry));
+        }
+        let event_json = serde_json::json!({
+            "Records": [{
+                "EventSource": "aws:sns",
+                "EventVersion": "1.0",
+                "EventSubscriptionArn": sub.arn,
+                "Sns": {
+                    "Type": "Notification",
+                    "MessageId": message_id,
+                    "TopicArn": topic_arn,
+                    "Subject": input.subject,
+                    "Message": effective_message,
+                    "Timestamp": timestamp,
+                    "SignatureVersion": "1",
+                    "MessageAttributes": attrs_map,
+                }
+            }]
+        })
+        .to_string();
+
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            invoke_lambda_guarded(self.sqs_publisher.as_ref(), &sub.endpoint, &event_json),
+        )
+        .await
+        {
+            Ok(Ok(())) => attempt.delivered(),
+            Ok(Err(error)) => {
+                warn!(error = %error, endpoint = %sub.endpoint, "SNS Lambda delivery failed");
+            }
+            Err(_) => warn!(endpoint = %sub.endpoint, "SNS Lambda delivery timed out"),
+        }
+    }
+
+    /// Deliver a single message to an HTTP/HTTPS webhook subscriber.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_to_http(
+        &self,
+        sub: &SubscriptionRecord,
+        input: &PublishInput,
+        topic_arn: &str,
+        message_id: &str,
+        region: &str,
+        host: &str,
+        port: u16,
+    ) {
+        let mut attempt = self.publish_lifecycle.attempt();
+        let effective_message =
+            resolve_effective_message(&input.message, input.message_structure.as_deref(), sub);
+        let body = if sub.attributes.raw_message_delivery {
+            effective_message
+        } else {
+            let params = EnvelopeParams {
+                message_id,
+                topic_arn,
+                subject: input.subject.as_deref(),
+                message: &effective_message,
+                message_attributes: &input.message_attributes,
+                region,
+                host,
+                port,
+            };
+            match build_sns_envelope(&params) {
+                Ok(envelope) => envelope,
+                Err(e) => {
+                    warn!(
+                        subscription_arn = %sub.arn,
+                        error = %e,
+                        "failed to serialize SNS HTTP envelope"
+                    );
+                    return;
+                }
+            }
+        };
+
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            post_http_guarded(
+                self.sqs_publisher.as_ref(),
+                &sub.endpoint,
+                &body,
+                message_id,
+                topic_arn,
+                &sub.arn,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(())) => attempt.delivered(),
+            Ok(Err(error)) => {
+                warn!(error = %error, endpoint = %sub.endpoint, "SNS HTTP delivery failed");
+            }
+            Err(_) => warn!(endpoint = %sub.endpoint, "SNS HTTP delivery timed out"),
         }
     }
 
@@ -2392,16 +2554,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        for protocol in [
-            "http",
-            "https",
-            "email",
-            "email-json",
-            "sms",
-            "lambda",
-            "application",
-            "firehose",
-        ] {
+        for protocol in ["email", "email-json", "sms", "application", "firehose"] {
             let error = provider
                 .subscribe(SubscribeInput {
                     topic_arn: topic.topic_arn.clone(),

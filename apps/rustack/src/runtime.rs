@@ -102,6 +102,54 @@ impl TtlReaperHandle {
     }
 }
 
+/// Owned handle to the background EventBridge `SimClock` rule scheduler.
+#[cfg(feature = "events")]
+pub(crate) struct EventSchedulerHandle {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[cfg(feature = "events")]
+impl EventSchedulerHandle {
+    /// Start polling scheduled EventBridge rules once per second against `SimClock`.
+    pub(crate) fn start(events: Arc<rustack_events_core::provider::RustackEvents>) -> Option<Self> {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let (stop, mut rx) = tokio::sync::watch::channel(false);
+        let task = handle.spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let now_ms = rustack_core::clock::global().now_millis();
+                        let _ = events.fire_due_scheduled_rules(now_ms);
+                    }
+                }
+            }
+        });
+        Some(Self {
+            stop,
+            task: tokio::sync::Mutex::new(Some(task)),
+        })
+    }
+
+    /// Signal the scheduler loop to exit and await its completion.
+    pub(crate) async fn stop(&self) {
+        let _ = self.stop.send(true);
+        let handle = self.task.lock().await.take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+}
+
 /// In-memory named hot snapshot for instant rollback between chaos / benchmark runs.
 pub(crate) struct HotSnapshotEntry {
     created_at_ms: i64,
@@ -170,6 +218,8 @@ pub(crate) struct RuntimeWorkers {
     pub(crate) s3: Option<Arc<rustack_s3_core::RustackS3>>,
     #[cfg(feature = "events")]
     pub(crate) events: Option<Arc<rustack_events_core::provider::RustackEvents>>,
+    #[cfg(feature = "events")]
+    pub(crate) events_scheduler: Option<EventSchedulerHandle>,
     #[cfg(feature = "sns")]
     pub(crate) sns: Option<Arc<rustack_sns_core::provider::RustackSns>>,
     #[cfg(feature = "lambda")]
@@ -377,6 +427,16 @@ impl RuntimeWorkers {
             ));
         }
         gauges
+    }
+
+    /// Trigger an immediate EventBridge scheduled-rule evaluation against `now_ms`.
+    pub(crate) fn fire_due_events_now(&self, now_ms: i64) -> usize {
+        #[cfg(feature = "events")]
+        if let Some(events) = &self.events {
+            return events.fire_due_scheduled_rules(now_ms);
+        }
+        let _ = now_ms;
+        0
     }
 
     /// Trigger an immediate DynamoDB TTL expiration sweep (used after virtual clock advance).
@@ -834,6 +894,12 @@ impl RuntimeWorkers {
                 .context("DynamoDB TTL reaper stop deadline exceeded")?;
         }
         #[cfg(feature = "events")]
+        if let Some(sched) = &self.events_scheduler {
+            tokio::time::timeout_at(deadline, sched.stop())
+                .await
+                .context("EventBridge scheduler stop deadline exceeded")?;
+        }
+        #[cfg(feature = "events")]
         if let Some(events) = &self.events {
             tokio::time::timeout_at(deadline, events.quiesce())
                 .await
@@ -897,6 +963,10 @@ impl RuntimeWorkers {
                 #[cfg(feature = "dynamodb")]
                 if let Some(reaper) = &self.dynamodb_ttl_reaper {
                     reaper.stop().await;
+                }
+                #[cfg(feature = "events")]
+                if let Some(sched) = &self.events_scheduler {
+                    sched.stop().await;
                 }
             },
             async {

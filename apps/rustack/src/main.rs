@@ -53,6 +53,7 @@ mod service;
 mod snapshot;
 #[cfg(feature = "sns")]
 mod sns_bridge;
+mod stepfunctions_sdk_bridge;
 mod tls;
 #[cfg(feature = "stepfunctions")]
 mod workflows;
@@ -1674,6 +1675,8 @@ fn build_services_with_runtime(
 
     // ----- SNS (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "sns")]
+    let mut sns_publisher_handle: Option<Arc<RustackSqsPublisher>> = None;
+    #[cfg(feature = "sns")]
     if is_enabled("sns") {
         let sns_config = SnsConfig::from_env();
         info!(
@@ -1682,7 +1685,9 @@ fn build_services_with_runtime(
         );
         let sqs_publisher: Arc<dyn rustack_sns_core::publisher::SqsPublisher> =
             if let Some(ref sqs) = sqs_provider_arc {
-                Arc::new(RustackSqsPublisher::new(Arc::clone(sqs)))
+                let publisher = Arc::new(RustackSqsPublisher::new(Arc::clone(sqs)));
+                sns_publisher_handle = Some(Arc::clone(&publisher));
+                publisher
             } else {
                 Arc::new(rustack_sns_core::publisher::UnavailableSqsPublisher)
             };
@@ -1713,12 +1718,18 @@ fn build_services_with_runtime(
                 let local = Arc::new(
                     LocalTargetDelivery::new(Arc::clone(sqs)).with_faults(Arc::clone(faults)),
                 );
+                #[cfg(feature = "sns")]
+                if let Some(ref sns) = workers.sns {
+                    local.attach_sns(Arc::clone(sns));
+                }
                 events_delivery_handle = Some(Arc::clone(&local));
                 local
             } else {
                 Arc::new(rustack_events_core::delivery::UnavailableTargetDelivery)
             };
         let events_provider = Arc::new(RustackEvents::new(events_config.clone(), delivery));
+        workers.events_scheduler =
+            runtime::EventSchedulerHandle::start(Arc::clone(&events_provider));
         workers.events = Some(Arc::clone(&events_provider));
         let events_handler = RustackEventsHandler::new(events_provider);
         let events_http_config = build_events_http_config(&events_config);
@@ -1728,14 +1739,17 @@ fn build_services_with_runtime(
 
     // ----- CloudWatch Logs (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "logs")]
+    let mut logs_provider_arc: Option<Arc<RustackLogs>> = None;
+    #[cfg(feature = "logs")]
     if is_enabled("logs") {
         let logs_config = LogsConfig::from_env();
         info!(
             logs_skip_signature_validation = logs_config.skip_signature_validation,
             "initializing CloudWatch Logs service",
         );
-        let logs_provider = RustackLogs::new(logs_config.clone());
-        let logs_handler = RustackLogsHandler::new(Arc::new(logs_provider));
+        let logs_provider = Arc::new(RustackLogs::new(logs_config.clone()));
+        logs_provider_arc = Some(Arc::clone(&logs_provider));
+        let logs_handler = RustackLogsHandler::new(logs_provider);
         let logs_http_config = build_logs_http_config(&logs_config);
         let logs_service = LogsHttpService::new(Arc::new(logs_handler), logs_http_config);
         services.push(Box::new(service::LogsServiceRouter::new(logs_service)));
@@ -1758,14 +1772,21 @@ fn build_services_with_runtime(
 
     // ----- Kinesis (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "kinesis")]
+    let mut kinesis_provider_arc: Option<Arc<RustackKinesis>> = None;
+    #[cfg(feature = "kinesis")]
     if is_enabled("kinesis") {
         let kinesis_config = KinesisConfig::from_env();
         info!(
             kinesis_skip_signature_validation = kinesis_config.skip_signature_validation,
             "initializing Kinesis service",
         );
-        let kinesis_provider = RustackKinesis::new(kinesis_config.clone());
-        let kinesis_handler = RustackKinesisHandler::new(Arc::new(kinesis_provider));
+        let kinesis_provider = Arc::new(RustackKinesis::new(kinesis_config.clone()));
+        kinesis_provider_arc = Some(Arc::clone(&kinesis_provider));
+        #[cfg(feature = "events")]
+        if let Some(ref delivery) = events_delivery_handle {
+            delivery.attach_kinesis(Arc::clone(&kinesis_provider));
+        }
+        let kinesis_handler = RustackKinesisHandler::new(kinesis_provider);
         let kinesis_http_config = build_kinesis_http_config(&kinesis_config);
         let kinesis_service =
             KinesisHttpService::new(Arc::new(kinesis_handler), kinesis_http_config);
@@ -1887,7 +1908,33 @@ fn build_services_with_runtime(
         };
         #[cfg(not(unix))]
         let lambda_provider = RustackLambda::new(lambda_config.clone());
-        let lambda_provider = Arc::new(lambda_provider.with_code_fetcher(code_fetcher));
+        let lambda_dest_sink = Arc::new(stepfunctions_sdk_bridge::LocalLambdaAsyncDestSink {
+            #[cfg(feature = "sqs")]
+            sqs: sqs_provider_arc.clone(),
+            #[cfg(feature = "sns")]
+            sns: workers.sns.clone(),
+            #[cfg(feature = "events")]
+            events: workers.events.clone(),
+            lambda: std::sync::OnceLock::new(),
+        });
+        let mut lambda_provider = lambda_provider
+            .with_code_fetcher(code_fetcher)
+            .with_async_dest_sink(Arc::clone(&lambda_dest_sink)
+                as Arc<dyn rustack_lambda_core::provider::AsyncDestinationSink>);
+        #[cfg(feature = "logs")]
+        if let Some(ref logs_provider) = logs_provider_arc {
+            lambda_provider = lambda_provider.with_log_sink(Arc::new(
+                stepfunctions_sdk_bridge::LocalLambdaLogSink {
+                    logs: Arc::clone(logs_provider),
+                },
+            ));
+        }
+        let lambda_provider = Arc::new(lambda_provider);
+        let _ = lambda_dest_sink.lambda.set(Arc::clone(&lambda_provider));
+        #[cfg(feature = "sns")]
+        if let Some(ref publisher) = sns_publisher_handle {
+            publisher.attach_lambda(Arc::clone(&lambda_provider));
+        }
         #[cfg(feature = "events")]
         if let Some(ref delivery) = events_delivery_handle {
             delivery.attach_lambda(Arc::clone(&lambda_provider));
@@ -1904,6 +1951,8 @@ fn build_services_with_runtime(
             sqs_provider_arc.clone(),
             #[cfg(feature = "dynamodbstreams")]
             workers.dynamodb_streams.clone(),
+            #[cfg(feature = "kinesis")]
+            kinesis_provider_arc.clone(),
         );
         workers.lambda = Some(Arc::clone(&lambda_provider));
         let lambda_handler = RustackLambdaHandler::new(Arc::clone(&lambda_provider));
@@ -1931,6 +1980,25 @@ fn build_services_with_runtime(
             #[cfg(feature = "lambda")]
             workers.lambda.clone(),
         )?;
+        #[cfg(feature = "lambda")]
+        workflow.status.attach_aws_sdk(Arc::new(
+            stepfunctions_sdk_bridge::LocalAwsSdkTaskExecutor {
+                #[cfg(feature = "dynamodb")]
+                dynamodb: workers.dynamodb.clone(),
+                #[cfg(feature = "sqs")]
+                sqs: workers.sqs.clone(),
+                #[cfg(feature = "sns")]
+                sns: workers.sns.clone(),
+                #[cfg(feature = "events")]
+                events: workers.events.clone(),
+                #[cfg(feature = "s3")]
+                s3: workers.s3.clone(),
+            },
+        ));
+        #[cfg(feature = "events")]
+        if let Some(ref delivery) = events_delivery_handle {
+            delivery.attach_stepfunctions(Arc::clone(&workflow.api));
+        }
         providers.register_workflows(workflow.archive);
         workers.workflows = Some(workflow.status);
         let http = StepFunctionsHttpService::new(workflow.api, config);

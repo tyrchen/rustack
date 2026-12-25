@@ -35,7 +35,7 @@ pub use ir::{
 };
 use ir::{Failure, Node, Row};
 pub use recovery::{Catcher, Jitter, RecoveryPolicy, Retrier, RetryTiming};
-pub use task::{ChildPattern, FunctionArn, Integration, TaskSupport, TenantScope};
+pub use task::{AwsSdkTarget, ChildPattern, FunctionArn, Integration, TaskSupport, TenantScope};
 
 pub(crate) const TASK_SECONDS_LIMIT: u32 = 99_999_999;
 

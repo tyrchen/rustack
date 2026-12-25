@@ -9,12 +9,13 @@ use std::{
     fmt,
     mem::replace,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
+use async_trait::async_trait;
 use rustack_lambda_core::{
     executor::ExecutorBackend, invocation::InvocationHandle, provider::RustackLambda,
     resolver::function_arn,
@@ -72,10 +73,25 @@ impl Default for BridgeLimits {
         }
     }
 }
+/// Application-owned executor for Step Functions AWS SDK optimized integrations
+/// (`dynamodb:*`, `sqs:sendMessage`, `sns:publish`, `events:putEvents`, `s3:*`).
+#[async_trait]
+pub trait AwsSdkTaskExecutor: Send + Sync + fmt::Debug + 'static {
+    /// Execute a single optimized service task. Returns either a JSON result
+    /// payload or an `(ErrorName, Cause)` pair mapped to ASL `TaskFailure`.
+    async fn execute(
+        &self,
+        service: &str,
+        action: &str,
+        parameters: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)>;
+}
+
 struct Context {
     provider: Arc<RustackLambda>,
     scope: TenantScope,
     limits: BridgeLimits,
+    aws_sdk: OnceLock<Arc<dyn AwsSdkTaskExecutor>>,
 }
 impl fmt::Debug for Context {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -154,6 +170,11 @@ impl StepFunctionsLambdaBridge {
         self.shared.accepting.load(Ordering::Acquire)
             && !self.shared.unhealthy.load(Ordering::Acquire)
     }
+
+    /// Attach an AWS SDK optimized-integration executor (DynamoDB/SQS/SNS/EventBridge/S3).
+    pub fn attach_aws_sdk(&self, executor: Arc<dyn AwsSdkTaskExecutor>) {
+        let _ = self.shared.context.aws_sdk.set(executor);
+    }
     /// Start one retained manager before exposing the task port.
     ///
     /// The caller injects an actual provider and its trusted tenant scope. This
@@ -201,6 +222,7 @@ impl StepFunctionsLambdaBridge {
                 provider,
                 scope,
                 limits,
+                aws_sdk: OnceLock::new(),
             },
             accepting: AtomicBool::new(true),
             unhealthy: AtomicBool::new(false),
