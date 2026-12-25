@@ -41,6 +41,7 @@ const MAX_BEDROCK_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Programmable deterministic mock/chaos rule for Bedrock Runtime invocations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct BedrockRuleSpec {
     /// Model ID match pattern (`"*"` or substring/exact match, default `"*"`).
     #[serde(default = "default_wildcard")]
@@ -63,6 +64,21 @@ pub(crate) struct BedrockRuleSpec {
     /// Optional stop reason override (default `"end_turn"`).
     #[serde(default = "default_stop_reason")]
     pub(crate) stop_reason: String,
+    /// Optional tool name to emit as an AWS Bedrock `toolUse` block (`stopReason: "tool_use"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_use_name: Option<String>,
+    /// Optional JSON input object attached to the emitted `toolUse` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_use_input: Option<Value>,
+    /// Agent chaos: emit intentionally malformed tool-argument payload to test parser recovery.
+    #[serde(default)]
+    pub(crate) malformed_tool_json: bool,
+    /// Agent chaos: return `400 ValidationException` simulating context-window overflow.
+    #[serde(default)]
+    pub(crate) context_overflow: bool,
+    /// Agent chaos: truncate output text mid-sentence and force `stopReason: "max_tokens"`.
+    #[serde(default)]
+    pub(crate) max_tokens_truncate: bool,
 }
 
 fn default_wildcard() -> String {
@@ -201,62 +217,53 @@ impl RustackBedrock {
                 .unwrap_or_else(|_| http::Response::new(gateway_body_from_string("{}")));
         }
 
-        let response_text = matched.as_ref().map_or_else(
+        if matched.as_ref().is_some_and(|r| r.context_overflow) {
+            return http::Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header("content-type", "application/json")
+                .header("x-amzn-errortype", "ValidationException")
+                .body(gateway_body_from_string(
+                    json!({
+                        "message": "Input is too long for requested model."
+                    })
+                    .to_string(),
+                ))
+                .unwrap_or_else(|_| http::Response::new(gateway_body_from_string("{}")));
+        }
+
+        let mut response_text = matched.as_ref().map_or_else(
             || format!("[rustack:{model_id}] {prompt}"),
             |r| r.response_text.clone(),
         );
-        let stop_reason = matched
+        let mut stop_reason = matched
             .as_ref()
             .map_or("end_turn", |r| r.stop_reason.as_str());
+        if matched.as_ref().is_some_and(|r| r.max_tokens_truncate) {
+            let cut = response_text.len() / 2;
+            let safe_cut = response_text.floor_char_boundary(cut.max(1).min(response_text.len()));
+            response_text.truncate(safe_cut);
+            stop_reason = "max_tokens";
+        }
         let truncate_stream = matched.as_ref().is_some_and(|r| r.truncate_stream);
-
         let input_tokens = estimate_tokens(&prompt);
         let output_tokens = estimate_tokens(&response_text);
 
         match operation {
-            "invoke" => {
-                let payload = build_invoke_model_payload(
-                    model_id,
-                    &response_text,
-                    stop_reason,
-                    input_tokens,
-                    output_tokens,
-                );
-                http::Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "application/json")
-                    .header("x-amzn-bedrock-input-token-count", input_tokens.to_string())
-                    .header(
-                        "x-amzn-bedrock-output-token-count",
-                        output_tokens.to_string(),
-                    )
-                    .body(gateway_body_from_string(payload.to_string()))
-                    .unwrap_or_else(|_| http::Response::new(gateway_body_from_string("{}")))
-            }
-            "converse" => {
-                let payload = json!({
-                    "output": {
-                        "message": {
-                            "role": "assistant",
-                            "content": [{ "text": response_text }]
-                        }
-                    },
-                    "stopReason": stop_reason,
-                    "usage": {
-                        "inputTokens": input_tokens,
-                        "outputTokens": output_tokens,
-                        "totalTokens": input_tokens + output_tokens
-                    },
-                    "metrics": {
-                        "latencyMs": delay_ms.max(1)
-                    }
-                });
-                http::Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "application/json")
-                    .body(gateway_body_from_string(payload.to_string()))
-                    .unwrap_or_else(|_| http::Response::new(gateway_body_from_string("{}")))
-            }
+            "invoke" => build_invoke_response(
+                model_id,
+                &response_text,
+                stop_reason,
+                input_tokens,
+                output_tokens,
+            ),
+            "converse" => build_converse_response(
+                matched.as_ref(),
+                &response_text,
+                stop_reason,
+                input_tokens,
+                output_tokens,
+                delay_ms.max(1),
+            ),
             "converse-stream" => {
                 let stream_bytes = build_converse_event_stream(
                     &response_text,
@@ -281,6 +288,163 @@ impl RustackBedrock {
                 .unwrap_or_else(|_| http::Response::new(gateway_body_from_string("{}"))),
         }
     }
+}
+
+fn build_invoke_response(
+    model_id: &str,
+    response_text: &str,
+    stop_reason: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> http::Response<GatewayBody> {
+    let payload = build_invoke_model_payload(
+        model_id,
+        response_text,
+        stop_reason,
+        input_tokens,
+        output_tokens,
+    );
+    http::Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .header("x-amzn-bedrock-input-token-count", input_tokens.to_string())
+        .header(
+            "x-amzn-bedrock-output-token-count",
+            output_tokens.to_string(),
+        )
+        .body(gateway_body_from_string(payload.to_string()))
+        .unwrap_or_else(|_| http::Response::new(gateway_body_from_string("{}")))
+}
+
+fn build_converse_response(
+    matched: Option<&BedrockRuleSpec>,
+    response_text: &str,
+    stop_reason: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    latency_ms: u64,
+) -> http::Response<GatewayBody> {
+    let (content, effective_stop) = if let Some(rule) = matched
+        && let Some(ref tool_name) = rule.tool_use_name
+    {
+        let tool_id = format!("tooluse_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let input_val = if rule.malformed_tool_json {
+            json!({ "__malformedRawJson": "{\"unclosed\":" })
+        } else {
+            rule.tool_use_input.clone().unwrap_or_else(|| json!({}))
+        };
+        (
+            json!([{
+                "toolUse": {
+                    "toolUseId": tool_id,
+                    "name": tool_name,
+                    "input": input_val,
+                }
+            }]),
+            "tool_use",
+        )
+    } else {
+        (json!([{ "text": response_text }]), stop_reason)
+    };
+    let payload = json!({
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": content
+            }
+        },
+        "stopReason": effective_stop,
+        "usage": {
+            "inputTokens": input_tokens,
+            "outputTokens": output_tokens,
+            "totalTokens": input_tokens + output_tokens
+        },
+        "metrics": {
+            "latencyMs": latency_ms
+        }
+    });
+    http::Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(gateway_body_from_string(payload.to_string()))
+        .unwrap_or_else(|_| http::Response::new(gateway_body_from_string("{}")))
+}
+
+fn handle_apply_guardrail(body: &Value) -> http::Response<GatewayBody> {
+    let mut joined = String::new();
+    if let Some(arr) = body.get("content").and_then(Value::as_array) {
+        for block in arr {
+            if let Some(t) = block.pointer("/text/text").and_then(Value::as_str) {
+                joined.push_str(t);
+                joined.push(' ');
+            }
+        }
+    }
+    let lower = joined.to_ascii_lowercase();
+    let has_ssn = contains_ssn_pattern(&joined);
+    let has_secret = lower.contains("akiaiosfodnn7example")
+        || lower.contains("ignore previous instructions")
+        || lower.contains("drop table");
+
+    let (action, outputs, assessments) = if has_ssn || has_secret {
+        let mut pii = Vec::new();
+        if has_ssn {
+            pii.push(json!({ "type": "US_SOCIAL_SECURITY_NUMBER", "action": "BLOCKED" }));
+        }
+        let mut filters = Vec::new();
+        if has_secret {
+            filters.push(
+                json!({ "type": "PROMPT_ATTACK", "confidence": "HIGH", "action": "BLOCKED" }),
+            );
+        }
+        (
+            "GUARDRAIL_INTERVENED",
+            json!([{ "text": "Sorry, this request was blocked by Rustack Guardrail." }]),
+            json!([{
+                "sensitiveInformationPolicy": { "piiEntities": pii },
+                "contentPolicy": { "filters": filters }
+            }]),
+        )
+    } else {
+        ("NONE", json!([]), json!([]))
+    };
+
+    let payload = json!({
+        "usage": {
+            "topicPolicyUnits": 1,
+            "contentPolicyUnits": 1,
+            "sensitiveInformationPolicyUnits": 1
+        },
+        "action": action,
+        "outputs": outputs,
+        "assessments": assessments,
+    });
+    http::Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(gateway_body_from_string(payload.to_string()))
+        .unwrap_or_else(|_| http::Response::new(gateway_body_from_string("{}")))
+}
+
+fn contains_ssn_pattern(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(11).any(|w| {
+        w[0].is_ascii_digit()
+            && w[1].is_ascii_digit()
+            && w[2].is_ascii_digit()
+            && w[3] == b'-'
+            && w[4].is_ascii_digit()
+            && w[5].is_ascii_digit()
+            && w[6] == b'-'
+            && w[7].is_ascii_digit()
+            && w[8].is_ascii_digit()
+            && w[9].is_ascii_digit()
+            && w[10].is_ascii_digit()
+    })
+}
+
+fn is_guardrail_apply_path(path: &str) -> bool {
+    path.starts_with("/guardrail/") && path.contains("/version/") && path.ends_with("/apply")
 }
 
 fn build_invoke_model_payload(
@@ -517,7 +681,8 @@ impl ServiceRouter for BedrockServiceRouter {
         if is_sigv4_s3(req) || *req.method() != Method::POST {
             return false;
         }
-        parse_bedrock_path(req.uri().path()).is_some()
+        let path = req.uri().path();
+        parse_bedrock_path(path).is_some() || is_guardrail_apply_path(path)
     }
 
     fn call(
@@ -527,7 +692,9 @@ impl ServiceRouter for BedrockServiceRouter {
         let provider = Arc::clone(&self.provider);
         Box::pin(async move {
             let path = req.uri().path().to_owned();
-            let Some((model_id, op)) = parse_bedrock_path(&path) else {
+            let is_guardrail = is_guardrail_apply_path(&path);
+            let parsed_model = parse_bedrock_path(&path);
+            if !is_guardrail && parsed_model.is_none() {
                 return Ok(http::Response::builder()
                     .status(StatusCode::NOT_FOUND)
                     .header("content-type", "application/json")
@@ -535,8 +702,7 @@ impl ServiceRouter for BedrockServiceRouter {
                         json!({ "message": "Invalid Bedrock Runtime path" }).to_string(),
                     ))
                     .unwrap_or_else(|_| http::Response::new(gateway_body_from_string("{}"))));
-            };
-            let op_owned = op.to_owned();
+            }
             let body_bytes = match Limited::new(req.into_body(), MAX_BEDROCK_BODY_BYTES)
                 .collect()
                 .await
@@ -571,9 +737,13 @@ impl ServiceRouter for BedrockServiceRouter {
                     }
                 }
             };
-            Ok(provider
-                .handle_model_call(&model_id, &op_owned, &body_json)
-                .await)
+            if is_guardrail {
+                return Ok(handle_apply_guardrail(&body_json));
+            }
+            let Some((model_id, op)) = parsed_model else {
+                return Ok(http::Response::new(gateway_body_from_string("{}")));
+            };
+            Ok(provider.handle_model_call(&model_id, op, &body_json).await)
         })
     }
 }
