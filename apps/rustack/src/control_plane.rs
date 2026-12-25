@@ -393,6 +393,12 @@ impl ControlPlane {
                         .map(|(_, v)| v.as_str())
                 };
                 let limit = find("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
+                if find("format") == Some("otlp") {
+                    let otlp = self
+                        .traces
+                        .to_otlp_json(find("traceId"), find("service"), limit);
+                    return json_response(StatusCode::OK, &otlp);
+                }
                 let spans = self.traces.query(find("traceId"), find("service"), limit);
                 json_response(
                     StatusCode::OK,

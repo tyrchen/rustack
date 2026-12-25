@@ -179,6 +179,62 @@ impl TraceStore {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Render matching spans in standard OpenTelemetry OTLP/JSON (`resourceSpans`) format.
+    #[must_use]
+    pub fn to_otlp_json(
+        &self,
+        trace_id: Option<&str>,
+        service: Option<&str>,
+        limit: usize,
+    ) -> serde_json::Value {
+        let spans: Vec<serde_json::Value> = self
+            .query(trace_id, service, limit)
+            .into_iter()
+            .map(|s| {
+                let start_ns = s.start_ms.saturating_mul(1_000_000);
+                let end_ns = start_ns.saturating_add(
+                    i64::try_from(s.duration_us.saturating_mul(1_000)).unwrap_or(0),
+                );
+                let mut attrs = vec![
+                    serde_json::json!({"key": "aws.service", "value": {"stringValue": s.service}}),
+                    serde_json::json!({"key": "aws.operation", "value": {"stringValue": s.operation}}),
+                    serde_json::json!({"key": "http.status_code", "value": {"intValue": i64::from(s.status)}}),
+                ];
+                if let Some(res) = s.resource {
+                    attrs.push(serde_json::json!({"key": "aws.resource", "value": {"stringValue": res}}));
+                }
+                if let Some(err) = s.error {
+                    attrs.push(serde_json::json!({"key": "rustack.fault", "value": {"stringValue": err}}));
+                }
+                serde_json::json!({
+                    "traceId": s.trace_id,
+                    "spanId": s.span_id,
+                    "parentSpanId": s.parent_span_id.unwrap_or_default(),
+                    "name": format!("{}:{}", s.service, s.operation),
+                    "kind": 2,
+                    "startTimeUnixNano": start_ns.to_string(),
+                    "endTimeUnixNano": end_ns.to_string(),
+                    "attributes": attrs,
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [{
+                        "key": "service.name",
+                        "value": { "stringValue": "rustack" }
+                    }]
+                },
+                "scopeSpans": [{
+                    "scope": { "name": "rustack.gateway", "version": env!("CARGO_PKG_VERSION") },
+                    "spans": spans,
+                }]
+            }]
+        })
+    }
 }
 
 #[cfg(test)]

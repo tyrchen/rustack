@@ -3495,6 +3495,7 @@ dependencies = [
  "rustack-dynamodb-model",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",

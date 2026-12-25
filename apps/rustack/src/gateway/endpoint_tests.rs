@@ -41,8 +41,8 @@ async fn exchange(gateway: GatewayService, method: &str, path: &str) -> String {
                 .await
                 .unwrap();
             let mut bytes = Vec::new();
-            stream.take(8193).read_to_end(&mut bytes).await.unwrap();
-            assert!(bytes.len() <= 8192);
+            stream.take(65_537).read_to_end(&mut bytes).await.unwrap();
+            assert!(bytes.len() <= 65_536);
             String::from_utf8(bytes).unwrap()
         };
         let ((), wire) = tokio::join!(server, client);
@@ -389,7 +389,7 @@ async fn test_should_serve_metrics_recorder_clock_physics_finops_iam_hot_snapsho
     // 1. UI Inspector renders HTML.
     let ui = exchange(gateway.clone(), "GET", "/_rustack/ui").await;
     assert!(ui.starts_with("HTTP/1.1 200"));
-    assert!(ui.contains("Rustack Simulation"));
+    assert!(ui.contains("Rustack v2.0 Digital Twin"));
 
     // 2. Enable Request Recorder, run an S3 GET, and verify Metrics + Recorder + FinOps.
     let rec_on = "POST /_rustack/recorder HTTP/1.1\r\nHost: fixture\r\nConnection: \
@@ -488,4 +488,86 @@ async fn test_should_serve_metrics_recorder_clock_physics_finops_iam_hot_snapsho
     assert!(restore.starts_with("HTTP/1.1 200"));
     let del = exchange(gateway, "DELETE", "/_rustack/snapshots/hot/base").await;
     assert!(del.starts_with("HTTP/1.1 200"));
+}
+
+#[cfg(all(feature = "dynamodb", feature = "s3"))]
+#[tokio::test]
+async fn test_should_serve_v2_health_guard_traces_namespaces_repro_finops_diff_and_well_architected()
+ {
+    let gateway = build_chaos_gateway().await;
+
+    // 1. Trace propagation (traceparent + x-amzn-trace-id) + namespace tracking.
+    let traced_req = concat!(
+        "GET /chaos-bucket/payload.bin HTTP/1.1\r\n",
+        "Host: fixture\r\n",
+        "Connection: close\r\n",
+        "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n",
+        "x-rustack-namespace: ci-job-7\r\n\r\n",
+    );
+    let resp = String::from_utf8(exchange_raw(gateway.clone(), traced_req).await).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"));
+    assert!(resp.contains("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+    assert!(resp.contains("x-amzn-trace-id: Root=1-4bf92f35-"));
+
+    // 2. Distributed traces JSON + OTLP export.
+    let traces = exchange(gateway.clone(), "GET", "/_rustack/traces").await;
+    assert!(traces.starts_with("HTTP/1.1 200"));
+    assert!(traces.contains("4bf92f3577b34da6a3ce929d0e0e4736"));
+    let otlp = exchange(gateway.clone(), "GET", "/_rustack/traces?format=otlp").await;
+    assert!(otlp.starts_with("HTTP/1.1 200"));
+    assert!(otlp.contains("\"resourceSpans\""));
+
+    // 3. Multi-tenant namespaces listing + deletion.
+    let ns_list = exchange(gateway.clone(), "GET", "/_rustack/namespaces").await;
+    assert!(ns_list.starts_with("HTTP/1.1 200"));
+    assert!(ns_list.contains("\"ci-job-7\""));
+    let ns_del = exchange(gateway.clone(), "DELETE", "/_rustack/namespaces/ci-job-7").await;
+    assert!(ns_del.starts_with("HTTP/1.1 200"));
+
+    // 4. Benchmark Validity Guard + Prometheus new gauges.
+    let guard = exchange(gateway.clone(), "GET", "/_rustack/health/guard").await;
+    assert!(guard.starts_with("HTTP/1.1 200"));
+    assert!(guard.contains("\"benchmarkDistorted\":false"));
+    assert!(guard.contains("\"memoryGovernor\""));
+    let prom = exchange(gateway.clone(), "GET", "/_rustack/metrics").await;
+    assert!(prom.contains("rustack_benchmark_distorted"));
+    assert!(prom.contains("rustack_memory_used_bytes"));
+    assert!(prom.contains("rustack_stale_reads_total"));
+
+    // 5. FinOps baseline + diff gate.
+    let base_body = r#"{"label":"main-baseline"}"#;
+    let base_req = format!(
+        "POST /_rustack/finops/baseline HTTP/1.1\r\nHost: fixture\r\nConnection: \
+         close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{base_body}",
+        base_body.len()
+    );
+    let base_resp = String::from_utf8(exchange_raw(gateway.clone(), &base_req).await).unwrap();
+    assert!(base_resp.starts_with("HTTP/1.1 201"));
+    let diff = exchange(gateway.clone(), "GET", "/_rustack/finops/diff").await;
+    assert!(diff.starts_with("HTTP/1.1 200"));
+    assert!(diff.contains("\"main-baseline\""));
+
+    // 6. Deterministic .rustack-repro export + load.
+    let repro = exchange(gateway.clone(), "GET", "/_rustack/repro/export").await;
+    assert!(repro.starts_with("HTTP/1.1 200"));
+    assert!(repro.contains("\"rustack-repro-v1\""));
+    let load_body = r#"{"seed":7777,"iamMode":"audit","faultRules":[]}"#;
+    let load_req = format!(
+        "POST /_rustack/repro/load HTTP/1.1\r\nHost: fixture\r\nConnection: \
+         close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{load_body}",
+        load_body.len()
+    );
+    let load_resp = String::from_utf8(exchange_raw(gateway.clone(), &load_req).await).unwrap();
+    assert!(load_resp.starts_with("HTTP/1.1 200"));
+    assert!(load_resp.contains("\"seed\":7777"));
+
+    // 7. Well-Architected Simulation Report + upgraded v2.0 Inspector UI.
+    let wa = exchange(gateway.clone(), "GET", "/_rustack/report/well-architected").await;
+    assert!(wa.starts_with("HTTP/1.1 200"));
+    assert!(wa.contains("\"benchmarkValidity\""));
+    assert!(wa.contains("\"finopsDiff\""));
+    let ui = exchange(gateway, "GET", "/_rustack/ui").await;
+    assert!(ui.starts_with("HTTP/1.1 200"));
+    assert!(ui.contains("Rustack v2.0 Digital Twin"));
+    assert!(ui.contains("qps-chart"));
 }
