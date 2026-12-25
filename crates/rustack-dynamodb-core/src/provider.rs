@@ -648,6 +648,23 @@ impl RustackDynamoDB {
         self.state.reset();
     }
 
+    /// Browse a bounded sample of items from a table for `GET /_rustack/browse/dynamodb/{table}`.
+    #[must_use]
+    pub fn browse_table(&self, table_name: &str, limit: usize) -> Option<serde_json::Value> {
+        let table = self.state.get_table(table_name)?;
+        let capped = limit.clamp(1, 200);
+        let (items, last_key) = table.storage.scan(Some(capped), None, None, None);
+        Some(serde_json::json!({
+            "table": table.name,
+            "itemCount": table.storage.item_count(),
+            "totalSizeBytes": table.storage.total_size_bytes(),
+            "keySchema": table.key_schema,
+            "returned": items.len(),
+            "hasMore": last_key.is_some(),
+            "items": items,
+        }))
+    }
+
     /// Delete all tables whose name starts with `prefix` (used for namespace
     /// cleanup), returning how many tables were deleted.
     #[must_use]

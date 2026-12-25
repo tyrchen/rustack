@@ -632,6 +632,119 @@ impl RuntimeWorkers {
         })
     }
 
+    /// Browse DynamoDB tables summary for `GET /_rustack/browse/dynamodb`.
+    pub(crate) fn browse_dynamodb_tables(&self) -> serde_json::Value {
+        #[cfg(feature = "dynamodb")]
+        if let Some(ddb) = &self.dynamodb {
+            let stats = ddb.stats();
+            return serde_json::json!({
+                "tableCount": stats.table_count,
+                "totalItems": stats.total_items,
+                "totalSizeBytes": stats.total_size_bytes,
+                "tables": stats.tables,
+            });
+        }
+        serde_json::json!({ "tableCount": 0, "totalItems": 0, "totalSizeBytes": 0, "tables": [] })
+    }
+
+    /// Browse items inside one DynamoDB table for `GET /_rustack/browse/dynamodb/{table}`.
+    pub(crate) fn browse_dynamodb_table(
+        &self,
+        table_name: &str,
+        limit: usize,
+    ) -> Option<serde_json::Value> {
+        #[cfg(feature = "dynamodb")]
+        if let Some(ddb) = &self.dynamodb {
+            return ddb.browse_table(table_name, limit);
+        }
+        let _ = (table_name, limit);
+        None
+    }
+
+    /// Browse S3 buckets summary for `GET /_rustack/browse/s3`.
+    pub(crate) fn browse_s3_buckets(&self) -> serde_json::Value {
+        #[cfg(feature = "s3")]
+        if let Some(s3) = &self.s3 {
+            let buckets: Vec<serde_json::Value> = s3
+                .state()
+                .list_buckets()
+                .into_iter()
+                .map(|(name, created_at)| {
+                    let object_count = s3.state().get_bucket(&name).map_or(0, |b| {
+                        b.objects
+                            .read()
+                            .list_objects("", "", "", 100_000)
+                            .objects
+                            .len()
+                    });
+                    serde_json::json!({
+                        "name": name,
+                        "creationDate": created_at.to_rfc3339(),
+                        "objectCount": object_count,
+                    })
+                })
+                .collect();
+            return serde_json::json!({
+                "bucketCount": buckets.len(),
+                "buckets": buckets,
+            });
+        }
+        serde_json::json!({ "bucketCount": 0, "buckets": [] })
+    }
+
+    /// Browse objects inside one S3 bucket for `GET /_rustack/browse/s3/{bucket}`.
+    pub(crate) fn browse_s3_bucket(
+        &self,
+        bucket_name: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Option<serde_json::Value> {
+        #[cfg(feature = "s3")]
+        if let Some(s3) = &self.s3 {
+            let bucket = s3.state().get_bucket(bucket_name).ok()?;
+            let capped = limit.clamp(1, 500);
+            let store = bucket.objects.read();
+            let listed = store.list_objects(prefix, "", "", capped);
+            let total_all = store.list_objects(prefix, "", "", 100_000).objects.len();
+            let objects: Vec<serde_json::Value> = listed
+                .objects
+                .into_iter()
+                .map(|obj| {
+                    serde_json::json!({
+                        "key": obj.key,
+                        "size": obj.size,
+                        "etag": obj.etag,
+                        "storageClass": obj.storage_class,
+                        "lastModified": obj.last_modified.to_rfc3339(),
+                    })
+                })
+                .collect();
+            return Some(serde_json::json!({
+                "bucket": bucket_name,
+                "prefix": prefix,
+                "objectCount": total_all,
+                "returned": objects.len(),
+                "isTruncated": listed.is_truncated,
+                "objects": objects,
+            }));
+        }
+        let _ = (bucket_name, prefix, limit);
+        None
+    }
+
+    /// Browse live SQS queues & depths for `GET /_rustack/browse/sqs`.
+    pub(crate) async fn browse_sqs_queues(&self) -> serde_json::Value {
+        #[cfg(feature = "sqs")]
+        if let Some(sqs) = &self.sqs {
+            let queues = sqs.browse_queues().await;
+            return serde_json::json!({
+                "queueCount": queues.len(),
+                "queues": queues,
+            });
+        }
+        serde_json::json!({ "queueCount": 0, "queues": [] })
+    }
+
     /// Delete all DynamoDB tables and S3 buckets belonging to an isolated
     /// `X-Rustack-Namespace`, returning `(deleted_tables, deleted_buckets)`.
     pub(crate) fn cleanup_namespace(&self, ns: &str) -> (usize, usize) {
