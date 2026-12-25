@@ -35,7 +35,7 @@ pub fn gateway_body_from_string(s: impl Into<String>) -> GatewayBody {
 }
 
 /// Preserve arbitrary data-plane bytes without lossy UTF-8 conversion.
-#[cfg(feature = "apigatewayv2")]
+#[cfg(any(feature = "apigatewayv2", feature = "lambda"))]
 pub fn gateway_body_from_bytes(bytes: Bytes) -> GatewayBody {
     Full::new(bytes)
         .map_err(|never: Infallible| match never {})
@@ -470,10 +470,11 @@ pub use sns_router::SnsServiceRouter;
 
 #[cfg(feature = "lambda")]
 mod lambda_router {
-    use std::{convert::Infallible, future::Future, pin::Pin};
+    use std::{convert::Infallible, future::Future, pin::Pin, sync::Arc};
 
     use http_body_util::BodyExt;
     use hyper::{body::Incoming, service::Service};
+    use rustack_lambda_core::provider::RustackLambda;
     use rustack_lambda_http::{dispatch::LambdaHandler, service::LambdaHttpService};
 
     use super::{GatewayBody, ServiceRouter};
@@ -501,12 +502,13 @@ mod lambda_router {
     /// prefix (e.g., `/2015-03-31/functions`, `/2017-03-31/tags`).
     pub struct LambdaServiceRouter<H: LambdaHandler> {
         inner: LambdaHttpService<H>,
+        provider: Arc<RustackLambda>,
     }
 
     impl<H: LambdaHandler> LambdaServiceRouter<H> {
-        /// Wrap a [`LambdaHttpService`] in a router.
-        pub fn new(inner: LambdaHttpService<H>) -> Self {
-            Self { inner }
+        /// Wrap a [`LambdaHttpService`] and [`RustackLambda`] provider in a router.
+        pub fn new(inner: LambdaHttpService<H>, provider: Arc<RustackLambda>) -> Self {
+            Self { inner, provider }
         }
     }
 
@@ -525,6 +527,12 @@ mod lambda_router {
             req: http::Request<Incoming>,
         ) -> Pin<Box<dyn Future<Output = Result<http::Response<GatewayBody>, Infallible>> + Send>>
         {
+            if req.uri().path().starts_with("/lambda-url/") {
+                let provider = Arc::clone(&self.provider);
+                return Box::pin(async move {
+                    Ok(crate::lambda_fn_url::handle_function_url(&provider, req).await)
+                });
+            }
             let svc = self.inner.clone();
             Box::pin(async move {
                 let resp = svc.call(req).await;

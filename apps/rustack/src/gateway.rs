@@ -1636,6 +1636,8 @@ fn capability(name: &'static str) -> Capability {
         }
         "events" => "SQS and Lambda targets supported; target availability validated",
         "sns" => "SQS targets validated",
+        "fis" => "AWS FIS templates and experiments bridged onto live FaultRegistry",
+        "scheduler" => "SimClock-driven at/rate/cron schedules delivering to SQS/SNS/EventBridge",
         _ => "partial AWS compatibility; see service capability documentation",
     };
     Capability {

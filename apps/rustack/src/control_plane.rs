@@ -738,7 +738,7 @@ impl ControlPlane {
                 } else {
                     0
                 };
-                let scheduled_fired = self.workers.fire_due_events_now(clock.now_millis());
+                let scheduled_fired = self.workers.fire_due_events_now(clock.now_millis()).await;
                 json_response(
                     StatusCode::OK,
                     &serde_json::json!({
