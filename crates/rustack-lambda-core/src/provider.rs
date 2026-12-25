@@ -509,6 +509,14 @@ impl RustackLambda {
     /// ```no_run
     /// # fn ready(provider:&rustack_lambda_core::provider::RustackLambda){let ready=provider.is_ready();}
     /// ```
+    /// Clear all stored Lambda functions, layers, and event source mappings.
+    pub fn reset(&self) {
+        self.store.clear();
+        self.layer_store.clear();
+        self.esm_store.clear();
+    }
+
+    /// Return whether the Lambda provider is ready to accept invocations.
     #[must_use]
     pub fn is_ready(&self) -> bool {
         if self.config.executor != ExecutorBackend::Docker {

@@ -1,6 +1,6 @@
 //! Process-wide deterministic simulation PRNG (`SimRng`).
 //!
-//! Backed by a lock-free SplitMix64 counter so chaos probabilities, physics
+//! Backed by a lock-free `SplitMix64` counter so chaos probabilities, physics
 //! latency jitter, and deterministic simulation IDs can be reproduced bit-for-bit
 //! from a single integer seed (`--chaos-seed` / `RUSTACK_SIM_SEED` / repro bundles).
 
@@ -12,7 +12,7 @@ use std::sync::{
 const DEFAULT_SEED: u64 = 0x51A7_C0DE_2026_0001;
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Deterministic lock-free SplitMix64 generator.
+/// Deterministic lock-free `SplitMix64` generator.
 #[derive(Debug)]
 pub struct SimRng {
     seed: AtomicU64,

@@ -140,6 +140,12 @@ impl RustackSsm {
         self.store.import_snapshot(snapshot);
     }
 
+    /// Clear all stored SSM parameters, versions, labels, and tags.
+    pub fn reset(&self) {
+        self.store
+            .import_snapshot(ParameterStoreSnapshot::default());
+    }
+
     /// Handle `PutParameter`.
     pub fn handle_put_parameter(
         &self,

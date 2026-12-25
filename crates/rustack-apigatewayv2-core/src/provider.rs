@@ -148,6 +148,11 @@ impl RustackApiGatewayV2 {
         self.store.import_snapshot(snapshot);
     }
 
+    /// Clear all API Gateway v2 APIs, routes, stages, integrations, authorizers, and domains.
+    pub fn reset(&self) {
+        self.store.import_snapshot(ApiStoreSnapshot::default());
+    }
+
     fn api_endpoint(&self, api_id: &str) -> String {
         format!(
             "https://{api_id}.execute-api.{}.amazonaws.com",

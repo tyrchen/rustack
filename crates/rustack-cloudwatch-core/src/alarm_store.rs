@@ -30,6 +30,14 @@ impl AlarmStore {
         }
     }
 
+    /// Clear all metric alarms, composite alarms, history, and tags.
+    pub fn clear(&self) {
+        self.metric_alarms.clear();
+        self.composite_alarms.clear();
+        self.history.clear();
+        self.tags.clear();
+    }
+
     /// Store a metric alarm (insert or update).
     pub fn put_metric_alarm(&self, name: &str, alarm: MetricAlarm) {
         self.metric_alarms.insert(name.to_owned(), alarm);

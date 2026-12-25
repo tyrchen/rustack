@@ -46,6 +46,11 @@ impl MetricStreamStore {
         }
     }
 
+    /// Clear all stored metric streams.
+    pub fn clear(&self) {
+        self.streams.clear();
+    }
+
     /// Store a metric stream.
     #[must_use]
     pub fn put(&self, record: MetricStreamRecord) -> String {

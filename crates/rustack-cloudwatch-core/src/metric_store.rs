@@ -89,6 +89,11 @@ impl MetricStore {
         }
     }
 
+    /// Clear all stored metric series.
+    pub fn clear(&self) {
+        self.series.clear();
+    }
+
     /// Insert a data point into the store.
     pub fn insert(&self, key: MetricKey, data_point: DataPoint) {
         let mut entry = self.series.entry(key).or_default();

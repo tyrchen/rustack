@@ -3,9 +3,12 @@
 //! `rustack-iam-core` (users, roles, groups, managed/inline policies),
 //! and `rustack-s3-core` (live S3 bucket resource policies).
 
+#[cfg(any(feature = "iam", feature = "sts", feature = "s3", feature = "sqs"))]
 use std::sync::Arc;
 
-use rustack_core::iam_eval::{LivePolicyResolution, LivePolicyResolver, PolicyDocument};
+#[cfg(any(feature = "iam", feature = "sts", feature = "s3", feature = "sqs"))]
+use rustack_core::iam_eval::PolicyDocument;
+use rustack_core::iam_eval::{LivePolicyResolution, LivePolicyResolver};
 #[cfg(feature = "iam")]
 use rustack_iam_core::{provider::RustackIam, store::IamStore};
 #[cfg(feature = "s3")]
@@ -37,6 +40,10 @@ impl LivePolicyResolver for LiveAwsPolicyResolver {
         resource: &str,
         now_secs: i64,
     ) -> LivePolicyResolution {
+        #[cfg_attr(
+            not(any(feature = "iam", feature = "sts", feature = "s3", feature = "sqs")),
+            allow(unused_mut)
+        )]
         let mut out = LivePolicyResolution::default();
 
         // 1. Resolve STS credentials / temporary session expiration & inline session policy.
@@ -114,6 +121,18 @@ impl LivePolicyResolver for LiveAwsPolicyResolver {
             }
         }
 
+        self.resolve_resource_policies(resource, &mut out);
+
+        #[cfg(not(any(feature = "iam", feature = "sts", feature = "s3", feature = "sqs")))]
+        let _ = (principal, session_token, resource, now_secs);
+
+        out
+    }
+}
+
+impl LiveAwsPolicyResolver {
+    #[cfg_attr(not(any(feature = "s3", feature = "sqs")), allow(clippy::unused_self))]
+    fn resolve_resource_policies(&self, resource: &str, out: &mut LivePolicyResolution) {
         // 3. Resolve live S3 bucket resource policy when targeting an S3 ARN.
         #[cfg(feature = "s3")]
         if let Some(ref s3) = self.s3
@@ -143,10 +162,8 @@ impl LivePolicyResolver for LiveAwsPolicyResolver {
             out.resource_policies.push(doc);
         }
 
-        #[cfg(not(any(feature = "iam", feature = "sts", feature = "s3", feature = "sqs")))]
-        let _ = (principal, session_token, resource, now_secs);
-
-        out
+        #[cfg(not(any(feature = "s3", feature = "sqs")))]
+        let _ = (resource, out);
     }
 }
 

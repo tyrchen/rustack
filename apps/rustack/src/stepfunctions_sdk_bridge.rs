@@ -4,8 +4,12 @@
 //! Keeps all cross-service wiring inside `apps/rustack` so core crates remain
 //! strictly decoupled.
 
-use std::sync::{Arc, OnceLock};
+#[cfg(any(feature = "lambda", all(feature = "stepfunctions", feature = "lambda")))]
+use std::sync::Arc;
+#[cfg(feature = "lambda")]
+use std::sync::OnceLock;
 
+#[cfg(all(feature = "stepfunctions", feature = "lambda"))]
 use async_trait::async_trait;
 
 /// In-process executor for Step Functions AWS SDK optimized integrations:
@@ -451,6 +455,12 @@ impl rustack_lambda_core::provider::AsyncDestinationSink for LocalLambdaAsyncDes
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        feature = "stepfunctions",
+        feature = "lambda",
+        feature = "dynamodb",
+        feature = "sqs"
+    ))]
     use super::*;
 
     #[cfg(all(

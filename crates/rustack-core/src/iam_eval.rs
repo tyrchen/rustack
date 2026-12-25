@@ -556,11 +556,13 @@ fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
 fn wildcard_match_bytes(pat: &[u8], txt: &[u8], ci: bool) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_idx, mut match_idx) = (None, 0usize);
-    while ti < txt.len() {
-        if pi < pat.len() && (pat[pi] == b'?' || eq_byte(pat[pi], txt[ti], ci)) {
+    while let Some(&tb) = txt.get(ti) {
+        if let Some(&pb) = pat.get(pi)
+            && (pb == b'?' || eq_byte(pb, tb, ci))
+        {
             pi += 1;
             ti += 1;
-        } else if pi < pat.len() && pat[pi] == b'*' {
+        } else if pat.get(pi) == Some(&b'*') {
             star_idx = Some(pi);
             match_idx = ti;
             pi += 1;
@@ -572,7 +574,7 @@ fn wildcard_match_bytes(pat: &[u8], txt: &[u8], ci: bool) -> bool {
             return false;
         }
     }
-    while pi < pat.len() && pat[pi] == b'*' {
+    while pat.get(pi) == Some(&b'*') {
         pi += 1;
     }
     pi == pat.len()

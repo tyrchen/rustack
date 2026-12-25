@@ -69,8 +69,13 @@ fn body_error_response(error: &rustack_core::http::BodyReadError) -> http::Respo
 /// Implementors declare which requests they handle (via [`matches`](ServiceRouter::matches))
 /// and how to process them (via [`call`](ServiceRouter::call)).
 pub trait ServiceRouter: Send + Sync {
-    /// Service name for health reporting (e.g., `"s3"`, `"dynamodb"`).
-    fn name(&self) -> &'static str;
+    /// Canonical typed service identity for routing, health, IAM, chaos, and lifecycle closure.
+    fn service_id(&self) -> rustack_core::ServiceId;
+
+    /// Service wire name for health reporting (derived from [`Self::service_id`]).
+    fn name(&self) -> &'static str {
+        self.service_id().as_str()
+    }
 
     /// Returns `true` if this router should handle the given request.
     fn matches(&self, req: &http::Request<Incoming>) -> bool;
@@ -133,8 +138,8 @@ mod s3_router {
     }
 
     impl<H: S3Handler> ServiceRouter for S3ServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "s3"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::S3
         }
 
         /// S3 is the default service — it matches every request.
@@ -188,8 +193,8 @@ mod dynamodb_router {
     }
 
     impl<H: DynamoDBHandler> ServiceRouter for DynamoDBServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "dynamodb"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::DynamoDb
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -247,8 +252,8 @@ mod dynamodbstreams_router {
     }
 
     impl<H: DynamoDBStreamsHandler> ServiceRouter for DynamoDBStreamsServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "dynamodbstreams"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::DynamoDbStreams
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -304,8 +309,8 @@ mod sqs_router {
     }
 
     impl<H: SqsHandler> ServiceRouter for SqsServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "sqs"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Sqs
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -361,8 +366,8 @@ mod ssm_router {
     }
 
     impl<H: SsmHandler> ServiceRouter for SsmServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "ssm"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Ssm
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -420,8 +425,8 @@ mod sns_router {
     }
 
     impl<H: SnsHandler> ServiceRouter for SnsServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "sns"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Sns
         }
 
         /// SNS matches form-urlencoded POST requests signed with `sns` `SigV4`
@@ -506,8 +511,8 @@ mod lambda_router {
     }
 
     impl<H: LambdaHandler> ServiceRouter for LambdaServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "lambda"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Lambda
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -591,8 +596,8 @@ mod events_router {
     }
 
     impl<H: EventsHandler> ServiceRouter for EventsServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "events"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Events
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -648,8 +653,8 @@ mod logs_router {
     }
 
     impl<H: LogsHandler> ServiceRouter for LogsServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "logs"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Logs
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -705,8 +710,8 @@ mod kms_router {
     }
 
     impl<H: KmsHandler> ServiceRouter for KmsServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "kms"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Kms
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -762,8 +767,8 @@ mod kinesis_router {
     }
 
     impl<H: KinesisHandler> ServiceRouter for KinesisServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "kinesis"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Kinesis
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -821,8 +826,8 @@ mod secretsmanager_router {
     }
 
     impl<H: SecretsManagerHandler> ServiceRouter for SecretsManagerServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "secretsmanager"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::SecretsManager
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -884,8 +889,8 @@ mod ses_router {
     }
 
     impl<H: SesHandler> ServiceRouter for SesServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "ses"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Ses
         }
 
         /// SES matches in three ways:
@@ -1052,8 +1057,8 @@ mod apigatewayv2_router {
     }
 
     impl<H: ApiGatewayV2Handler> ServiceRouter for ApiGatewayV2ManagementRouter<H> {
-        fn name(&self) -> &'static str {
-            "apigatewayv2"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::ApiGatewayV2
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -1092,8 +1097,8 @@ mod apigatewayv2_router {
     }
 
     impl ServiceRouter for ApiGatewayV2ExecutionRouter {
-        fn name(&self) -> &'static str {
-            "apigatewayv2-execution"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::ApiGatewayV2Execution
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -1228,8 +1233,8 @@ mod cloudwatch_router {
     }
 
     impl<H: CloudWatchHandler> ServiceRouter for CloudWatchServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "cloudwatch"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::CloudWatch
         }
 
         /// `CloudWatch` Metrics matches in three ways:
@@ -1330,8 +1335,8 @@ mod iam_router {
     }
 
     impl<H: IamHandler> ServiceRouter for IamServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "iam"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Iam
         }
 
         /// IAM matches form-urlencoded POST requests signed
@@ -1399,8 +1404,8 @@ mod sts_router {
     }
 
     impl<H: StsHandler> ServiceRouter for StsServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "sts"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::Sts
         }
 
         /// STS matches form-urlencoded POST requests signed with `sts` `SigV4`
@@ -1478,8 +1483,8 @@ mod cloudfront_router {
     }
 
     impl<H: CloudFrontHandler> ServiceRouter for CloudFrontServiceRouter<H> {
-        fn name(&self) -> &'static str {
-            "cloudfront"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::CloudFront
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -1536,8 +1541,8 @@ mod cloudfront_dataplane_router {
     }
 
     impl ServiceRouter for CloudFrontDataPlaneRouter {
-        fn name(&self) -> &'static str {
-            "cloudfront-dataplane"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::CloudFrontDataPlane
         }
 
         fn matches(&self, req: &http::Request<Incoming>) -> bool {
@@ -1612,8 +1617,8 @@ mod stepfunctions_router {
         }
     }
     impl ServiceRouter for StepFunctionsServiceRouter {
-        fn name(&self) -> &'static str {
-            "stepfunctions"
+        fn service_id(&self) -> rustack_core::ServiceId {
+            rustack_core::ServiceId::StepFunctions
         }
         fn matches(&self, request: &http::Request<Incoming>) -> bool {
             claims_request(request.headers())

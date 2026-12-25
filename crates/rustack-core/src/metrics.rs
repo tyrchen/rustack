@@ -1,4 +1,4 @@
-//! Lock-free atomic gateway metrics and OpenMetrics / Prometheus exposition.
+//! Lock-free atomic gateway metrics and `OpenMetrics` / Prometheus exposition.
 //!
 //! Tracks per-`(service, operation)` request counts, status classes, simulated
 //! throttling, fault injections, and fixed-bucket latency histograms without
@@ -63,7 +63,9 @@ impl CounterValues {
             fault_injected: c.fault_injected.load(Ordering::Relaxed),
             duration_sum_us: c.duration_sum_us.load(Ordering::Relaxed),
             duration_count: c.duration_count.load(Ordering::Relaxed),
-            buckets: std::array::from_fn(|i| c.buckets[i].load(Ordering::Relaxed)),
+            buckets: std::array::from_fn(|i| {
+                c.buckets.get(i).map_or(0, |b| b.load(Ordering::Relaxed))
+            }),
         }
     }
 
@@ -130,7 +132,9 @@ impl OperationCounters {
             .iter()
             .position(|&bound| latency_us <= bound)
             .unwrap_or(14);
-        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        if let Some(bucket) = self.buckets.get(idx) {
+            bucket.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -335,7 +339,7 @@ impl GatewayMetrics {
         }
     }
 
-    /// Render Prometheus / OpenMetrics text exposition format (`0.0.4`).
+    /// Render Prometheus / `OpenMetrics` text exposition format (`0.0.4`).
     #[must_use]
     pub fn render_prometheus(&self, extra_gauges: &[(&str, &str, u64)]) -> String {
         let mut out = String::with_capacity(4096);
@@ -483,8 +487,8 @@ fn render_operation_histograms(out: &mut String, entries: &[(MetricKey, CounterV
         let svc = escape_label(key.service);
         let op = escape_label(&key.operation);
         let mut cumulative = 0u64;
-        for (idx, le) in BUCKET_LABELS_SECS.iter().enumerate() {
-            cumulative += c.buckets[idx];
+        for (le, &count) in BUCKET_LABELS_SECS.iter().zip(c.buckets.iter()) {
+            cumulative += count;
             let _ = writeln!(
                 out,
                 "rustack_request_duration_seconds_bucket{{service=\"{svc}\",operation=\"{op}\",\

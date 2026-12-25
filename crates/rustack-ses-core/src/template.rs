@@ -42,6 +42,11 @@ impl TemplateStore {
         }
     }
 
+    /// Clear all stored email templates.
+    pub fn clear(&self) {
+        self.templates.clear();
+    }
+
     /// Create a new template.
     ///
     /// # Errors

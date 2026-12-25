@@ -112,6 +112,16 @@ impl RustackCloudWatch {
         self.notifier = notifier;
     }
 
+    /// Clear all stored metrics, alarms, dashboards, insight rules, anomaly detectors, and streams.
+    pub fn reset(&self) {
+        self.metric_store.clear();
+        self.alarm_store.clear();
+        self.dashboard_store.clear();
+        self.insight_store.clear();
+        self.anomaly_store.clear();
+        self.metric_stream_store.clear();
+    }
+
     // ── Metric Data ──────────────────────────────────────────────────
 
     /// Publish metric data points to CloudWatch and evaluate matching metric alarms.

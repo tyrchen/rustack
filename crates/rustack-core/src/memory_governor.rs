@@ -1,8 +1,8 @@
 //! Unified process-wide memory budget governor (`GlobalMemoryGovernor`).
 //!
-//! Coordinates in-memory capacity across DynamoDB cold-partition spilling,
+//! Coordinates in-memory capacity across `DynamoDB` cold-partition spilling,
 //! S3 staged payloads, and control-plane buffers so large-scale soak and
-//! benchmark workloads degrade gracefully to disk spill instead of OOMing.
+//! benchmark workloads degrade gracefully to disk spill instead of `OOMing`.
 
 use std::sync::{
     OnceLock,

@@ -26,6 +26,12 @@ impl TopicStore {
         }
     }
 
+    /// Clear all topics and subscriptions.
+    pub fn clear(&self) {
+        self.topics.clear();
+        self.subscription_index.clear();
+    }
+
     /// Get a read-only reference to a topic.
     #[must_use]
     pub fn get_topic(

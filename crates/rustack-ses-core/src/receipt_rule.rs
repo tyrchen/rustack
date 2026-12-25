@@ -48,6 +48,12 @@ impl ReceiptRuleSetStore {
         }
     }
 
+    /// Clear all receipt rule sets and active selection.
+    pub fn clear(&self) {
+        self.rule_sets.clear();
+        *self.active_rule_set.write() = None;
+    }
+
     /// Create a new receipt rule set.
     ///
     /// # Errors

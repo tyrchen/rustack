@@ -212,6 +212,14 @@ impl RustackCognito {
         }
     }
 
+    /// Clear all Cognito User Pools, clients, users, refresh tokens, and revocations.
+    pub(crate) fn reset(&self) {
+        self.pools.clear();
+        self.client_to_pool.clear();
+        self.refresh_tokens.clear();
+        self.revoked_tokens.clear();
+    }
+
     /// Cryptographically verify an RS256 JWT issued by any local Cognito User Pool
     /// (checking signature, revocation, and `SimClock` expiration).
     pub(crate) fn verify_rs256_jwt(&self, token: &str) -> Result<Value, String> {
@@ -813,8 +821,8 @@ impl CognitoServiceRouter {
 }
 
 impl ServiceRouter for CognitoServiceRouter {
-    fn name(&self) -> &'static str {
-        "cognito-idp"
+    fn service_id(&self) -> rustack_core::ServiceId {
+        rustack_core::ServiceId::CognitoIdp
     }
 
     fn matches(&self, req: &http::Request<Incoming>) -> bool {

@@ -41,6 +41,7 @@ mod events_bridge;
 mod gateway;
 #[cfg(feature = "s3")]
 mod handler;
+mod http_configs;
 mod iam_bridge;
 mod inspector;
 mod kms_bridge;
@@ -74,13 +75,13 @@ use rustack_apigatewayv2_core::handler::RustackApiGatewayV2Handler;
 #[cfg(feature = "apigatewayv2")]
 use rustack_apigatewayv2_core::provider::RustackApiGatewayV2;
 #[cfg(feature = "apigatewayv2")]
-use rustack_apigatewayv2_http::service::{ApiGatewayV2HttpConfig, ApiGatewayV2HttpService};
+use rustack_apigatewayv2_http::service::ApiGatewayV2HttpService;
 #[cfg(feature = "cloudfront")]
 use rustack_cloudfront_core::{CloudFrontConfig, RustackCloudFront};
 #[cfg(feature = "cloudfront-dataplane")]
 use rustack_cloudfront_dataplane::{DataPlane, DataPlaneConfig};
 #[cfg(feature = "cloudfront")]
-use rustack_cloudfront_http::service::{CloudFrontHttpConfig, CloudFrontHttpService};
+use rustack_cloudfront_http::service::CloudFrontHttpService;
 #[cfg(feature = "cloudwatch")]
 use rustack_cloudwatch_core::config::CloudWatchConfig;
 #[cfg(feature = "cloudwatch")]
@@ -88,7 +89,7 @@ use rustack_cloudwatch_core::handler::RustackCloudWatchHandler;
 #[cfg(feature = "cloudwatch")]
 use rustack_cloudwatch_core::provider::RustackCloudWatch;
 #[cfg(feature = "cloudwatch")]
-use rustack_cloudwatch_http::service::{CloudWatchHttpConfig, CloudWatchHttpService};
+use rustack_cloudwatch_http::service::CloudWatchHttpService;
 use rustack_core::{
     faults::FaultRegistry,
     finops::FinOpsTracker,
@@ -108,7 +109,7 @@ use rustack_dynamodb_core::handler::RustackDynamoDBHandler;
 #[cfg(feature = "dynamodb")]
 use rustack_dynamodb_core::provider::RustackDynamoDB;
 #[cfg(feature = "dynamodb")]
-use rustack_dynamodb_http::service::{DynamoDBHttpConfig, DynamoDBHttpService};
+use rustack_dynamodb_http::service::DynamoDBHttpService;
 #[cfg(feature = "dynamodbstreams")]
 use rustack_dynamodbstreams_core::config::DynamoDBStreamsConfig;
 #[cfg(feature = "dynamodbstreams")]
@@ -122,9 +123,7 @@ use rustack_dynamodbstreams_core::provider::RustackDynamoDBStreams;
 #[cfg(feature = "dynamodbstreams")]
 use rustack_dynamodbstreams_core::storage::StreamStore;
 #[cfg(feature = "dynamodbstreams")]
-use rustack_dynamodbstreams_http::service::{
-    DynamoDBStreamsHttpConfig, DynamoDBStreamsHttpService,
-};
+use rustack_dynamodbstreams_http::service::DynamoDBStreamsHttpService;
 #[cfg(feature = "events")]
 use rustack_events_core::config::EventsConfig;
 #[cfg(feature = "events")]
@@ -132,7 +131,7 @@ use rustack_events_core::handler::RustackEventsHandler;
 #[cfg(feature = "events")]
 use rustack_events_core::provider::RustackEvents;
 #[cfg(feature = "events")]
-use rustack_events_http::service::{EventsHttpConfig, EventsHttpService};
+use rustack_events_http::service::EventsHttpService;
 #[cfg(feature = "iam")]
 use rustack_iam_core::config::IamConfig;
 #[cfg(feature = "iam")]
@@ -142,7 +141,7 @@ use rustack_iam_core::provider::RustackIam;
 #[cfg(feature = "iam")]
 use rustack_iam_core::store::IamStore;
 #[cfg(feature = "iam")]
-use rustack_iam_http::service::{IamHttpConfig, IamHttpService};
+use rustack_iam_http::service::IamHttpService;
 #[cfg(feature = "kinesis")]
 use rustack_kinesis_core::config::KinesisConfig;
 #[cfg(feature = "kinesis")]
@@ -150,7 +149,7 @@ use rustack_kinesis_core::handler::RustackKinesisHandler;
 #[cfg(feature = "kinesis")]
 use rustack_kinesis_core::provider::RustackKinesis;
 #[cfg(feature = "kinesis")]
-use rustack_kinesis_http::service::{KinesisHttpConfig, KinesisHttpService};
+use rustack_kinesis_http::service::KinesisHttpService;
 #[cfg(feature = "kms")]
 use rustack_kms_core::config::KmsConfig;
 #[cfg(feature = "kms")]
@@ -158,7 +157,7 @@ use rustack_kms_core::handler::RustackKmsHandler;
 #[cfg(feature = "kms")]
 use rustack_kms_core::provider::RustackKms;
 #[cfg(feature = "kms")]
-use rustack_kms_http::service::{KmsHttpConfig, KmsHttpService};
+use rustack_kms_http::service::KmsHttpService;
 #[cfg(feature = "lambda")]
 use rustack_lambda_core::code::{S3CodeFetcher, UnavailableS3CodeFetcher};
 #[cfg(feature = "lambda")]
@@ -176,7 +175,7 @@ use rustack_lambda_core::{
     storage::FunctionStore,
 };
 #[cfg(feature = "lambda")]
-use rustack_lambda_http::service::{LambdaHttpConfig, LambdaHttpService};
+use rustack_lambda_http::service::LambdaHttpService;
 #[cfg(feature = "logs")]
 use rustack_logs_core::config::LogsConfig;
 #[cfg(feature = "logs")]
@@ -184,11 +183,11 @@ use rustack_logs_core::handler::RustackLogsHandler;
 #[cfg(feature = "logs")]
 use rustack_logs_core::provider::RustackLogs;
 #[cfg(feature = "logs")]
-use rustack_logs_http::service::{LogsHttpConfig, LogsHttpService};
+use rustack_logs_http::service::LogsHttpService;
 #[cfg(feature = "s3")]
 use rustack_s3_core::{RustackS3, S3Config};
 #[cfg(feature = "s3")]
-use rustack_s3_http::service::{S3HttpConfig, S3HttpService};
+use rustack_s3_http::service::S3HttpService;
 #[cfg(feature = "secretsmanager")]
 use rustack_secretsmanager_core::config::SecretsManagerConfig;
 #[cfg(feature = "secretsmanager")]
@@ -196,7 +195,7 @@ use rustack_secretsmanager_core::handler::RustackSecretsManagerHandler;
 #[cfg(feature = "secretsmanager")]
 use rustack_secretsmanager_core::provider::RustackSecretsManager;
 #[cfg(feature = "secretsmanager")]
-use rustack_secretsmanager_http::service::{SecretsManagerHttpConfig, SecretsManagerHttpService};
+use rustack_secretsmanager_http::service::SecretsManagerHttpService;
 #[cfg(feature = "ses")]
 use rustack_ses_core::config::SesConfig;
 #[cfg(feature = "ses")]
@@ -204,7 +203,7 @@ use rustack_ses_core::handler::RustackSesHandler;
 #[cfg(feature = "ses")]
 use rustack_ses_core::provider::RustackSes;
 #[cfg(feature = "ses")]
-use rustack_ses_http::service::{SesHttpConfig, SesHttpService};
+use rustack_ses_http::service::SesHttpService;
 #[cfg(feature = "ses")]
 use rustack_ses_http::v2::SesV2HttpService;
 #[cfg(feature = "sns")]
@@ -214,7 +213,7 @@ use rustack_sns_core::handler::RustackSnsHandler;
 #[cfg(feature = "sns")]
 use rustack_sns_core::provider::RustackSns;
 #[cfg(feature = "sns")]
-use rustack_sns_http::service::{SnsHttpConfig, SnsHttpService};
+use rustack_sns_http::service::SnsHttpService;
 #[cfg(feature = "sqs")]
 use rustack_sqs_core::config::SqsConfig;
 #[cfg(feature = "sqs")]
@@ -222,7 +221,7 @@ use rustack_sqs_core::handler::RustackSqsHandler;
 #[cfg(feature = "sqs")]
 use rustack_sqs_core::provider::RustackSqs;
 #[cfg(feature = "sqs")]
-use rustack_sqs_http::service::{SqsHttpConfig, SqsHttpService};
+use rustack_sqs_http::service::SqsHttpService;
 #[cfg(feature = "ssm")]
 use rustack_ssm_core::config::SsmConfig;
 #[cfg(feature = "ssm")]
@@ -230,7 +229,7 @@ use rustack_ssm_core::handler::RustackSsmHandler;
 #[cfg(feature = "ssm")]
 use rustack_ssm_core::provider::RustackSsm;
 #[cfg(feature = "ssm")]
-use rustack_ssm_http::service::{SsmHttpConfig, SsmHttpService};
+use rustack_ssm_http::service::SsmHttpService;
 #[cfg(feature = "stepfunctions")]
 use rustack_stepfunctions_core::TenantScope;
 #[cfg(feature = "stepfunctions")]
@@ -242,7 +241,7 @@ use rustack_sts_core::handler::RustackStsHandler;
 #[cfg(feature = "sts")]
 use rustack_sts_core::provider::RustackSts;
 #[cfg(feature = "sts")]
-use rustack_sts_http::service::{StsHttpConfig, StsHttpService};
+use rustack_sts_http::service::StsHttpService;
 use secrecy::SecretString;
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::Instant};
 use tracing::{info, warn};
@@ -752,263 +751,46 @@ fn init_tracing(log_level: &str) -> Result<()> {
 }
 
 /// Build the [`S3HttpConfig`] from the application [`S3Config`].
-#[cfg(feature = "s3")]
-fn build_s3_http_config(config: &S3Config) -> S3HttpConfig {
-    let credential_provider = build_credential_provider();
-
-    S3HttpConfig {
-        domain: config.s3_domain.clone(),
-        virtual_hosting: config.s3_virtual_hosting,
-        skip_signature_validation: config.s3_skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider: credential_provider.clone(),
-    }
-}
-
-/// Build the [`DynamoDBHttpConfig`] from the [`DynamoDBConfig`].
-#[cfg(feature = "dynamodb")]
-fn build_dynamodb_http_config(config: &DynamoDBConfig) -> DynamoDBHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    DynamoDBHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`SqsHttpConfig`] from the [`SqsConfig`].
-#[cfg(feature = "sqs")]
-fn build_sqs_http_config(config: &SqsConfig) -> SqsHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    SqsHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`SsmHttpConfig`] from the [`SsmConfig`].
-#[cfg(feature = "ssm")]
-fn build_ssm_http_config(config: &SsmConfig) -> SsmHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    SsmHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`SnsHttpConfig`] from the [`SnsConfig`].
-#[cfg(feature = "sns")]
-fn build_sns_http_config(config: &SnsConfig) -> SnsHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    SnsHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`LambdaHttpConfig`] from the [`LambdaConfig`].
-#[cfg(feature = "lambda")]
-fn build_lambda_http_config(config: &LambdaConfig) -> LambdaHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    LambdaHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`EventsHttpConfig`] from the [`EventsConfig`].
-#[cfg(feature = "events")]
-fn build_events_http_config(config: &EventsConfig) -> EventsHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    EventsHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`LogsHttpConfig`] from the [`LogsConfig`].
-#[cfg(feature = "logs")]
-fn build_logs_http_config(config: &LogsConfig) -> LogsHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    LogsHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`KmsHttpConfig`] from the [`KmsConfig`].
-#[cfg(feature = "kms")]
-fn build_kms_http_config(config: &KmsConfig) -> KmsHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    KmsHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`KinesisHttpConfig`] from the [`KinesisConfig`].
-#[cfg(feature = "kinesis")]
-fn build_kinesis_http_config(config: &KinesisConfig) -> KinesisHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    KinesisHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`SecretsManagerHttpConfig`] from the [`SecretsManagerConfig`].
-#[cfg(feature = "secretsmanager")]
-fn build_secretsmanager_http_config(config: &SecretsManagerConfig) -> SecretsManagerHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    SecretsManagerHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`SesHttpConfig`] from the [`SesConfig`].
-#[cfg(feature = "ses")]
-fn build_ses_http_config(config: &SesConfig) -> SesHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    SesHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`ApiGatewayV2HttpConfig`] from the [`ApiGatewayV2Config`].
+#[cfg(all(feature = "cloudwatch", feature = "sns"))]
+use http_configs::LocalCloudWatchAlarmNotifier;
 #[cfg(feature = "apigatewayv2")]
-fn build_apigatewayv2_http_config(config: &ApiGatewayV2Config) -> ApiGatewayV2HttpConfig {
-    let credential_provider = build_credential_provider();
-
-    ApiGatewayV2HttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`DynamoDBStreamsHttpConfig`] from the [`DynamoDBStreamsConfig`].
-#[cfg(feature = "dynamodbstreams")]
-fn build_dynamodbstreams_http_config(config: &DynamoDBStreamsConfig) -> DynamoDBStreamsHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    DynamoDBStreamsHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`CloudWatchHttpConfig`] from the [`CloudWatchConfig`].
-#[cfg(feature = "cloudwatch")]
-fn build_cloudwatch_http_config(config: &CloudWatchConfig) -> CloudWatchHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    CloudWatchHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`IamHttpConfig`] from the [`IamConfig`].
-///
-/// IAM is a global service so we default the region to `us-east-1`.
-#[cfg(feature = "iam")]
-fn build_iam_http_config(config: &IamConfig) -> IamHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    IamHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: "us-east-1".to_owned(),
-        credential_provider,
-    }
-}
-
-/// Build the [`CloudFrontHttpConfig`] from the [`CloudFrontConfig`].
+use http_configs::build_apigatewayv2_http_config;
 #[cfg(feature = "cloudfront")]
-fn build_cloudfront_http_config(config: &CloudFrontConfig) -> CloudFrontHttpConfig {
-    let credential_provider = build_credential_provider();
-    CloudFrontHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build the [`StsHttpConfig`] from the [`StsConfig`].
+use http_configs::build_cloudfront_http_config;
+#[cfg(feature = "cloudwatch")]
+use http_configs::build_cloudwatch_http_config;
+#[cfg(feature = "stepfunctions")]
+use http_configs::build_credential_provider;
+#[cfg(feature = "dynamodb")]
+use http_configs::build_dynamodb_http_config;
+#[cfg(feature = "dynamodbstreams")]
+use http_configs::build_dynamodbstreams_http_config;
+#[cfg(feature = "events")]
+use http_configs::build_events_http_config;
+#[cfg(feature = "iam")]
+use http_configs::build_iam_http_config;
+#[cfg(feature = "kinesis")]
+use http_configs::build_kinesis_http_config;
+#[cfg(feature = "kms")]
+use http_configs::build_kms_http_config;
+#[cfg(feature = "lambda")]
+use http_configs::build_lambda_http_config;
+#[cfg(feature = "logs")]
+use http_configs::build_logs_http_config;
+#[cfg(feature = "s3")]
+use http_configs::build_s3_http_config;
+#[cfg(feature = "secretsmanager")]
+use http_configs::build_secretsmanager_http_config;
+#[cfg(feature = "ses")]
+use http_configs::build_ses_http_config;
+#[cfg(feature = "sns")]
+use http_configs::build_sns_http_config;
+#[cfg(feature = "sqs")]
+use http_configs::build_sqs_http_config;
+#[cfg(feature = "ssm")]
+use http_configs::build_ssm_http_config;
 #[cfg(feature = "sts")]
-fn build_sts_http_config(config: &StsConfig) -> StsHttpConfig {
-    let credential_provider = build_credential_provider();
-
-    StsHttpConfig {
-        skip_signature_validation: config.skip_signature_validation,
-        region: config.default_region.clone(),
-        credential_provider,
-    }
-}
-
-/// Build a credential provider from `ACCESS_KEY` / `SECRET_KEY` environment
-/// variables (used by `MinIO` Mint and other test harnesses).
-#[cfg(any(
-    feature = "s3",
-    feature = "dynamodb",
-    feature = "sqs",
-    feature = "ssm",
-    feature = "sns",
-    feature = "lambda",
-    feature = "stepfunctions",
-    feature = "events",
-    feature = "logs",
-    feature = "kms",
-    feature = "kinesis",
-    feature = "secretsmanager",
-    feature = "ses",
-    feature = "apigatewayv2",
-    feature = "cloudwatch",
-    feature = "dynamodbstreams",
-    feature = "iam",
-    feature = "sts",
-    feature = "cloudfront"
-))]
-fn build_credential_provider() -> Option<Arc<dyn rustack_auth::CredentialProvider>> {
-    use rustack_auth::StaticCredentialProvider;
-
-    let access_key = settings::var("ACCESS_KEY")
-        .or_else(|_| settings::var("AWS_ACCESS_KEY_ID"))
-        .ok()?;
-    let secret_key = settings::var("SECRET_KEY")
-        .or_else(|_| settings::var("AWS_SECRET_ACCESS_KEY"))
-        .ok()?;
-
-    info!("configured credential provider (values redacted)");
-
-    Some(Arc::new(StaticCredentialProvider::new(vec![(
-        access_key, secret_key,
-    )])))
-}
+use http_configs::build_sts_http_config;
 
 /// Accept bounded connections (optional TLS + optional dedicated admin port),
 /// then return the shared shutdown deadline and drain result.
@@ -1217,61 +999,41 @@ async fn push_otlp_batch(
     .await;
 }
 
-#[cfg(all(feature = "cloudwatch", feature = "sns"))]
-#[derive(Debug)]
-struct LocalCloudWatchAlarmNotifier {
-    sns: Arc<std::sync::OnceLock<Arc<RustackSns>>>,
-}
-
-#[cfg(all(feature = "cloudwatch", feature = "sns"))]
-impl rustack_cloudwatch_core::provider::AlarmNotifier for LocalCloudWatchAlarmNotifier {
-    fn notify(&self, action_arns: Vec<String>, subject: String, payload_json: String) {
-        let Some(sns) = self.sns.get().map(Arc::clone) else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        handle.spawn(async move {
-            for arn in action_arns {
-                if !arn.contains(":sns:") {
-                    continue;
-                }
-                let _ = sns
-                    .publish(rustack_sns_model::input::PublishInput {
-                        topic_arn: Some(arn),
-                        subject: Some(subject.clone()),
-                        message: payload_json.clone(),
-                        ..Default::default()
-                    })
-                    .await;
-            }
-        });
+/// Exhaustive compile-time check of whether a canonical [`rustack_core::ServiceId`]
+/// was compiled into this binary.
+const fn is_service_compiled_in(id: rustack_core::ServiceId) -> bool {
+    use rustack_core::ServiceId;
+    match id {
+        ServiceId::S3 => cfg!(feature = "s3"),
+        ServiceId::DynamoDb => cfg!(feature = "dynamodb"),
+        ServiceId::DynamoDbStreams => cfg!(feature = "dynamodbstreams"),
+        ServiceId::Sqs => cfg!(feature = "sqs"),
+        ServiceId::Ssm => cfg!(feature = "ssm"),
+        ServiceId::Sns => cfg!(feature = "sns"),
+        ServiceId::Lambda => cfg!(feature = "lambda"),
+        ServiceId::StepFunctions => cfg!(feature = "stepfunctions"),
+        ServiceId::Events => cfg!(feature = "events"),
+        ServiceId::Logs => cfg!(feature = "logs"),
+        ServiceId::Kms => cfg!(feature = "kms"),
+        ServiceId::Kinesis => cfg!(feature = "kinesis"),
+        ServiceId::SecretsManager => cfg!(feature = "secretsmanager"),
+        ServiceId::Ses => cfg!(feature = "ses"),
+        ServiceId::ApiGatewayV2 | ServiceId::ApiGatewayV2Execution => {
+            cfg!(feature = "apigatewayv2")
+        }
+        ServiceId::CloudWatch => cfg!(feature = "cloudwatch"),
+        ServiceId::Iam => cfg!(feature = "iam"),
+        ServiceId::Sts => cfg!(feature = "sts"),
+        ServiceId::CloudFront => cfg!(feature = "cloudfront"),
+        ServiceId::CloudFrontDataPlane => cfg!(feature = "cloudfront-dataplane"),
+        ServiceId::CognitoIdp => true,
     }
 }
 
 /// Check whether a service name was compiled into this binary.
 fn is_compiled_in(name: &str) -> bool {
-    (name == "s3" && cfg!(feature = "s3"))
-        || (name == "dynamodb" && cfg!(feature = "dynamodb"))
-        || (name == "sqs" && cfg!(feature = "sqs"))
-        || (name == "ssm" && cfg!(feature = "ssm"))
-        || (name == "sns" && cfg!(feature = "sns"))
-        || (name == "lambda" && cfg!(feature = "lambda"))
-        || (name == "stepfunctions" && cfg!(feature = "stepfunctions"))
-        || (name == "events" && cfg!(feature = "events"))
-        || (name == "logs" && cfg!(feature = "logs"))
-        || (name == "kms" && cfg!(feature = "kms"))
-        || (name == "kinesis" && cfg!(feature = "kinesis"))
-        || (name == "secretsmanager" && cfg!(feature = "secretsmanager"))
-        || (name == "ses" && cfg!(feature = "ses"))
-        || (name == "apigatewayv2" && cfg!(feature = "apigatewayv2"))
-        || (name == "cloudwatch" && cfg!(feature = "cloudwatch"))
-        || (name == "dynamodbstreams" && cfg!(feature = "dynamodbstreams"))
-        || (name == "iam" && cfg!(feature = "iam"))
-        || (name == "sts" && cfg!(feature = "sts"))
-        || (name == "cloudfront" && cfg!(feature = "cloudfront"))
-        || name == "cognito-idp"
+    name.parse::<rustack_core::ServiceId>()
+        .is_ok_and(is_service_compiled_in)
 }
 
 /// Parse the `SERVICES` environment variable into a list of service names.
@@ -1284,71 +1046,23 @@ fn parse_enabled_services() -> Vec<String> {
 
 /// Parse a comma-separated services string into a list of service names.
 ///
-/// If the input is empty, returns all compiled-in services.
+/// If the input is empty, returns all compiled-in top-level services derived
+/// exhaustively from [`rustack_core::ServiceId::ALL`].
 fn parse_services_value(raw: &str) -> Vec<String> {
+    use rustack_core::ServiceId;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        // All compiled-in services.
-        let mut all = Vec::new();
-        if cfg!(feature = "s3") {
-            all.push("s3".to_string());
-        }
-        if cfg!(feature = "dynamodb") {
-            all.push("dynamodb".to_string());
-        }
-        if cfg!(feature = "sqs") {
-            all.push("sqs".to_string());
-        }
-        if cfg!(feature = "ssm") {
-            all.push("ssm".to_string());
-        }
-        if cfg!(feature = "sns") {
-            all.push("sns".to_string());
-        }
-        if cfg!(feature = "stepfunctions") {
-            all.push("stepfunctions".to_owned());
-        }
-        if cfg!(feature = "lambda") {
-            all.push("lambda".to_string());
-        }
-        if cfg!(feature = "events") {
-            all.push("events".to_string());
-        }
-        if cfg!(feature = "logs") {
-            all.push("logs".to_string());
-        }
-        if cfg!(feature = "kms") {
-            all.push("kms".to_string());
-        }
-        if cfg!(feature = "kinesis") {
-            all.push("kinesis".to_string());
-        }
-        if cfg!(feature = "secretsmanager") {
-            all.push("secretsmanager".to_string());
-        }
-        if cfg!(feature = "ses") {
-            all.push("ses".to_string());
-        }
-        if cfg!(feature = "apigatewayv2") {
-            all.push("apigatewayv2".to_string());
-        }
-        if cfg!(feature = "cloudwatch") {
-            all.push("cloudwatch".to_string());
-        }
-        if cfg!(feature = "dynamodbstreams") {
-            all.push("dynamodbstreams".to_string());
-        }
-        if cfg!(feature = "iam") {
-            all.push("iam".to_string());
-        }
-        if cfg!(feature = "sts") {
-            all.push("sts".to_string());
-        }
-        all.push("cognito-idp".to_string());
-        if cfg!(feature = "cloudfront") {
-            all.push("cloudfront".to_string());
-        }
-        all
+        ServiceId::ALL
+            .iter()
+            .copied()
+            .filter(|id| {
+                !matches!(
+                    id,
+                    ServiceId::ApiGatewayV2Execution | ServiceId::CloudFrontDataPlane
+                ) && is_service_compiled_in(*id)
+            })
+            .map(|id| id.as_str().to_owned())
+            .collect()
     } else {
         trimmed
             .split(',')
@@ -1565,9 +1279,19 @@ fn build_services_with_runtime(
         #[cfg(feature = "dynamodbstreams")]
         if let Some((store, _)) = stream_store.as_ref() {
             providers.register_dynamodb_streams(Arc::clone(store));
+            workers.register_resettable(
+                rustack_core::ServiceId::DynamoDbStreams,
+                Arc::clone(store),
+                StreamStore::reset,
+            );
             workers.dynamodb_streams = Some(Arc::clone(store));
         }
         providers.register_dynamodb(Arc::clone(&dynamodb_provider));
+        workers.register_resettable(
+            rustack_core::ServiceId::DynamoDb,
+            Arc::clone(&dynamodb_provider),
+            RustackDynamoDB::reset,
+        );
         workers.dynamodb_ttl_reaper =
             crate::runtime::TtlReaperHandle::start(Arc::clone(&dynamodb_provider));
         workers.dynamodb = Some(Arc::clone(&dynamodb_provider));
@@ -1604,6 +1328,11 @@ fn build_services_with_runtime(
         );
         let sqs_provider = Arc::new(RustackSqs::new(sqs_config.clone()));
         providers.register_sqs(Arc::clone(&sqs_provider));
+        workers.register_resettable(
+            rustack_core::ServiceId::Sqs,
+            Arc::clone(&sqs_provider),
+            RustackSqs::reset,
+        );
         workers.sqs = Some(Arc::clone(&sqs_provider));
         let sqs_handler = RustackSqsHandler::new(Arc::clone(&sqs_provider));
         let sqs_http_config = build_sqs_http_config(&sqs_config);
@@ -1615,6 +1344,7 @@ fn build_services_with_runtime(
     };
 
     // ----- Cognito User Pools (lightweight pure-Rust RS256 IDP + JWKS) -----
+    #[cfg_attr(not(feature = "apigatewayv2"), allow(unused_variables))]
     let cognito_provider: Option<Arc<cognito::RustackCognito>> = if is_enabled("cognito-idp") {
         let region = settings::var("DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
         let account =
@@ -1623,6 +1353,11 @@ fn build_services_with_runtime(
             settings::var("GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:4566".to_owned());
         let issuer_base = format!("http://{listen}");
         let provider = Arc::new(cognito::RustackCognito::new(region, account, issuer_base));
+        workers.register_resettable(
+            rustack_core::ServiceId::CognitoIdp,
+            Arc::clone(&provider),
+            cognito::RustackCognito::reset,
+        );
         services.push(Box::new(cognito::CognitoServiceRouter::new(Arc::clone(
             &provider,
         ))));
@@ -1665,6 +1400,11 @@ fn build_services_with_runtime(
         }
         let ssm_provider = Arc::new(ssm);
         providers.register_ssm(Arc::clone(&ssm_provider));
+        workers.register_resettable(
+            rustack_core::ServiceId::Ssm,
+            Arc::clone(&ssm_provider),
+            RustackSsm::reset,
+        );
         workers.ssm = Some(Arc::clone(&ssm_provider));
         let ssm_handler = RustackSsmHandler::new(Arc::clone(&ssm_provider));
         let ssm_http_config = build_ssm_http_config(&ssm_config);
@@ -1684,6 +1424,11 @@ fn build_services_with_runtime(
         let iam_store = Arc::new(IamStore::new());
         let iam_provider = Arc::new(RustackIam::new(iam_store, Arc::new(iam_config.clone())));
         providers.register_iam(Arc::clone(&iam_provider));
+        workers.register_resettable(
+            rustack_core::ServiceId::Iam,
+            Arc::clone(&iam_provider),
+            RustackIam::reset,
+        );
         workers.iam = Some(Arc::clone(&iam_provider));
         let iam_handler = RustackIamHandler::new(Arc::clone(&iam_provider));
         let iam_http_config = build_iam_http_config(&iam_config);
@@ -1715,7 +1460,13 @@ fn build_services_with_runtime(
                 sns: Arc::clone(sns_slot),
             }));
         }
-        let cw_handler = RustackCloudWatchHandler::new(Arc::new(cw_provider));
+        let cw_provider = Arc::new(cw_provider);
+        workers.register_resettable(
+            rustack_core::ServiceId::CloudWatch,
+            Arc::clone(&cw_provider),
+            RustackCloudWatch::reset,
+        );
+        let cw_handler = RustackCloudWatchHandler::new(cw_provider);
         let cw_http_config = build_cloudwatch_http_config(&cw_config);
         let cw_service = CloudWatchHttpService::new(Arc::new(cw_handler), cw_http_config);
         services.push(Box::new(service::CloudWatchServiceRouter::new(cw_service)));
@@ -1730,8 +1481,13 @@ fn build_services_with_runtime(
             ses_require_verified_identity = ses_config.require_verified_identity,
             "initializing SES service",
         );
-        let ses_provider = RustackSes::new(ses_config.clone());
-        let ses_handler = Arc::new(RustackSesHandler::new(Arc::new(ses_provider)));
+        let ses_provider = Arc::new(RustackSes::new(ses_config.clone()));
+        workers.register_resettable(
+            rustack_core::ServiceId::Ses,
+            Arc::clone(&ses_provider),
+            RustackSes::reset,
+        );
+        let ses_handler = Arc::new(RustackSesHandler::new(ses_provider));
         let ses_http_config = build_ses_http_config(&ses_config);
         let ses_v1_service = SesHttpService::new(Arc::clone(&ses_handler), ses_http_config);
         let ses_v2_service = SesV2HttpService::new(Arc::clone(&ses_handler));
@@ -1751,6 +1507,11 @@ fn build_services_with_runtime(
             "initializing STS service",
         );
         let sts_provider = Arc::new(RustackSts::new(sts_config.clone()));
+        workers.register_resettable(
+            rustack_core::ServiceId::Sts,
+            Arc::clone(&sts_provider),
+            RustackSts::reset,
+        );
         workers.sts = Some(Arc::clone(&sts_provider));
         let sts_handler = RustackStsHandler::new(sts_provider);
         let sts_http_config = build_sts_http_config(&sts_config);
@@ -1777,6 +1538,11 @@ fn build_services_with_runtime(
                 Arc::new(rustack_sns_core::publisher::UnavailableSqsPublisher)
             };
         let sns_provider = Arc::new(RustackSns::new(sns_config.clone(), sqs_publisher));
+        workers.register_resettable(
+            rustack_core::ServiceId::Sns,
+            Arc::clone(&sns_provider),
+            RustackSns::reset,
+        );
         workers.sns = Some(Arc::clone(&sns_provider));
         #[cfg(feature = "cloudwatch")]
         if let Some(ref sns_slot) = cw_alarm_sns {
@@ -1813,6 +1579,11 @@ fn build_services_with_runtime(
                 Arc::new(rustack_events_core::delivery::UnavailableTargetDelivery)
             };
         let events_provider = Arc::new(RustackEvents::new(events_config.clone(), delivery));
+        workers.register_resettable(
+            rustack_core::ServiceId::Events,
+            Arc::clone(&events_provider),
+            RustackEvents::reset,
+        );
         workers.events_scheduler =
             runtime::EventSchedulerHandle::start(Arc::clone(&events_provider));
         workers.events = Some(Arc::clone(&events_provider));
@@ -1833,6 +1604,11 @@ fn build_services_with_runtime(
             "initializing CloudWatch Logs service",
         );
         let logs_provider = Arc::new(RustackLogs::new(logs_config.clone()));
+        workers.register_resettable(
+            rustack_core::ServiceId::Logs,
+            Arc::clone(&logs_provider),
+            RustackLogs::reset,
+        );
         logs_provider_arc = Some(Arc::clone(&logs_provider));
         let logs_handler = RustackLogsHandler::new(logs_provider);
         let logs_http_config = build_logs_http_config(&logs_config);
@@ -1846,6 +1622,11 @@ fn build_services_with_runtime(
         info!(
             kms_skip_signature_validation = kms_config.skip_signature_validation,
             "initializing KMS service",
+        );
+        workers.register_resettable(
+            rustack_core::ServiceId::Kms,
+            Arc::clone(&kms_provider),
+            RustackKms::reset,
         );
         let kms_handler = RustackKmsHandler::new(kms_provider);
         let kms_http_config = build_kms_http_config(&kms_config);
@@ -1864,6 +1645,11 @@ fn build_services_with_runtime(
             "initializing Kinesis service",
         );
         let kinesis_provider = Arc::new(RustackKinesis::new(kinesis_config.clone()));
+        workers.register_resettable(
+            rustack_core::ServiceId::Kinesis,
+            Arc::clone(&kinesis_provider),
+            RustackKinesis::reset,
+        );
         kinesis_provider_arc = Some(Arc::clone(&kinesis_provider));
         #[cfg(feature = "events")]
         if let Some(ref delivery) = events_delivery_handle {
@@ -1899,7 +1685,13 @@ fn build_services_with_runtime(
                 iam_enforce,
             )));
         }
-        let sm_handler = RustackSecretsManagerHandler::new(Arc::new(sm));
+        let sm_provider = Arc::new(sm);
+        workers.register_resettable(
+            rustack_core::ServiceId::SecretsManager,
+            Arc::clone(&sm_provider),
+            RustackSecretsManager::reset,
+        );
+        let sm_handler = RustackSecretsManagerHandler::new(sm_provider);
         let sm_http_config = build_secretsmanager_http_config(&sm_config);
         let sm_service = SecretsManagerHttpService::new(Arc::new(sm_handler), sm_http_config);
         services.push(Box::new(service::SecretsManagerServiceRouter::new(
@@ -1924,6 +1716,11 @@ fn build_services_with_runtime(
         }
         let apigw_provider = Arc::new(apigw);
         providers.register_apigatewayv2(Arc::clone(&apigw_provider));
+        workers.register_resettable(
+            rustack_core::ServiceId::ApiGatewayV2,
+            Arc::clone(&apigw_provider),
+            RustackApiGatewayV2::reset,
+        );
         let apigw_handler = RustackApiGatewayV2Handler::new(Arc::clone(&apigw_provider));
         let apigw_http_config = build_apigatewayv2_http_config(&apigw_config);
         let apigw_service =
@@ -1976,6 +1773,11 @@ fn build_services_with_runtime(
     #[cfg(feature = "s3")]
     if let Some(s3_provider) = s3_provider_arc.as_ref() {
         providers.register_s3(Arc::clone(s3_provider));
+        workers.register_resettable(
+            rustack_core::ServiceId::S3,
+            Arc::clone(s3_provider),
+            RustackS3::reset,
+        );
         workers.s3 = Some(Arc::clone(s3_provider));
     }
 
@@ -2046,6 +1848,11 @@ fn build_services_with_runtime(
             let _ = sink.lambda.set(Arc::clone(&lambda_provider));
         }
         providers.register_lambda(Arc::clone(&lambda_provider));
+        workers.register_resettable(
+            rustack_core::ServiceId::Lambda,
+            Arc::clone(&lambda_provider),
+            RustackLambda::reset,
+        );
         workers.esm_supervisor = crate::esm_supervisor::EsmSupervisorHandle::start(
             Arc::clone(&lambda_provider),
             Arc::clone(faults),
@@ -2125,6 +1932,11 @@ fn build_services_with_runtime(
         );
         let cf_provider = Arc::new(RustackCloudFront::new(cf_config.clone()));
         providers.register_cloudfront(Arc::clone(&cf_provider));
+        workers.register_resettable(
+            rustack_core::ServiceId::CloudFront,
+            Arc::clone(&cf_provider),
+            RustackCloudFront::reset,
+        );
         let cf_http_config = build_cloudfront_http_config(&cf_config);
         let cf_service =
             CloudFrontHttpService::new(Arc::new(Arc::clone(&cf_provider)), cf_http_config);
@@ -2157,6 +1969,8 @@ fn build_services_with_runtime(
         let s3_service = S3HttpService::new(s3_handler, s3_http_config);
         services.push(Box::new(service::S3ServiceRouter::new(s3_service)));
     }
+
+    workers.enabled_services = services.iter().map(|svc| svc.service_id()).collect();
 
     Ok(Runtime {
         services,

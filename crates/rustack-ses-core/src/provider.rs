@@ -121,6 +121,15 @@ impl RustackSes {
         }
     }
 
+    /// Clear all SES identities, captured emails, templates, config sets, and receipt rules.
+    pub fn reset(&self) {
+        self.identities.clear();
+        self.emails.clear();
+        self.templates.clear();
+        self.config_sets.clear();
+        self.receipt_rules.clear();
+    }
+
     /// Get a reference to the email store for retrospection.
     #[must_use]
     pub fn email_store(&self) -> &Arc<EmailStore> {

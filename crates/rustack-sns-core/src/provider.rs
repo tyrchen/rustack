@@ -190,6 +190,16 @@ impl RustackSns {
         self.publish_lifecycle.is_ready()
     }
 
+    /// Clear all in-memory SNS topics, subscriptions, platform endpoints, and SMS settings.
+    pub fn reset(&self) {
+        self.topics.clear();
+        self.platform_apps.clear();
+        self.platform_endpoints.clear();
+        self.sms_attributes.write().clear();
+        self.opted_out_numbers.write().clear();
+        self.sandbox_phones.clear();
+    }
+
     /// Return cumulative target-attempt outcomes, including cancellation failures.
     #[must_use]
     pub fn delivery_stats(&self) -> DeliveryStats {

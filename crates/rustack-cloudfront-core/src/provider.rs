@@ -96,6 +96,12 @@ impl RustackCloudFront {
         self.store.import_snapshot(snapshot);
     }
 
+    /// Clear all CloudFront distributions, invalidations, policies, and tags.
+    pub fn reset(&self) {
+        self.store
+            .import_snapshot(CloudFrontStoreSnapshot::default());
+    }
+
     // ---------------------------------------------------------------------
     // Distribution operations
     // ---------------------------------------------------------------------

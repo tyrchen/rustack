@@ -32,6 +32,11 @@ impl DashboardStore {
         }
     }
 
+    /// Clear all stored dashboards.
+    pub fn clear(&self) {
+        self.dashboards.clear();
+    }
+
     /// Store a dashboard (insert or update).
     pub fn put(&self, record: DashboardRecord) {
         self.dashboards

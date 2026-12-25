@@ -7,6 +7,26 @@ pub enum RustackError {
     #[error("invalid AWS account ID: {0} (must be 12-digit numeric string)")]
     InvalidAccountId(String),
 
+    /// Invalid AWS region format.
+    #[error("invalid AWS region: {0}")]
+    InvalidRegion(String),
+
+    /// Invalid AWS ARN format.
+    #[error("invalid AWS ARN: {0}")]
+    InvalidArn(String),
+
+    /// Unknown or invalid Rustack service identifier.
+    #[error("invalid AWS service identifier: {0}")]
+    InvalidServiceId(String),
+
+    /// Invalid multi-tenant isolation namespace name.
+    #[error("invalid namespace name: {0}")]
+    InvalidNamespace(String),
+
+    /// Invalid snapshot identifier.
+    #[error("invalid snapshot name: {0}")]
+    InvalidSnapshotName(String),
+
     /// Configuration error.
     #[error("configuration error: {0}")]
     Config(String),

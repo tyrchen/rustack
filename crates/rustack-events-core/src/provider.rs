@@ -147,6 +147,18 @@ impl RustackEvents {
         self.delivery_queue.is_ready()
     }
 
+    /// Clear all custom buses, rules, archives, connections, endpoints, and replays,
+    /// preserving the built-in `"default"` event bus.
+    pub fn reset(&self) {
+        self.buses.clear();
+        self.archives.clear();
+        self.connections.clear();
+        self.api_destinations.clear();
+        self.endpoints.clear();
+        self.replays.clear();
+        self.create_default_bus();
+    }
+
     /// Return cumulative delivery outcomes; API acceptance is not delivery success.
     #[must_use]
     pub fn delivery_stats(&self) -> DeliveryStats {

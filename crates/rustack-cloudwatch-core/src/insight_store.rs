@@ -18,6 +18,11 @@ impl InsightStore {
         }
     }
 
+    /// Clear all stored insight rules.
+    pub fn clear(&self) {
+        self.rules.clear();
+    }
+
     /// Store an insight rule.
     pub fn put(&self, rule: InsightRule) {
         self.rules.insert(rule.name.clone(), rule);

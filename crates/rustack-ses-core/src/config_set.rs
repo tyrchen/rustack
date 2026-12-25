@@ -40,6 +40,11 @@ impl ConfigurationSetStore {
         }
     }
 
+    /// Clear all stored configuration sets.
+    pub fn clear(&self) {
+        self.config_sets.clear();
+    }
+
     /// Create a new configuration set.
     ///
     /// # Errors
