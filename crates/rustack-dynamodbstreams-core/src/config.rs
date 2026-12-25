@@ -2,6 +2,12 @@
 
 use rustack_core::settings as env;
 
+/// Default maximum number of buffered change records retained per shard.
+pub const DEFAULT_MAX_RECORDS_PER_SHARD: usize = 100_000;
+
+/// Default maximum retention window for stream records (24 hours, matching AWS).
+pub const DEFAULT_MAX_RECORD_AGE_SECONDS: u64 = 86_400;
+
 /// DynamoDB Streams service configuration.
 #[derive(Debug, Clone)]
 pub struct DynamoDBStreamsConfig {
@@ -11,9 +17,9 @@ pub struct DynamoDBStreamsConfig {
     pub default_region: String,
     /// Default account ID for ARNs.
     pub default_account_id: String,
-    /// Maximum records per shard (0 = unlimited).
+    /// Maximum records per shard (`0` = unlimited).
     pub max_records_per_shard: usize,
-    /// Maximum record age in seconds (0 = unlimited).
+    /// Maximum record age in seconds (`0` = unlimited).
     pub max_record_age_seconds: u64,
 }
 
@@ -27,13 +33,14 @@ impl DynamoDBStreamsConfig {
             default_account_id: env::var("DEFAULT_ACCOUNT_ID")
                 .unwrap_or_else(|_| "000000000000".to_owned()),
             max_records_per_shard: env::var("DYNAMODBSTREAMS_MAX_RECORDS_PER_SHARD")
+                .or_else(|_| env::var("DYNAMODB_STREAMS_MAX_RECORDS"))
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
+                .unwrap_or(DEFAULT_MAX_RECORDS_PER_SHARD),
             max_record_age_seconds: env::var("DYNAMODBSTREAMS_MAX_RECORD_AGE_SECONDS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
+                .unwrap_or(DEFAULT_MAX_RECORD_AGE_SECONDS),
         }
     }
 }
@@ -44,8 +51,8 @@ impl Default for DynamoDBStreamsConfig {
             skip_signature_validation: true,
             default_region: "us-east-1".to_owned(),
             default_account_id: "000000000000".to_owned(),
-            max_records_per_shard: 0,
-            max_record_age_seconds: 0,
+            max_records_per_shard: DEFAULT_MAX_RECORDS_PER_SHARD,
+            max_record_age_seconds: DEFAULT_MAX_RECORD_AGE_SECONDS,
         }
     }
 }

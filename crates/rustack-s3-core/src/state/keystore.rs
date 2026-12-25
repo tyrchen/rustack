@@ -375,7 +375,8 @@ impl KeyStore {
         self.objects.is_empty()
     }
 
-    /// List objects matching prefix, delimiter, start-after, and max-keys.
+    /// List objects matching prefix, delimiter, start-after, and max-keys
+    /// in `O(log N + K)` using `BTreeMap::range` and delimiter prefix jumping.
     #[must_use]
     pub fn list_objects(
         &self,
@@ -384,8 +385,9 @@ impl KeyStore {
         start_after: &str,
         max_keys: usize,
     ) -> ListResult {
-        list_from_btree(
-            self.objects.values(),
+        list_from_btree_map(
+            &self.objects,
+            |obj| Some(obj),
             prefix,
             delimiter,
             start_after,
@@ -553,7 +555,7 @@ impl VersionedKeyStore {
         self.objects.is_empty()
     }
 
-    /// List the latest non-delete-marker object for each key.
+    /// List the latest non-delete-marker object for each key in `O(log N + K)`.
     #[must_use]
     pub fn list_objects(
         &self,
@@ -562,17 +564,20 @@ impl VersionedKeyStore {
         start_after: &str,
         max_keys: usize,
     ) -> ListResult {
-        // Build an iterator over the "current" (latest non-DM) object per key.
-        let current_objects = self.objects.values().filter_map(|versions| {
-            // Only consider keys whose latest entry is NOT a delete marker.
-            let latest = versions.first()?;
-            if latest.is_delete_marker() {
-                return None;
-            }
-            latest.as_object()
-        });
-
-        list_from_btree(current_objects, prefix, delimiter, start_after, max_keys)
+        list_from_btree_map(
+            &self.objects,
+            |versions| {
+                let latest = versions.first()?;
+                if latest.is_delete_marker() {
+                    return None;
+                }
+                latest.as_object()
+            },
+            prefix,
+            delimiter,
+            start_after,
+            max_keys,
+        )
     }
 
     /// List all versions (objects and delete markers).
@@ -678,56 +683,108 @@ impl VersionedKeyStore {
 // Shared listing helper
 // ---------------------------------------------------------------------------
 
-/// Build a [`ListResult`] from an iterator of `S3Object` references, applying
-/// prefix, delimiter, start-after, and max-keys filtering.
-fn list_from_btree<'a>(
-    objects: impl Iterator<Item = &'a S3Object>,
+/// Compute the smallest UTF-8 string strictly greater than every string starting
+/// with `prefix`, or `None` if all bytes are `0xFF`.
+fn next_prefix_string(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.pop() {
+        if last < u8::MAX {
+            bytes.push(last + 1);
+            if let Ok(s) = String::from_utf8(bytes.clone()) {
+                return Some(s);
+            }
+            // Retry by popping and incrementing the previous UTF-8 codepoint boundary.
+            bytes.pop();
+        }
+    }
+    None
+}
+
+/// Build a [`ListResult`] from a sorted [`BTreeMap`] in `O(log N + K)` time,
+/// seeking directly to `max(prefix, start_after)`, terminating early past the
+/// prefix upper bound, and jumping past delimiter-grouped subtrees in `O(log N)`.
+fn list_from_btree_map<V>(
+    map: &BTreeMap<String, V>,
+    resolve: impl Fn(&V) -> Option<&S3Object>,
     prefix: &str,
     delimiter: &str,
     start_after: &str,
     max_keys: usize,
 ) -> ListResult {
+    use std::ops::Bound;
+
     let use_delim = !delimiter.is_empty();
     let mut result_objects: Vec<S3Object> = Vec::new();
     let mut common_prefixes: Vec<String> = Vec::new();
-    let mut seen_prefixes = std::collections::HashSet::new();
     let mut count = 0usize;
     let mut is_truncated = false;
+    let mut last_returned_key: Option<String> = None;
 
-    for obj in objects {
-        // Skip keys at or before start_after.
-        if !start_after.is_empty() && obj.key.as_str() <= start_after {
-            continue;
+    // Start at the tighter lower bound between `prefix` (inclusive) and `start_after` (exclusive).
+    let mut cursor: Bound<String> = if start_after.is_empty() {
+        if prefix.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Included(prefix.to_owned())
         }
+    } else if prefix.is_empty() || start_after >= prefix {
+        Bound::Excluded(start_after.to_owned())
+    } else {
+        Bound::Included(prefix.to_owned())
+    };
 
-        // Filter by prefix.
-        if !prefix.is_empty() && !obj.key.starts_with(prefix) {
-            continue;
-        }
+    'seek: loop {
+        let mut jump_to: Option<Bound<String>> = None;
 
-        // Delimiter-based grouping.
-        if use_delim {
-            let after_prefix = &obj.key[prefix.len()..];
-            if let Some(pos) = after_prefix.find(delimiter) {
-                let cp = format!("{}{}{}", prefix, &after_prefix[..pos], delimiter);
-                if seen_prefixes.insert(cp.clone()) {
-                    common_prefixes.push(cp);
-                }
-                continue;
+        let lower = match &cursor {
+            Bound::Included(s) => Bound::Included(s.as_str()),
+            Bound::Excluded(s) => Bound::Excluded(s.as_str()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        for (key, value) in map.range::<str, _>((lower, Bound::Unbounded)) {
+            // Early exit once we leave the prefix range.
+            if !prefix.is_empty() && !key.starts_with(prefix) {
+                break 'seek;
             }
+
+            let Some(obj) = resolve(value) else {
+                continue;
+            };
+
+            if use_delim {
+                let after_prefix = &obj.key[prefix.len()..];
+                if let Some(pos) = after_prefix.find(delimiter) {
+                    let cp = format!("{}{}{}", prefix, &after_prefix[..pos], delimiter);
+                    // Preserve existing max_keys counting semantics for objects,
+                    // while skipping the entire delimiter subtree in O(log N).
+                    common_prefixes.push(cp.clone());
+                    if let Some(next_bound) = next_prefix_string(&cp) {
+                        jump_to = Some(Bound::Included(next_bound));
+                        break;
+                    }
+                    break 'seek;
+                }
+            }
+
+            if count >= max_keys {
+                is_truncated = true;
+                break 'seek;
+            }
+
+            last_returned_key = Some(obj.key.clone());
+            result_objects.push(obj.clone());
+            count += 1;
         }
 
-        if count >= max_keys {
-            is_truncated = true;
+        if let Some(next_cursor) = jump_to {
+            cursor = next_cursor;
+        } else {
             break;
         }
-
-        result_objects.push(obj.clone());
-        count += 1;
     }
 
     let next_marker = if is_truncated {
-        result_objects.last().map(|o| o.key.clone())
+        last_returned_key
     } else {
         None
     };

@@ -392,7 +392,12 @@ impl IntoS3Response for GetObjectOutput {
             website_redirect_location: self.website_redirect_location.as_deref(),
         };
 
-        let builder = http::Response::builder().status(http::StatusCode::OK);
+        let status = if self.content_range.is_some() {
+            http::StatusCode::PARTIAL_CONTENT
+        } else {
+            http::StatusCode::OK
+        };
+        let builder = http::Response::builder().status(status);
         let builder = set_object_metadata_headers(builder, &headers);
 
         let body = if let Some(blob) = self.body {
@@ -447,7 +452,12 @@ impl IntoS3Response for HeadObjectOutput {
             website_redirect_location: self.website_redirect_location.as_deref(),
         };
 
-        let mut builder = http::Response::builder().status(http::StatusCode::OK);
+        let status = if self.content_range.is_some() {
+            http::StatusCode::PARTIAL_CONTENT
+        } else {
+            http::StatusCode::OK
+        };
+        let mut builder = http::Response::builder().status(status);
         // HeadObject has an additional archive_status header not present in GetObject.
         builder = set_optional_display_header(
             builder,
@@ -1167,6 +1177,58 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("text/plain"),
         );
+    }
+
+    #[test]
+    fn test_should_return_206_partial_content_for_get_object_range() {
+        let output = GetObjectOutput {
+            accept_ranges: Some("bytes".to_owned()),
+            body: Some(StreamingBlob::new(Bytes::from("456789"))),
+            content_length: Some(6),
+            content_range: Some("bytes 4-9/16".to_owned()),
+            e_tag: Some("\"etag\"".to_owned()),
+            ..Default::default()
+        };
+        let resp = output.into_s3_response().expect("should build response");
+        assert_eq!(resp.status(), http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers()
+                .get("Content-Range")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 4-9/16"),
+        );
+        assert_eq!(
+            resp.headers()
+                .get("Content-Length")
+                .and_then(|v| v.to_str().ok()),
+            Some("6"),
+        );
+    }
+
+    #[test]
+    fn test_should_return_206_partial_content_for_head_object_range() {
+        let output = HeadObjectOutput {
+            accept_ranges: Some("bytes".to_owned()),
+            content_length: Some(6),
+            content_range: Some("bytes 4-9/16".to_owned()),
+            e_tag: Some("\"etag\"".to_owned()),
+            ..Default::default()
+        };
+        let resp = output.into_s3_response().expect("should build response");
+        assert_eq!(resp.status(), http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers()
+                .get("Content-Range")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 4-9/16"),
+        );
+
+        let full = HeadObjectOutput {
+            content_length: Some(16),
+            ..Default::default()
+        };
+        let full_resp = full.into_s3_response().expect("should build full response");
+        assert_eq!(full_resp.status(), http::StatusCode::OK);
     }
 
     #[test]

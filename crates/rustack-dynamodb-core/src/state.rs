@@ -15,8 +15,51 @@ use rustack_dynamodb_model::{
         TimeToLiveSpecification,
     },
 };
+use serde::Serialize;
 
-use crate::storage::{KeySchema, TableStorage};
+use crate::{
+    index::TableIndexSet,
+    storage::{KeySchema, TableStorage},
+    ttl::TtlIndex,
+};
+
+/// Runtime statistics for a single DynamoDB table.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamoDBTableStats {
+    /// Table name.
+    pub name: String,
+    /// Number of stored items.
+    pub item_count: u64,
+    /// Estimated total item bytes.
+    pub total_size_bytes: u64,
+    /// Number of live partition buckets allocated in memory.
+    pub partition_count: usize,
+    /// Whether TTL is enabled on this table.
+    pub ttl_enabled: bool,
+    /// Number of entries currently tracked in the TTL expiration index.
+    pub ttl_index_len: usize,
+}
+
+/// Aggregated runtime statistics for the DynamoDB service.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamoDBStats {
+    /// Total number of tables.
+    pub table_count: usize,
+    /// Sum of items across all tables.
+    pub total_items: u64,
+    /// Sum of estimated item bytes across all tables.
+    pub total_size_bytes: u64,
+    /// Sum of allocated partition maps across all tables.
+    pub total_partitions: usize,
+    /// Sum of tracked TTL entries across all tables.
+    pub total_ttl_indexed: usize,
+    /// Number of remembered transaction idempotency tokens.
+    pub active_tokens: usize,
+    /// Per-table breakdown.
+    pub tables: Vec<DynamoDBTableStats>,
+}
 
 /// Top-level DynamoDB service state.
 #[derive(Debug)]
@@ -127,23 +170,27 @@ pub struct DynamoDBTable {
     /// Parsed key schema for storage operations.
     pub key_schema: KeySchema,
     /// Attribute definitions.
-    pub attribute_definitions: Vec<AttributeDefinition>,
+    pub attribute_definitions: parking_lot::RwLock<Vec<AttributeDefinition>>,
     /// Billing mode.
-    pub billing_mode: BillingMode,
-    /// Provisioned throughput (accepted but not enforced).
-    pub provisioned_throughput: Option<ProvisionedThroughput>,
+    pub billing_mode: parking_lot::RwLock<BillingMode>,
+    /// Provisioned throughput (metadata).
+    pub provisioned_throughput: parking_lot::RwLock<Option<ProvisionedThroughput>>,
     /// Global secondary index definitions.
-    pub gsi_definitions: Vec<GlobalSecondaryIndex>,
+    pub gsi_definitions: parking_lot::RwLock<Vec<GlobalSecondaryIndex>>,
     /// Local secondary index definitions.
     pub lsi_definitions: Vec<LocalSecondaryIndex>,
+    /// Live sparse secondary indexes (GSIs and LSIs).
+    pub indexes: TableIndexSet,
     /// Stream specification.
-    pub stream_specification: Option<StreamSpecification>,
+    pub stream_specification: parking_lot::RwLock<Option<StreamSpecification>>,
     /// SSE specification.
     pub sse_specification: Option<SSESpecification>,
     /// Tags.
     pub tags: parking_lot::RwLock<Vec<Tag>>,
     /// Time-to-Live specification.
     pub ttl: parking_lot::RwLock<Option<TimeToLiveSpecification>>,
+    /// Per-table ordered expiration index maintained when TTL is enabled.
+    pub ttl_index: TtlIndex,
     /// Point-in-time recovery specification.
     pub point_in_time_recovery: parking_lot::RwLock<PointInTimeRecoverySpecification>,
     /// Table ARN.
@@ -157,6 +204,16 @@ pub struct DynamoDBTable {
 }
 
 impl DynamoDBTable {
+    /// Returns the active TTL attribute name if TTL is currently enabled.
+    #[must_use]
+    pub fn active_ttl_attribute(&self) -> Option<String> {
+        let guard = self.ttl.read();
+        guard
+            .as_ref()
+            .filter(|spec| spec.enabled && !spec.attribute_name.is_empty())
+            .map(|spec| spec.attribute_name.clone())
+    }
+
     /// Build a `TableDescription` from this table's metadata.
     #[must_use]
     pub fn to_description(&self) -> TableDescription {
@@ -166,7 +223,7 @@ impl DynamoDBTable {
             table_name: Some(self.name.clone()),
             table_status: Some(self.status.clone()),
             key_schema: self.key_schema_elements.clone(),
-            attribute_definitions: self.attribute_definitions.clone(),
+            attribute_definitions: self.attribute_definitions.read().clone(),
             table_arn: Some(self.arn.clone()),
             table_id: Some(self.table_id.clone()),
             creation_date_time: Some(creation_time),
@@ -175,46 +232,65 @@ impl DynamoDBTable {
                 i64::try_from(self.storage.total_size_bytes()).unwrap_or(i64::MAX),
             ),
             billing_mode_summary: Some(BillingModeSummary {
-                billing_mode: Some(self.billing_mode.clone()),
+                billing_mode: Some(self.billing_mode.read().clone()),
                 last_update_to_pay_per_request_date_time: Some(creation_time),
             }),
             provisioned_throughput: Some(self.provisioned_throughput_description()),
             warm_throughput: Some(default_table_warm_throughput()),
             global_secondary_indexes: self
                 .gsi_definitions
+                .read()
                 .iter()
-                .map(|gsi| GlobalSecondaryIndexDescription {
-                    index_name: Some(gsi.index_name.clone()),
-                    key_schema: gsi.key_schema.clone(),
-                    projection: Some(gsi.projection.clone()),
-                    index_status: Some(IndexStatus::Active),
-                    provisioned_throughput: gsi.provisioned_throughput.as_ref().map(|pt| {
-                        ProvisionedThroughputDescription {
-                            read_capacity_units: pt.read_capacity_units,
-                            write_capacity_units: pt.write_capacity_units,
-                            ..Default::default()
-                        }
-                    }),
-                    index_size_bytes: Some(0),
-                    warm_throughput: Some(default_gsi_warm_throughput()),
-                    item_count: Some(0),
-                    index_arn: Some(format!("{}/index/{}", self.arn, gsi.index_name)),
-                    ..Default::default()
+                .map(|gsi| {
+                    let live = self.indexes.get(&gsi.index_name);
+                    let idx_items = live
+                        .as_ref()
+                        .map_or(0, |i| i64::try_from(i.item_count()).unwrap_or(i64::MAX));
+                    let idx_bytes = live
+                        .as_ref()
+                        .map_or(0, |i| i64::try_from(i.size_bytes()).unwrap_or(i64::MAX));
+                    GlobalSecondaryIndexDescription {
+                        index_name: Some(gsi.index_name.clone()),
+                        key_schema: gsi.key_schema.clone(),
+                        projection: Some(gsi.projection.clone()),
+                        index_status: Some(IndexStatus::Active),
+                        provisioned_throughput: gsi.provisioned_throughput.as_ref().map(|pt| {
+                            ProvisionedThroughputDescription {
+                                read_capacity_units: pt.read_capacity_units,
+                                write_capacity_units: pt.write_capacity_units,
+                                ..Default::default()
+                            }
+                        }),
+                        index_size_bytes: Some(idx_bytes),
+                        warm_throughput: Some(default_gsi_warm_throughput()),
+                        item_count: Some(idx_items),
+                        index_arn: Some(format!("{}/index/{}", self.arn, gsi.index_name)),
+                        ..Default::default()
+                    }
                 })
                 .collect(),
             local_secondary_indexes: self
                 .lsi_definitions
                 .iter()
-                .map(|lsi| LocalSecondaryIndexDescription {
-                    index_name: Some(lsi.index_name.clone()),
-                    key_schema: lsi.key_schema.clone(),
-                    projection: Some(lsi.projection.clone()),
-                    index_size_bytes: Some(0),
-                    item_count: Some(0),
-                    index_arn: Some(format!("{}/index/{}", self.arn, lsi.index_name)),
+                .map(|lsi| {
+                    let live = self.indexes.get(&lsi.index_name);
+                    let idx_items = live
+                        .as_ref()
+                        .map_or(0, |i| i64::try_from(i.item_count()).unwrap_or(i64::MAX));
+                    let idx_bytes = live
+                        .as_ref()
+                        .map_or(0, |i| i64::try_from(i.size_bytes()).unwrap_or(i64::MAX));
+                    LocalSecondaryIndexDescription {
+                        index_name: Some(lsi.index_name.clone()),
+                        key_schema: lsi.key_schema.clone(),
+                        projection: Some(lsi.projection.clone()),
+                        index_size_bytes: Some(idx_bytes),
+                        item_count: Some(idx_items),
+                        index_arn: Some(format!("{}/index/{}", self.arn, lsi.index_name)),
+                    }
                 })
                 .collect(),
-            stream_specification: self.stream_specification.clone(),
+            stream_specification: self.stream_specification.read().clone(),
             sse_description: self.sse_specification.as_ref().map(|_| SSEDescription {
                 status: Some(SseStatus::Enabled),
                 sse_type: Some(SseType::Aes256),
@@ -243,7 +319,7 @@ impl DynamoDBTable {
                 i64::try_from(self.storage.total_size_bytes()).unwrap_or(i64::MAX),
             ),
             billing_mode_summary: Some(BillingModeSummary {
-                billing_mode: Some(self.billing_mode.clone()),
+                billing_mode: Some(self.billing_mode.read().clone()),
                 last_update_to_pay_per_request_date_time: Some(creation_time),
             }),
             provisioned_throughput: Some(self.provisioned_throughput_description()),
@@ -254,7 +330,7 @@ impl DynamoDBTable {
 
     /// Build the `ProvisionedThroughputDescription` for this table.
     fn provisioned_throughput_description(&self) -> ProvisionedThroughputDescription {
-        self.provisioned_throughput.as_ref().map_or_else(
+        self.provisioned_throughput.read().as_ref().map_or_else(
             || ProvisionedThroughputDescription {
                 read_capacity_units: 0,
                 write_capacity_units: 0,

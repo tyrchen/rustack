@@ -8,6 +8,7 @@
 
 mod config;
 mod error;
+pub mod faults;
 pub mod http;
 pub mod json;
 pub mod settings;

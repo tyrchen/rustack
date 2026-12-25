@@ -8,10 +8,66 @@ use rustack_auth::{AuthMode, sigv4::StreamingVerifier};
 use rustack_core::http::{BodyBudget, BudgetedBody, S3_OBJECT_BODY_LIMIT};
 use rustack_s3_core::{
     checksums::ChecksumAlgorithm,
-    storage::{StagedUpload, UploadWriter},
+    storage::{InMemoryStorage, StagedUpload, UploadWriter},
 };
 use rustack_s3_model::error::{S3Error, S3ErrorCode};
 use sha2::{Digest, Sha256};
+
+/// Determine the minimal set of checksum algorithms needed for an upload so
+/// common `PutObject` requests do not compute unused SHA-1/CRC32C/CRC64NVME/SHA-256
+/// digests on every byte.
+fn select_upload_algorithms(
+    parts: &http::request::Parts,
+    need_all_for_multipart: bool,
+) -> Vec<ChecksumAlgorithm> {
+    if need_all_for_multipart {
+        return UploadWriter::ALL_CHECKSUMS.to_vec();
+    }
+    // CRC32 is the cheap default checksum stored by PutObject when none is specified.
+    let mut algos = vec![ChecksumAlgorithm::Crc32];
+    let mut push_unique = |algo: ChecksumAlgorithm| {
+        if !algos.contains(&algo) {
+            algos.push(algo);
+        }
+    };
+    if parts.headers.contains_key("x-amz-checksum-crc32c") {
+        push_unique(ChecksumAlgorithm::Crc32c);
+    }
+    if parts.headers.contains_key("x-amz-checksum-crc64nvme") {
+        push_unique(ChecksumAlgorithm::Crc64Nvme);
+    }
+    if parts.headers.contains_key("x-amz-checksum-sha1") {
+        push_unique(ChecksumAlgorithm::Sha1);
+    }
+    if parts.headers.contains_key("x-amz-checksum-sha256") {
+        push_unique(ChecksumAlgorithm::Sha256);
+    }
+    if let Some(algo) = parts
+        .headers
+        .get("x-amz-sdk-checksum-algorithm")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<ChecksumAlgorithm>().ok())
+    {
+        push_unique(algo);
+    }
+    if let Some(trailer) = parts
+        .headers
+        .get("x-amz-trailer")
+        .and_then(|v| v.to_str().ok())
+    {
+        for name in trailer.split(',').map(str::trim) {
+            match name {
+                "x-amz-checksum-crc32" => push_unique(ChecksumAlgorithm::Crc32),
+                "x-amz-checksum-crc32c" => push_unique(ChecksumAlgorithm::Crc32c),
+                "x-amz-checksum-crc64nvme" => push_unique(ChecksumAlgorithm::Crc64Nvme),
+                "x-amz-checksum-sha1" => push_unique(ChecksumAlgorithm::Sha1),
+                "x-amz-checksum-sha256" => push_unique(ChecksumAlgorithm::Sha256),
+                _ => {}
+            }
+        }
+    }
+    algos
+}
 
 fn invalid(message: impl std::fmt::Display) -> S3Error {
     S3Error::with_message(S3ErrorCode::InvalidRequest, message.to_string())
@@ -27,6 +83,7 @@ fn denied(error: impl std::fmt::Display) -> S3Error {
 }
 
 /// Stage and authenticate decoded bytes without allocating a complete object.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn receive<B>(
     parts: &mut http::request::Parts,
     incoming: B,
@@ -84,21 +141,32 @@ where
         body: BudgetedBody::new(incoming, budget),
         pending: Bytes::new(),
     };
-    let mut writer = UploadWriter::new().await.map_err(invalid)?;
-    let mut digest = Sha256::new();
+    let need_sha256_hex = matches!(mode, AuthMode::Required(_))
+        || (!marker.is_empty()
+            && !marker.starts_with("STREAMING-")
+            && marker != "UNSIGNED-PAYLOAD");
+    // Multipart UploadPart may inherit a checksum algorithm configured at
+    // CreateMultipartUpload time without repeating it in part headers.
+    let is_upload_part = parts
+        .uri
+        .query()
+        .is_some_and(|q| q.contains("partNumber=") && q.contains("uploadId="));
+    let algorithms = select_upload_algorithms(parts, is_upload_part);
+    let mut writer = UploadWriter::with_options(
+        InMemoryStorage::default_max_memory_size(),
+        &algorithms,
+        need_sha256_hex,
+    );
     let mut trailers = BTreeMap::new();
     if chunked {
-        trailers = source
-            .copy_chunked(&mut writer, &mut digest, verifier.as_mut())
-            .await?;
+        trailers = source.copy_chunked(&mut writer, verifier.as_mut()).await?;
     } else {
         while let Some(data) = source.next().await? {
-            digest.update(&data);
             writer.write(&data).await.map_err(invalid)?;
         }
     }
     let upload = Arc::new(writer.finish().await.map_err(invalid)?);
-    let actual_hash = hex::encode(digest.finalize());
+    let actual_hash = upload.sha256_hex().unwrap_or("");
     if let Some(value) = parts.headers.get("x-amz-decoded-content-length") {
         let declared = value
             .to_str()
@@ -123,7 +191,7 @@ where
         return Err(invalid("streaming marker requires chunk framing"));
     }
     validate_trailers(parts, &upload, &trailers, verifier.as_mut(), &marker)?;
-    authenticate(parts, mode, &actual_hash)?;
+    authenticate(parts, mode, actual_hash)?;
     for (name, value) in trailers {
         if name == "x-amz-trailer-signature" {
             continue;
@@ -239,7 +307,7 @@ fn validate_trailers(
         let value = trailers
             .get(*name)
             .ok_or_else(|| invalid("missing checksum trailer"))?;
-        if upload.checksum(algorithm).map_err(invalid)? != value {
+        if upload.checksum(algorithm).map_err(invalid)?.as_str() != value {
             return Err(S3Error::with_message(
                 S3ErrorCode::BadDigest,
                 "trailer checksum mismatch",
@@ -287,7 +355,6 @@ where
     async fn copy_chunked(
         &mut self,
         writer: &mut UploadWriter,
-        digest: &mut Sha256,
         mut verifier: Option<&mut StreamingVerifier>,
     ) -> Result<BTreeMap<String, String>, S3Error> {
         loop {
@@ -314,20 +381,24 @@ where
                 return Err(invalid("chunk exceeds object budget"));
             }
             let mut remaining = size;
-            let mut chunk_digest = Sha256::new();
+            let mut chunk_digest = verifier.is_some().then(Sha256::new);
             while remaining != 0 {
                 let data = self.take(remaining).await?;
                 remaining = remaining
                     .checked_sub(data.len() as u64)
                     .ok_or_else(|| invalid("chunk length overflow"))?;
-                chunk_digest.update(&data);
-                digest.update(&data);
+                if let Some(ref mut cd) = chunk_digest {
+                    cd.update(&data);
+                }
                 writer.write(&data).await.map_err(invalid)?;
             }
             if let Some(verifier) = verifier.as_mut() {
+                let hash_hex = chunk_digest
+                    .map(|cd| hex::encode(cd.finalize()))
+                    .unwrap_or_default();
                 verifier
                     .verify_chunk(
-                        &hex::encode(chunk_digest.finalize()),
+                        &hash_hex,
                         signature.ok_or_else(|| denied("missing chunk signature"))?,
                     )
                     .map_err(denied)?;
@@ -463,12 +534,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(upload.size(), 17 * 1024 * 1024);
-        let path = upload.path().to_owned();
+        let path = upload
+            .path()
+            .expect("17 MiB upload must spill to disk")
+            .to_owned();
         assert!(path.exists());
         drop(upload);
+        for _ in 0..20 {
+            if !path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert!(
             !path.exists(),
             "unpublished staged data must be removed on cancellation/drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_should_keep_small_upload_in_memory_without_temp_file() {
+        let mut req_parts = parts("UNSIGNED-PAYLOAD");
+        let upload = receive(
+            &mut req_parts,
+            Full::new(Bytes::from_static(b"small sstable header")),
+            AuthMode::Development,
+        )
+        .await
+        .unwrap();
+        assert_eq!(upload.size(), 20);
+        assert!(
+            upload.path().is_none(),
+            "small upload should stay in memory without creating a temp file"
+        );
+        assert_eq!(
+            upload.as_bytes().map(Bytes::as_ref),
+            Some(b"small sstable header".as_slice())
         );
     }
 

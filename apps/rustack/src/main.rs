@@ -77,7 +77,7 @@ use rustack_cloudwatch_core::handler::RustackCloudWatchHandler;
 use rustack_cloudwatch_core::provider::RustackCloudWatch;
 #[cfg(feature = "cloudwatch")]
 use rustack_cloudwatch_http::service::{CloudWatchHttpConfig, CloudWatchHttpService};
-use rustack_core::settings;
+use rustack_core::{faults::FaultRegistry, settings};
 #[cfg(feature = "dynamodb")]
 use rustack_dynamodb_core::config::DynamoDBConfig;
 #[cfg(feature = "dynamodb")]
@@ -256,6 +256,8 @@ enum CliAction {
     Run {
         /// Optional named runtime snapshot to load/save.
         snapshot: Option<String>,
+        /// Enable the `/_rustack/faults` chaos fault injection control plane.
+        enable_faults: bool,
     },
     /// Print help text to stdout and exit 0.
     Help,
@@ -292,20 +294,37 @@ where
         return CliAction::Version;
     }
 
-    let mut action = CliAction::Run { snapshot: None };
+    let mut action = CliAction::Run {
+        snapshot: None,
+        enable_faults: false,
+    };
     let mut iter = tokens.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => return CliAction::Help,
             "-v" | "--version" => return CliAction::Version,
             "--health-check" => {
-                if !matches!(action, CliAction::Run { snapshot: None }) {
+                if !matches!(
+                    action,
+                    CliAction::Run {
+                        snapshot: None,
+                        enable_faults: false
+                    }
+                ) {
                     return CliAction::UnknownFlag(
-                        "conflicting --health-check/--snapshot options".to_owned(),
+                        "conflicting --health-check/--snapshot/--enable-faults options".to_owned(),
                     );
                 }
                 action = CliAction::HealthCheck;
             }
+            "--enable-faults" => match &mut action {
+                CliAction::Run { enable_faults, .. } => *enable_faults = true,
+                _ => {
+                    return CliAction::UnknownFlag(
+                        "conflicting --health-check/--enable-faults options".to_owned(),
+                    );
+                }
+            },
             "--snapshot" => {
                 let Some(name) = iter.next() else {
                     return CliAction::MissingFlagValue("--snapshot".to_owned());
@@ -314,7 +333,7 @@ where
                     return CliAction::MissingFlagValue("--snapshot".to_owned());
                 }
                 match &mut action {
-                    CliAction::Run { snapshot } if snapshot.is_none() => *snapshot = Some(name),
+                    CliAction::Run { snapshot, .. } if snapshot.is_none() => *snapshot = Some(name),
                     _ => {
                         return CliAction::UnknownFlag(
                             "duplicate or conflicting --snapshot option".to_owned(),
@@ -330,7 +349,7 @@ where
                     return CliAction::MissingFlagValue("--snapshot".to_owned());
                 }
                 match &mut action {
-                    CliAction::Run { snapshot } if snapshot.is_none() => {
+                    CliAction::Run { snapshot, .. } if snapshot.is_none() => {
                         *snapshot = Some(name.to_owned());
                     }
                     _ => {
@@ -360,7 +379,8 @@ fn help_text() -> String {
          -h, --help            Print this help message and exit\n    \
          -v, --version         Print version information and exit\n        \
          --health-check        Probe the gateway health endpoint, exit 0 if healthy\n        \
-         --snapshot <name>     Load snapshot before serving and save it on shutdown\n\
+         --snapshot <name>     Load snapshot before serving and save it on shutdown\n        \
+         --enable-faults       Enable /_rustack/faults chaos fault injection control plane\n\
          \n\
          ENVIRONMENT:\n    \
          GATEWAY_LISTEN        Bind address (default: 127.0.0.1:4566)\n    \
@@ -368,6 +388,7 @@ fn help_text() -> String {
          LOG_LEVEL             Log level filter (default: info)\n    \
          RUST_LOG              Fine-grained tracing filter (overrides LOG_LEVEL)\n    \
          RUSTACK_SNAPSHOT_DIR  Snapshot storage root (default: .rustack/snapshots)\n    \
+         RUSTACK_ENABLE_FAULTS Enable /_rustack/faults chaos fault injection (true/1)\n    \
          ACCESS_KEY,SECRET_KEY Static credentials (also accepts AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)\n\
          \n\
          COMPILED-IN SERVICES:\n    \
@@ -973,6 +994,7 @@ impl Runtime {
 fn build_services(is_enabled: impl Fn(&str) -> bool) -> Result<Runtime> {
     build_services_with_runtime(
         is_enabled,
+        &Arc::new(FaultRegistry::default()),
         #[cfg(all(feature = "lambda", unix))]
         None,
     )
@@ -982,8 +1004,11 @@ fn build_services(is_enabled: impl Fn(&str) -> bool) -> Result<Runtime> {
 #[allow(clippy::too_many_lines)]
 fn build_services_with_runtime(
     is_enabled: impl Fn(&str) -> bool,
+    faults: &Arc<FaultRegistry>,
     #[cfg(all(feature = "lambda", unix))] installation: Option<DockerInstallation>,
 ) -> Result<Runtime> {
+    #[cfg(not(feature = "dynamodb"))]
+    let _ = faults;
     let mut services: Vec<Box<dyn ServiceRouter>> = Vec::new();
     let providers = RuntimeProviders::default();
     #[cfg(any(
@@ -1010,15 +1035,22 @@ fn build_services_with_runtime(
             dynamodb_skip_signature_validation = dynamodb_config.skip_signature_validation,
             "initializing DynamoDB service",
         );
-        let dynamodb_provider = RustackDynamoDB::new(dynamodb_config.clone());
-        #[cfg(feature = "dynamodbstreams")]
-        let mut dynamodb_provider = dynamodb_provider;
+        let mut dynamodb_provider = RustackDynamoDB::new(dynamodb_config.clone());
+        dynamodb_provider.set_faults(Arc::clone(faults));
 
-        // Wire in DynamoDB Streams emitter and lifecycle manager if enabled.
+        // Wire in DynamoDB Streams emitter and lifecycle manager whenever
+        // DynamoDB is enabled (unless explicitly disabled via env), so
+        // `SERVICES=dynamodb,s3` supports Streams out of the box just like AWS.
         #[cfg(feature = "dynamodbstreams")]
-        let stream_store = if is_enabled("dynamodbstreams") {
+        let streams_disabled = settings::var("DYNAMODB_DISABLE_STREAMS")
+            .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "TRUE" | "YES"));
+        #[cfg(feature = "dynamodbstreams")]
+        let stream_store = if is_enabled("dynamodbstreams") || !streams_disabled {
             let streams_config = DynamoDBStreamsConfig::from_env();
-            let store = Arc::new(StreamStore::new());
+            let store = Arc::new(StreamStore::with_limits(
+                streams_config.max_records_per_shard,
+                streams_config.max_record_age_seconds,
+            ));
             let emitter = Arc::new(DynamoDBStreamEmitter::new(
                 Arc::clone(&store),
                 dynamodb_config.default_region.clone(),
@@ -1039,8 +1071,11 @@ fn build_services_with_runtime(
         #[cfg(feature = "dynamodbstreams")]
         if let Some((store, _)) = stream_store.as_ref() {
             providers.register_dynamodb_streams(Arc::clone(store));
+            workers.dynamodb_streams = Some(Arc::clone(store));
         }
         providers.register_dynamodb(Arc::clone(&dynamodb_provider));
+        workers.dynamodb_ttl_reaper =
+            crate::runtime::TtlReaperHandle::start(Arc::clone(&dynamodb_provider));
         workers.dynamodb = Some(Arc::clone(&dynamodb_provider));
         let dynamodb_handler = RustackDynamoDBHandler::new(Arc::clone(&dynamodb_provider));
         let dynamodb_http_config = build_dynamodb_http_config(&dynamodb_config);
@@ -1320,6 +1355,7 @@ fn build_services_with_runtime(
     #[cfg(feature = "s3")]
     if let Some(s3_provider) = s3_provider_arc.as_ref() {
         providers.register_s3(Arc::clone(s3_provider));
+        workers.s3 = Some(Arc::clone(s3_provider));
     }
 
     // ----- Lambda (register before S3: S3 is the catch-all) -----
@@ -1474,7 +1510,7 @@ fn main() -> Result<()> {
 async fn run() -> Result<()> {
     // Parse CLI flags once and dispatch. Help / version are handled before
     // any tracing or config work so they're cheap and side-effect free.
-    let snapshot_name = match classify_args(std::env::args()) {
+    let (snapshot_name, cli_enable_faults) = match classify_args(std::env::args()) {
         CliAction::Help => {
             print!("{}", help_text());
             return Ok(());
@@ -1509,13 +1545,19 @@ async fn run() -> Result<()> {
             }
             return Ok(());
         }
-        CliAction::Run { snapshot } => snapshot,
+        CliAction::Run {
+            snapshot,
+            enable_faults,
+        } => (snapshot, enable_faults),
     };
 
     let config = settings::initialize().await?;
     let listen_addr = gateway_listen_addr();
     let log = log_level();
     init_tracing(&log)?;
+    let env_enable_faults = settings::var("RUSTACK_ENABLE_FAULTS")
+        .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "TRUE" | "YES"));
+    let faults = Arc::new(FaultRegistry::new(cli_enable_faults || env_enable_faults));
     let snapshot_config = snapshot_name.map(SnapshotConfig::from_name).transpose()?;
 
     let enabled = parse_enabled_services();
@@ -1595,6 +1637,7 @@ async fn run() -> Result<()> {
     };
     let construction = build_services_with_runtime(
         |name| enabled.iter().any(|s| s == name),
+        &faults,
         #[cfg(all(feature = "lambda", unix))]
         installation,
     );
@@ -1715,7 +1758,9 @@ async fn run() -> Result<()> {
         mut workflows,
     } = runtime;
     let workers = Arc::new(workers);
-    let gateway = GatewayService::new(services).with_workers(Arc::clone(&workers));
+    let gateway = GatewayService::new(services)
+        .with_workers(Arc::clone(&workers))
+        .with_faults(Arc::clone(&faults));
     #[cfg(feature = "lambda")]
     let gateway = match gateway_instance {
         Some(instance) => gateway.with_runtime_identity(instance),
@@ -2237,7 +2282,28 @@ mod tests {
     fn test_should_classify_no_args_as_run() {
         assert_eq!(
             classify_args(["rustack"]),
-            CliAction::Run { snapshot: None }
+            CliAction::Run {
+                snapshot: None,
+                enable_faults: false,
+            }
+        );
+    }
+
+    #[test]
+    fn test_should_classify_enable_faults_flag() {
+        assert_eq!(
+            classify_args(["rustack", "--enable-faults"]),
+            CliAction::Run {
+                snapshot: None,
+                enable_faults: true,
+            }
+        );
+        assert_eq!(
+            classify_args(["rustack", "--snapshot=dev", "--enable-faults"]),
+            CliAction::Run {
+                snapshot: Some("dev".to_owned()),
+                enable_faults: true,
+            }
         );
     }
 
@@ -2291,7 +2357,8 @@ mod tests {
         assert_eq!(
             classify_args(["rustack", "--snapshot", "dev"]),
             CliAction::Run {
-                snapshot: Some("dev".to_owned())
+                snapshot: Some("dev".to_owned()),
+                enable_faults: false,
             }
         );
     }
@@ -2301,7 +2368,8 @@ mod tests {
         assert_eq!(
             classify_args(["rustack", "--snapshot=dev"]),
             CliAction::Run {
-                snapshot: Some("dev".to_owned())
+                snapshot: Some("dev".to_owned()),
+                enable_faults: false,
             }
         );
     }

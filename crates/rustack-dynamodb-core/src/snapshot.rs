@@ -14,9 +14,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    provider::RustackDynamoDB,
+    index::{SecondaryIndex, SecondaryIndexKind, TableIndexSet},
+    provider::{RustackDynamoDB, parse_key_schema},
     state::{DynamoDBServiceState, DynamoDBTable},
     storage::{KeySchema, StorageError, TableStorage},
+    ttl::{TtlIndex, parse_ttl_epoch},
 };
 
 /// Errors raised while exporting or importing DynamoDB snapshots.
@@ -96,7 +98,7 @@ impl RustackDynamoDB {
     /// Export DynamoDB tables and items into a snapshot.
     #[must_use]
     pub fn export_snapshot(&self) -> DynamoDBSnapshot {
-        let _operation = self.operation_gate.lock();
+        let _operation = self.operation_gate.write();
         let tables = self
             .state
             .snapshot_tables()
@@ -106,12 +108,12 @@ impl RustackDynamoDB {
                 status: table.status.clone(),
                 key_schema_elements: table.key_schema_elements.clone(),
                 key_schema: table.key_schema.clone(),
-                attribute_definitions: table.attribute_definitions.clone(),
-                billing_mode: table.billing_mode.clone(),
-                provisioned_throughput: table.provisioned_throughput.clone(),
-                gsi_definitions: table.gsi_definitions.clone(),
+                attribute_definitions: table.attribute_definitions.read().clone(),
+                billing_mode: table.billing_mode.read().clone(),
+                provisioned_throughput: table.provisioned_throughput.read().clone(),
+                gsi_definitions: table.gsi_definitions.read().clone(),
                 lsi_definitions: table.lsi_definitions.clone(),
-                stream_specification: table.stream_specification.clone(),
+                stream_specification: table.stream_specification.read().clone(),
                 sse_specification: table.sse_specification.clone(),
                 tags: table.tags.read().clone(),
                 ttl: table.ttl.read().clone(),
@@ -132,7 +134,7 @@ impl RustackDynamoDB {
     ///
     /// Returns an error if a stored item cannot be restored into its table.
     pub fn import_snapshot(&self, snapshot: DynamoDBSnapshot) -> Result<(), DynamoDBSnapshotError> {
-        let _operation = self.operation_gate.lock();
+        let _operation = self.operation_gate.write();
         let replacement = DynamoDBServiceState::new();
         for table_snapshot in snapshot.tables {
             let table_name = table_snapshot.name.clone();
@@ -146,20 +148,69 @@ impl RustackDynamoDB {
                     })?;
             }
 
+            let ttl_index = TtlIndex::default();
+            if let Some(ref spec) = table_snapshot.ttl {
+                if spec.enabled && !spec.attribute_name.is_empty() {
+                    storage.for_each_item(|pk, item| {
+                        if let Some(exp) = parse_ttl_epoch(item, &spec.attribute_name) {
+                            ttl_index.upsert(pk, Some(exp));
+                        }
+                    });
+                }
+            }
+
+            let indexes = TableIndexSet::default();
+            for gsi in &table_snapshot.gsi_definitions {
+                if let Ok(schema) =
+                    parse_key_schema(&gsi.key_schema, &table_snapshot.attribute_definitions)
+                {
+                    let idx = SecondaryIndex::new(
+                        gsi.index_name.clone(),
+                        SecondaryIndexKind::Global,
+                        schema,
+                        gsi.projection.clone(),
+                        table_snapshot.key_schema.clone(),
+                    );
+                    idx.backfill_from(&storage);
+                    indexes.insert(idx);
+                }
+            }
+            for lsi in &table_snapshot.lsi_definitions {
+                if let Ok(schema) =
+                    parse_key_schema(&lsi.key_schema, &table_snapshot.attribute_definitions)
+                {
+                    let idx = SecondaryIndex::new(
+                        lsi.index_name.clone(),
+                        SecondaryIndexKind::Local,
+                        schema,
+                        lsi.projection.clone(),
+                        table_snapshot.key_schema.clone(),
+                    );
+                    idx.backfill_from(&storage);
+                    indexes.insert(idx);
+                }
+            }
+
             let table = DynamoDBTable {
                 name: table_snapshot.name.clone(),
                 status: table_snapshot.status,
                 key_schema_elements: table_snapshot.key_schema_elements,
                 key_schema: table_snapshot.key_schema,
-                attribute_definitions: table_snapshot.attribute_definitions,
-                billing_mode: table_snapshot.billing_mode,
-                provisioned_throughput: table_snapshot.provisioned_throughput,
-                gsi_definitions: table_snapshot.gsi_definitions,
+                attribute_definitions: parking_lot::RwLock::new(
+                    table_snapshot.attribute_definitions,
+                ),
+                billing_mode: parking_lot::RwLock::new(table_snapshot.billing_mode),
+                provisioned_throughput: parking_lot::RwLock::new(
+                    table_snapshot.provisioned_throughput,
+                ),
+                gsi_definitions: parking_lot::RwLock::new(table_snapshot.gsi_definitions),
                 lsi_definitions: table_snapshot.lsi_definitions,
-                stream_specification: table_snapshot.stream_specification,
+                indexes,
+                stream_specification: parking_lot::RwLock::new(table_snapshot.stream_specification),
                 sse_specification: table_snapshot.sse_specification,
                 tags: parking_lot::RwLock::new(table_snapshot.tags),
                 ttl: parking_lot::RwLock::new(table_snapshot.ttl),
+                ttl_index,
                 point_in_time_recovery: parking_lot::RwLock::new(
                     table_snapshot.point_in_time_recovery,
                 ),

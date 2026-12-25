@@ -1,0 +1,485 @@
+//! Server-side chaos fault injection registry (`/_rustack/faults`).
+//!
+//! Designed for zero overhead on the hot path: when fault injection is disabled
+//! or no rules are installed, [`FaultRegistry::evaluate`] executes a single
+//! `AtomicUsize::load(Ordering::Relaxed)` and returns `None` without locking or
+//! allocating.
+
+use std::sync::{
+    RwLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Action taken when a fault rule fires.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum FaultAction {
+    /// Return a modeled AWS wire error immediately before invoking the service.
+    #[serde(rename_all = "camelCase")]
+    Error {
+        /// AWS error code (e.g., `ProvisionedThroughputExceededException`,
+        /// `TransactionCanceledException`, `SlowDown`, `InternalServerError`).
+        code: String,
+        /// Optional human-readable error message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// Optional HTTP status override (defaults based on service & code).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_code: Option<u16>,
+        /// Optional DynamoDB `CancellationReasons` code (e.g., `TransactionConflict`)
+        /// when injecting `TransactionCanceledException`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancellation_reason: Option<String>,
+    },
+    /// Sleep `delay_ms` before forwarding the request (tests Hedged Read / timeouts).
+    #[serde(rename_all = "camelCase")]
+    Delay {
+        /// Artificial latency in milliseconds.
+        delay_ms: u64,
+    },
+    /// Truncate an HTTP response body after `after_bytes` while keeping the
+    /// declared `Content-Length` (tests client checksum & retry handling).
+    #[serde(rename_all = "camelCase")]
+    TruncateBody {
+        /// Maximum response bytes delivered before terminating the stream with an I/O error.
+        after_bytes: usize,
+    },
+    /// DynamoDB batch partial-success injection: leave up to `unprocessed_count`
+    /// items unprocessed in `BatchWriteItem` (`UnprocessedItems`) or
+    /// `BatchGetItem` (`UnprocessedKeys`).
+    #[serde(rename_all = "camelCase")]
+    PartialBatch {
+        /// Number of trailing batch items to return as unprocessed.
+        unprocessed_count: usize,
+    },
+}
+
+/// Request payload for `POST /_rustack/faults`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaultRuleSpec {
+    /// Target AWS service name (`"dynamodb"`, `"s3"`, or `"*"`).
+    pub service: String,
+    /// Optional AWS operation name (e.g., `"TransactWriteItems"`, `"BatchWriteItem"`,
+    /// `"GetObject"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Optional table name (DynamoDB) or bucket name (S3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// Optional S3 object key prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_prefix: Option<String>,
+    /// Skip the first `after` matching requests before triggering (default `0`).
+    #[serde(default)]
+    pub after: u64,
+    /// Maximum number of times this rule should trigger (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    /// Trigger probability in `0.0..=1.0` (default `1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probability: Option<f64>,
+    /// Fault effect to inject.
+    pub action: FaultAction,
+}
+
+/// Snapshot view of an installed fault rule returned by `GET /_rustack/faults`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaultRuleView {
+    /// Unique rule ID.
+    pub id: String,
+    /// Rule specification.
+    pub spec: FaultRuleSpec,
+    /// Total number of requests that matched the rule selector.
+    pub matched: u64,
+    /// Total number of times the fault action actually fired.
+    pub hits: u64,
+}
+
+/// Context describing an incoming request evaluated against installed rules.
+#[derive(Debug, Clone, Copy)]
+pub struct FaultContext<'a> {
+    /// Normalized service name (e.g., `"dynamodb"`, `"s3"`).
+    pub service: &'a str,
+    /// Optional operation name (e.g., `"BatchWriteItem"`, `"GetObject"`).
+    pub operation: Option<&'a str>,
+    /// Optional table or bucket name.
+    pub resource: Option<&'a str>,
+    /// Optional S3 object key.
+    pub key: Option<&'a str>,
+}
+
+#[derive(Debug)]
+struct InstalledRule {
+    id: String,
+    spec: FaultRuleSpec,
+    matched: AtomicU64,
+    hits: AtomicU64,
+}
+
+impl InstalledRule {
+    fn matches(&self, ctx: &FaultContext<'_>) -> bool {
+        if self.spec.service != "*" && !self.spec.service.eq_ignore_ascii_case(ctx.service) {
+            return false;
+        }
+        if let Some(ref op) = self.spec.operation {
+            if !ctx
+                .operation
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(op))
+            {
+                return false;
+            }
+        }
+        if let Some(ref res) = self.spec.resource {
+            if ctx.resource != Some(res.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ref prefix) = self.spec.key_prefix {
+            if !ctx.key.is_some_and(|k| k.starts_with(prefix.as_str())) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Shared fault injection registry with a zero-cost fast path when idle.
+#[derive(Debug)]
+pub struct FaultRegistry {
+    enabled: bool,
+    active_count: AtomicUsize,
+    rules: RwLock<Vec<InstalledRule>>,
+    prng_state: AtomicU64,
+}
+
+impl Default for FaultRegistry {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl FaultRegistry {
+    /// Create a new fault registry. When `enabled` is `false`, management APIs
+    /// should reject rule writes and `evaluate` always returns `None`.
+    #[must_use]
+    pub fn new(enabled: bool) -> Self {
+        let seed_bytes = *Uuid::new_v4().as_bytes();
+        let seed = u64::from_le_bytes([
+            seed_bytes[0],
+            seed_bytes[1],
+            seed_bytes[2],
+            seed_bytes[3],
+            seed_bytes[4],
+            seed_bytes[5],
+            seed_bytes[6],
+            seed_bytes[7],
+        ]) | 1;
+        Self {
+            enabled,
+            active_count: AtomicUsize::new(0),
+            rules: RwLock::new(Vec::new()),
+            prng_state: AtomicU64::new(seed),
+        }
+    }
+
+    /// Whether fault injection control plane is enabled on this server.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Returns `true` when at least one fault rule is installed.
+    #[must_use]
+    #[inline]
+    pub fn has_active_rules(&self) -> bool {
+        self.enabled && self.active_count.load(Ordering::Relaxed) > 0
+    }
+
+    /// Install a new fault rule and return its view.
+    ///
+    /// # Errors
+    /// Returns an error if the rule specification is invalid (e.g. out-of-range
+    /// probability or empty error code).
+    pub fn add_rule(&self, spec: FaultRuleSpec) -> Result<FaultRuleView, String> {
+        if let Some(p) = spec.probability {
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err("probability must be within 0.0..=1.0".to_owned());
+            }
+        }
+        if let FaultAction::Error { ref code, .. } = spec.action {
+            if code.trim().is_empty() {
+                return Err("error action code must not be empty".to_owned());
+            }
+        }
+        let id = Uuid::new_v4().simple().to_string();
+        let view = FaultRuleView {
+            id: id.clone(),
+            spec: spec.clone(),
+            matched: 0,
+            hits: 0,
+        };
+        let mut rules = self
+            .rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rules.push(InstalledRule {
+            id,
+            spec,
+            matched: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+        });
+        self.active_count.store(rules.len(), Ordering::Release);
+        Ok(view)
+    }
+
+    /// List all currently installed rules with hit counters.
+    #[must_use]
+    pub fn list_rules(&self) -> Vec<FaultRuleView> {
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rules
+            .iter()
+            .map(|r| FaultRuleView {
+                id: r.id.clone(),
+                spec: r.spec.clone(),
+                matched: r.matched.load(Ordering::Relaxed),
+                hits: r.hits.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+
+    /// Remove a rule by ID. Returns `true` if a rule was removed.
+    #[must_use]
+    pub fn remove_rule(&self, id: &str) -> bool {
+        let mut rules = self
+            .rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = rules.len();
+        rules.retain(|r| r.id != id);
+        self.active_count.store(rules.len(), Ordering::Release);
+        rules.len() != before
+    }
+
+    /// Remove all installed rules and return how many were cleared.
+    pub fn clear(&self) -> usize {
+        let mut rules = self
+            .rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = rules.len();
+        rules.clear();
+        self.active_count.store(0, Ordering::Release);
+        count
+    }
+
+    /// Evaluate the request context against installed rules and return the first
+    /// matching [`FaultAction`] that triggers, or `None`.
+    #[must_use]
+    pub fn evaluate(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
+        self.evaluate_filtered(ctx, |_| true)
+    }
+
+    /// Evaluate the request context for gateway-level faults (`Error`, `Delay`,
+    /// `TruncateBody`), leaving `PartialBatch` rules untouched so the service
+    /// provider can consume them.
+    #[must_use]
+    pub fn evaluate_gateway(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
+        self.evaluate_filtered(ctx, |action| {
+            !matches!(action, FaultAction::PartialBatch { .. })
+        })
+    }
+
+    /// Evaluate only `FaultAction::PartialBatch` rules (used inside DynamoDB
+    /// `BatchWriteItem` / `BatchGetItem`). Accepts all table names touched by
+    /// the batch so each request is counted at most once.
+    #[must_use]
+    pub fn evaluate_partial_batch(&self, operation: &str, table_names: &[&str]) -> Option<usize> {
+        if !self.has_active_rules() {
+            return None;
+        }
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for rule in rules.iter() {
+            let FaultAction::PartialBatch { unprocessed_count } = rule.spec.action else {
+                continue;
+            };
+            if rule.spec.service != "*" && !rule.spec.service.eq_ignore_ascii_case("dynamodb") {
+                continue;
+            }
+            if let Some(ref op) = rule.spec.operation {
+                if !operation.eq_ignore_ascii_case(op) {
+                    continue;
+                }
+            }
+            if let Some(ref res) = rule.spec.resource {
+                if !table_names.contains(&res.as_str()) {
+                    continue;
+                }
+            }
+            if self.try_trigger_rule(rule) {
+                return Some(unprocessed_count);
+            }
+        }
+        None
+    }
+
+    fn evaluate_filtered(
+        &self,
+        ctx: &FaultContext<'_>,
+        action_filter: impl Fn(&FaultAction) -> bool,
+    ) -> Option<FaultAction> {
+        if !self.has_active_rules() {
+            return None;
+        }
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for rule in rules.iter() {
+            if !action_filter(&rule.spec.action) || !rule.matches(ctx) {
+                continue;
+            }
+            if self.try_trigger_rule(rule) {
+                return Some(rule.spec.action.clone());
+            }
+        }
+        None
+    }
+
+    fn try_trigger_rule(&self, rule: &InstalledRule) -> bool {
+        let prev_matched = rule.matched.fetch_add(1, Ordering::AcqRel);
+        if prev_matched < rule.spec.after {
+            return false;
+        }
+        if let Some(p) = rule.spec.probability {
+            if p < 1.0 && self.next_unit_f64() >= p {
+                return false;
+            }
+        }
+        if let Some(limit) = rule.spec.count {
+            let mut current = rule.hits.load(Ordering::Acquire);
+            while current < limit {
+                match rule.hits.compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => current = actual,
+                }
+            }
+            false
+        } else {
+            rule.hits.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+    }
+
+    fn next_unit_f64(&self) -> f64 {
+        // SplitMix64 step on atomic state.
+        let mut z = self
+            .prng_state
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        #[allow(clippy::cast_precision_loss)]
+        let unit = (z >> 11) as f64 / ((1u64 << 53) as f64);
+        unit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_trigger_once_after_skipping_initial_matches() {
+        let registry = FaultRegistry::new(true);
+        let rule = registry
+            .add_rule(FaultRuleSpec {
+                service: "dynamodb".to_owned(),
+                operation: Some("TransactWriteItems".to_owned()),
+                resource: None,
+                key_prefix: None,
+                after: 1,
+                count: Some(1),
+                probability: None,
+                action: FaultAction::Error {
+                    code: "TransactionCanceledException".to_owned(),
+                    message: Some("injected conflict".to_owned()),
+                    status_code: Some(400),
+                    cancellation_reason: Some("TransactionConflict".to_owned()),
+                },
+            })
+            .unwrap();
+
+        let ctx = FaultContext {
+            service: "dynamodb",
+            operation: Some("TransactWriteItems"),
+            resource: Some("orders"),
+            key: None,
+        };
+        assert!(registry.evaluate(&ctx).is_none());
+        assert!(matches!(
+            registry.evaluate(&ctx),
+            Some(FaultAction::Error { .. })
+        ));
+        assert!(registry.evaluate(&ctx).is_none());
+
+        let views = registry.list_rules();
+        assert_eq!(views[0].id, rule.id);
+        assert_eq!(views[0].matched, 3);
+        assert_eq!(views[0].hits, 1);
+    }
+
+    #[test]
+    fn test_should_support_partial_batch_fault_injection() {
+        let registry = FaultRegistry::new(true);
+        registry
+            .add_rule(FaultRuleSpec {
+                service: "dynamodb".to_owned(),
+                operation: Some("BatchWriteItem".to_owned()),
+                resource: Some("items".to_owned()),
+                key_prefix: None,
+                after: 0,
+                count: Some(1),
+                probability: None,
+                action: FaultAction::PartialBatch {
+                    unprocessed_count: 3,
+                },
+            })
+            .unwrap();
+
+        assert!(
+            registry
+                .evaluate_gateway(&FaultContext {
+                    service: "dynamodb",
+                    operation: Some("BatchWriteItem"),
+                    resource: Some("items"),
+                    key: None,
+                })
+                .is_none()
+        );
+        assert_eq!(
+            registry.evaluate_partial_batch("BatchWriteItem", &["items"]),
+            Some(3)
+        );
+        assert_eq!(
+            registry.evaluate_partial_batch("BatchWriteItem", &["items"]),
+            None
+        );
+    }
+}

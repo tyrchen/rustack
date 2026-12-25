@@ -13,14 +13,34 @@ use rustack_dynamodbstreams_model::types::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::config::{DEFAULT_MAX_RECORD_AGE_SECONDS, DEFAULT_MAX_RECORDS_PER_SHARD};
+
+/// Runtime statistics for [`StreamStore`].
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamStoreStats {
+    /// Total number of streams currently tracked (enabled + disabled).
+    pub stream_count: usize,
+    /// Number of currently enabled streams.
+    pub enabled_stream_count: usize,
+    /// Total buffered change records across all shards.
+    pub total_buffered_records: usize,
+}
+
 /// Top-level stream store managing all DynamoDB Streams.
 ///
-/// Keyed by table name. Each table with streams enabled has exactly one
-/// `TableStream` entry.
+/// Streams are indexed by ARN for `O(1)` lookup, with a secondary table-name
+/// index pointing to each table's latest active stream ARN.
 #[derive(Debug)]
 pub struct StreamStore {
-    /// Active streams keyed by table name.
+    /// Streams keyed by stream ARN.
     streams: DashMap<String, TableStream>,
+    /// Latest stream ARN keyed by table name.
+    table_streams: DashMap<String, String>,
+    /// Maximum buffered records per shard (`0` = unlimited).
+    max_records_per_shard: usize,
+    /// Maximum record age in seconds (`0` = unlimited).
+    max_record_age_seconds: u64,
 }
 
 /// A single DynamoDB Stream associated with a table.
@@ -60,10 +80,13 @@ pub struct ShardRecord {
     pub starting_sequence_number: Option<String>,
     /// Ending sequence number (last record; None if shard is open).
     pub ending_sequence_number: Option<String>,
-    /// Change records in chronological order.
+    /// Change records in chronological order (bounded ring buffer).
     pub records: VecDeque<StreamChangeRecord>,
+    /// Logical sequence number of the first record currently in `records`
+    /// (equals `next_sequence_number` when `records` is empty).
+    pub base_sequence_number: u64,
     /// Next sequence number to assign.
-    next_sequence_number: u64,
+    pub next_sequence_number: u64,
 }
 
 impl ShardRecord {
@@ -76,14 +99,22 @@ impl ShardRecord {
             starting_sequence_number: None,
             ending_sequence_number: None,
             records: VecDeque::new(),
+            base_sequence_number: 1,
             next_sequence_number: 1,
         }
     }
 
-    /// Append a change record to this shard.
+    /// Append a change record to this shard, trimming expired or excess records
+    /// to enforce bounded memory.
     ///
     /// Assigns a monotonically increasing sequence number and returns it.
-    pub fn append(&mut self, mut record: StreamChangeRecord) -> String {
+    pub fn append(
+        &mut self,
+        mut record: StreamChangeRecord,
+        max_records: usize,
+        max_age_seconds: u64,
+    ) -> String {
+        let now = record.dynamodb.approximate_creation_date_time;
         let seq = self.next_sequence_number;
         self.next_sequence_number += 1;
         let seq_str = format!("{seq:021}");
@@ -95,7 +126,34 @@ impl ShardRecord {
         }
 
         self.records.push_back(record);
+        self.trim(max_records, max_age_seconds, now);
         seq_str
+    }
+
+    /// Evict records older than `max_age_seconds` or exceeding `max_records`,
+    /// advancing `base_sequence_number` so existing iterators detect trimmed data.
+    pub fn trim(&mut self, max_records: usize, max_age_seconds: u64, now_epoch_secs: f64) {
+        if max_age_seconds > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let cutoff = now_epoch_secs - max_age_seconds as f64;
+            while let Some(front) = self.records.front() {
+                if front.dynamodb.approximate_creation_date_time < cutoff {
+                    self.records.pop_front();
+                    self.base_sequence_number += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if max_records > 0 {
+            while self.records.len() > max_records {
+                self.records.pop_front();
+                self.base_sequence_number += 1;
+            }
+        }
+        if let Some(first) = self.records.front() {
+            self.starting_sequence_number = first.dynamodb.sequence_number.clone();
+        }
     }
 
     /// Close this shard, setting the ending sequence number.
@@ -104,6 +162,16 @@ impl ShardRecord {
             self.ending_sequence_number = last.dynamodb.sequence_number.clone();
         }
     }
+}
+
+/// Optional service identity attached to a stream record (e.g. TTL deletions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamRecordIdentity {
+    /// Identity type (e.g., `"Service"`).
+    pub r#type: String,
+    /// Principal identifier (e.g., `"dynamodb.amazonaws.com"`).
+    pub principal_id: String,
 }
 
 /// A single change record in a DynamoDB Stream.
@@ -124,6 +192,9 @@ pub struct StreamChangeRecord {
     pub aws_region: String,
     /// The DynamoDB-specific portion of the record.
     pub dynamodb: StreamRecordData,
+    /// Optional service identity (populated for TTL-initiated removals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_identity: Option<StreamRecordIdentity>,
 }
 
 /// The `dynamodb` field within a stream record.
@@ -161,12 +232,58 @@ pub struct StreamSummary {
 }
 
 impl StreamStore {
-    /// Create a new empty stream store.
+    /// Create a new empty stream store with default bounded retention limits.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_MAX_RECORDS_PER_SHARD,
+            DEFAULT_MAX_RECORD_AGE_SECONDS,
+        )
+    }
+
+    /// Create a new empty stream store with explicit retention limits
+    /// (`0` disables the corresponding limit).
+    #[must_use]
+    pub fn with_limits(max_records_per_shard: usize, max_record_age_seconds: u64) -> Self {
         Self {
             streams: DashMap::new(),
+            table_streams: DashMap::new(),
+            max_records_per_shard,
+            max_record_age_seconds,
         }
+    }
+
+    /// Maximum buffered records retained per shard (`0` = unlimited).
+    #[must_use]
+    pub fn max_records_per_shard(&self) -> usize {
+        self.max_records_per_shard
+    }
+
+    /// Maximum record age in seconds (`0` = unlimited).
+    #[must_use]
+    pub fn max_record_age_seconds(&self) -> u64 {
+        self.max_record_age_seconds
+    }
+
+    /// Reset all stream state (administrative operation).
+    pub fn reset(&self) {
+        self.table_streams.clear();
+        self.streams.clear();
+    }
+
+    /// Collect stream store runtime statistics.
+    #[must_use]
+    pub fn stats(&self) -> StreamStoreStats {
+        let mut stats = StreamStoreStats::default();
+        for entry in &self.streams {
+            let stream = entry.value();
+            stats.stream_count += 1;
+            if stream.stream_status == StreamStatus::Enabled {
+                stats.enabled_stream_count += 1;
+            }
+            stats.total_buffered_records += stream.shard.read().records.len();
+        }
+        stats
     }
 
     /// Create a stream for a table.
@@ -216,53 +333,79 @@ impl StreamStore {
             shard: RwLock::new(shard),
         };
 
-        self.streams.insert(table_name.to_string(), stream);
+        self.streams.insert(arn.clone(), stream);
+        self.table_streams
+            .insert(table_name.to_string(), arn.clone());
         arn
     }
 
     /// Disable a stream for a table.
     ///
-    /// The stream remains readable but no new records are accepted.
+    /// The stream remains readable by ARN until trimmed or removed, but no new
+    /// records are accepted.
     pub fn disable_stream(&self, table_name: &str) {
-        if let Some(mut stream) = self.streams.get_mut(table_name) {
-            stream.stream_status = StreamStatus::Disabled;
-            stream.shard.write().close();
+        let arn = self
+            .table_streams
+            .get(table_name)
+            .map(|r| r.value().clone());
+        if let Some(arn) = arn {
+            if let Some(mut stream) = self.streams.get_mut(&arn) {
+                stream.stream_status = StreamStatus::Disabled;
+                stream.shard.write().close();
+            }
         }
     }
 
-    /// Remove a stream entirely (after `DeleteTable`).
-    pub fn remove_stream(&self, table_name: &str) {
-        self.streams.remove(table_name);
+    /// Detach a table's active stream mapping after `DeleteTable` while keeping
+    /// the closed stream readable by ARN (matching AWS 24h drain semantics).
+    pub fn detach_table_stream(&self, table_name: &str) {
+        if let Some((_, arn)) = self.table_streams.remove(table_name) {
+            if let Some(mut stream) = self.streams.get_mut(&arn) {
+                stream.stream_status = StreamStatus::Disabled;
+                stream.shard.write().close();
+            }
+        }
     }
 
-    /// Append a change event to a table's stream.
+    /// Remove a table's active stream entirely.
+    pub fn remove_stream(&self, table_name: &str) {
+        if let Some((_, arn)) = self.table_streams.remove(table_name) {
+            self.streams.remove(&arn);
+        }
+    }
+
+    /// Append a change event to a table's active stream.
     ///
-    /// Silently discards the event if the table has no active stream.
+    /// Silently discards the event if the table has no enabled stream.
     pub fn append_change_event(&self, event: &ChangeEvent, region: &str) {
-        if let Some(stream) = self.streams.get(&event.table_name) {
+        let Some(arn) = self
+            .table_streams
+            .get(&event.table_name)
+            .map(|r| r.value().clone())
+        else {
+            return;
+        };
+        if let Some(stream) = self.streams.get(&arn) {
             if stream.stream_status != StreamStatus::Enabled {
                 return;
             }
 
             let record = create_record(&stream, event, region);
-            stream.shard.write().append(record);
+            stream.shard.write().append(
+                record,
+                self.max_records_per_shard,
+                self.max_record_age_seconds,
+            );
         }
     }
 
-    /// Get stream info by ARN.
+    /// Get stream info by ARN in `O(1)`.
     #[must_use]
     pub fn get_stream_by_arn(
         &self,
         stream_arn: &str,
     ) -> Option<dashmap::mapref::one::Ref<'_, String, TableStream>> {
-        // Find the stream by ARN (iterate and match).
-        let table_name = self
-            .streams
-            .iter()
-            .find(|entry| entry.value().stream_arn == stream_arn)
-            .map(|entry| entry.key().clone())?;
-
-        self.streams.get(&table_name)
+        self.streams.get(stream_arn)
     }
 
     /// List all streams, optionally filtered by table name.
@@ -282,16 +425,22 @@ impl StreamStore {
             .collect()
     }
 
-    /// Get the stream ARN for a table, if one exists.
+    /// Get the active stream ARN for a table, if one exists.
     #[must_use]
     pub fn get_stream_arn(&self, table_name: &str) -> Option<String> {
-        self.streams.get(table_name).map(|s| s.stream_arn.clone())
+        self.table_streams
+            .get(table_name)
+            .map(|r| r.value().clone())
     }
 
-    /// Get the stream label for a table, if one exists.
+    /// Get the active stream label for a table, if one exists.
     #[must_use]
     pub fn get_stream_label(&self, table_name: &str) -> Option<String> {
-        self.streams.get(table_name).map(|s| s.stream_label.clone())
+        let arn = self
+            .table_streams
+            .get(table_name)
+            .map(|r| r.value().clone())?;
+        self.streams.get(&arn).map(|s| s.stream_label.clone())
     }
 
     /// Export all stream state into a snapshot.
@@ -317,29 +466,41 @@ impl StreamStore {
                         starting_sequence_number: shard.starting_sequence_number.clone(),
                         ending_sequence_number: shard.ending_sequence_number.clone(),
                         records: shard.records.iter().cloned().collect(),
+                        base_sequence_number: Some(shard.base_sequence_number),
                         next_sequence_number: shard.next_sequence_number,
                     },
                 }
             })
             .collect();
-        streams.sort_by(|a, b| a.table_name.cmp(&b.table_name));
+        streams.sort_by(|a, b| a.stream_arn.cmp(&b.stream_arn));
         StreamStoreSnapshot { streams }
     }
 
     /// Import stream state from a snapshot, replacing existing streams.
     pub fn import_snapshot(&self, snapshot: StreamStoreSnapshot) {
-        self.streams.clear();
+        self.reset();
         for stream in snapshot.streams {
+            let base_seq = stream.shard.base_sequence_number.unwrap_or_else(|| {
+                stream
+                    .shard
+                    .next_sequence_number
+                    .saturating_sub(stream.shard.records.len() as u64)
+                    .max(1)
+            });
             let shard = ShardRecord {
                 shard_id: stream.shard.shard_id,
                 parent_shard_id: stream.shard.parent_shard_id,
                 starting_sequence_number: stream.shard.starting_sequence_number,
                 ending_sequence_number: stream.shard.ending_sequence_number,
                 records: VecDeque::from(stream.shard.records),
+                base_sequence_number: base_seq,
                 next_sequence_number: stream.shard.next_sequence_number,
             };
+            let is_enabled = stream.stream_status == StreamStatus::Enabled;
+            let table_name = stream.table_name.clone();
+            let arn = stream.stream_arn.clone();
             self.streams.insert(
-                stream.table_name.clone(),
+                arn.clone(),
                 TableStream {
                     stream_arn: stream.stream_arn,
                     table_name: stream.table_name,
@@ -351,6 +512,9 @@ impl StreamStore {
                     shard: RwLock::new(shard),
                 },
             );
+            if is_enabled || !self.table_streams.contains_key(&table_name) {
+                self.table_streams.insert(table_name, arn);
+            }
         }
     }
 }
@@ -405,6 +569,9 @@ pub struct ShardRecordSnapshot {
     pub ending_sequence_number: Option<String>,
     /// Change records.
     pub records: Vec<StreamChangeRecord>,
+    /// Logical sequence number of the first buffered record (optional for legacy snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sequence_number: Option<u64>,
     /// Next sequence number to assign.
     pub next_sequence_number: u64,
 }
@@ -437,6 +604,10 @@ fn create_record(stream: &TableStream, event: &ChangeEvent, region: &str) -> Str
             stream_view_type: stream.stream_view_type.clone(),
             approximate_creation_date_time: approx_time,
         },
+        user_identity: event.user_identity.as_ref().map(|id| StreamRecordIdentity {
+            r#type: id.r#type.clone(),
+            principal_id: id.principal_id.clone(),
+        }),
     }
 }
 
@@ -519,6 +690,7 @@ mod tests {
                 AttributeValue::S("val".to_string()),
             )])),
             size_bytes: 10,
+            user_identity: None,
         };
 
         store.append_change_event(&event, "us-east-1");
@@ -557,6 +729,7 @@ mod tests {
                 AttributeValue::S("v".to_string()),
             )])),
             size_bytes: 5,
+            user_identity: None,
         };
 
         store.append_change_event(&event, "us-east-1");
@@ -590,6 +763,7 @@ mod tests {
             old_image: None,
             new_image: None,
             size_bytes: 0,
+            user_identity: None,
         };
 
         // Should be silently discarded.
@@ -600,5 +774,157 @@ mod tests {
             .unwrap();
         let shard = stream.shard.read();
         assert!(shard.records.is_empty());
+    }
+
+    #[test]
+    fn test_should_bound_ring_buffer_and_advance_base_sequence() {
+        let store = StreamStore::with_limits(3, 0);
+        let arn = store.create_stream(
+            "Bounded",
+            "arn:aws:dynamodb:us-east-1:0:table/Bounded",
+            vec![],
+            rustack_dynamodb_model::types::StreamViewType::NewAndOldImages,
+            "us-east-1",
+            "0",
+        );
+
+        for i in 1..=5 {
+            let event = ChangeEvent {
+                table_name: "Bounded".to_string(),
+                event_name: ChangeEventName::Insert,
+                keys: HashMap::from([("pk".to_string(), AttributeValue::S(format!("k{i}")))]),
+                old_image: None,
+                new_image: Some(HashMap::from([(
+                    "pk".to_string(),
+                    AttributeValue::S(format!("k{i}")),
+                )])),
+                size_bytes: 10,
+                user_identity: Some(
+                    rustack_dynamodb_core::stream::StreamUserIdentity::dynamodb_ttl(),
+                ),
+            };
+            store.append_change_event(&event, "us-east-1");
+        }
+
+        let stream = store.get_stream_by_arn(&arn).unwrap();
+        let shard = stream.shard.read();
+        assert_eq!(shard.records.len(), 3);
+        assert_eq!(shard.base_sequence_number, 3);
+        assert_eq!(shard.next_sequence_number, 6);
+        assert_eq!(
+            shard.records[0].dynamodb.sequence_number.as_deref(),
+            Some("000000000000000000003"),
+        );
+        assert_eq!(
+            shard.records[0]
+                .user_identity
+                .as_ref()
+                .map(|id| id.principal_id.as_str()),
+            Some("dynamodb.amazonaws.com"),
+        );
+    }
+
+    #[test]
+    fn test_should_return_trimmed_data_access_when_iterator_falls_behind() {
+        use rustack_dynamodbstreams_model::{
+            error::DynamoDBStreamsErrorCode,
+            input::{GetRecordsInput, GetShardIteratorInput},
+            types::ShardIteratorType,
+        };
+
+        use crate::{config::DynamoDBStreamsConfig, provider::RustackDynamoDBStreams};
+
+        let store = std::sync::Arc::new(StreamStore::with_limits(2, 0));
+        let arn = store.create_stream(
+            "TrimTest",
+            "arn:aws:dynamodb:us-east-1:0:table/TrimTest",
+            vec![],
+            rustack_dynamodb_model::types::StreamViewType::NewImage,
+            "us-east-1",
+            "0",
+        );
+        let provider = RustackDynamoDBStreams::new(
+            std::sync::Arc::clone(&store),
+            DynamoDBStreamsConfig::default(),
+        );
+        let shard_id = store
+            .get_stream_by_arn(&arn)
+            .unwrap()
+            .shard
+            .read()
+            .shard_id
+            .clone();
+
+        // Capture iterator at TRIM_HORIZON (seq 1) before overflow.
+        let stale_iter = provider
+            .handle_get_shard_iterator(GetShardIteratorInput {
+                stream_arn: arn.clone(),
+                shard_id: shard_id.clone(),
+                shard_iterator_type: ShardIteratorType::TrimHorizon,
+                sequence_number: None,
+            })
+            .unwrap()
+            .shard_iterator
+            .unwrap();
+
+        for i in 1..=4 {
+            let event = ChangeEvent {
+                table_name: "TrimTest".to_string(),
+                event_name: ChangeEventName::Remove,
+                keys: HashMap::from([("pk".to_string(), AttributeValue::S(format!("k{i}")))]),
+                old_image: None,
+                new_image: None,
+                size_bytes: 8,
+                user_identity: Some(
+                    rustack_dynamodb_core::stream::StreamUserIdentity::dynamodb_ttl(),
+                ),
+            };
+            store.append_change_event(&event, "us-east-1");
+        }
+
+        // Old iterator at seq 1 is behind base_seq=3 -> TrimmedDataAccessException.
+        let err = provider
+            .handle_get_records(GetRecordsInput {
+                shard_iterator: stale_iter,
+                limit: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            DynamoDBStreamsErrorCode::TrimmedDataAccessException
+        );
+
+        // Fresh TRIM_HORIZON starts at seq 3 and returns records 3 and 4 with userIdentity.
+        let fresh_iter = provider
+            .handle_get_shard_iterator(GetShardIteratorInput {
+                stream_arn: arn,
+                shard_id,
+                shard_iterator_type: ShardIteratorType::TrimHorizon,
+                sequence_number: None,
+            })
+            .unwrap()
+            .shard_iterator
+            .unwrap();
+        let out = provider
+            .handle_get_records(GetRecordsInput {
+                shard_iterator: fresh_iter,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(out.records.len(), 2);
+        assert_eq!(
+            out.records[0]
+                .dynamodb
+                .as_ref()
+                .and_then(|d| d.sequence_number.as_deref()),
+            Some("000000000000000000003"),
+        );
+        assert_eq!(
+            out.records[0]
+                .user_identity
+                .as_ref()
+                .and_then(|u| u.principal_id.as_deref()),
+            Some("dynamodb.amazonaws.com"),
+        );
     }
 }

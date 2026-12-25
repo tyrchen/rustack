@@ -87,6 +87,30 @@ impl RustackS3 {
         self.state.reset();
         self.storage.reset();
     }
+
+    /// Collect runtime statistics for `/_rustack/admin/stats`.
+    #[must_use]
+    pub fn stats(&self) -> S3Stats {
+        let bucket_count = self.state.list_buckets().len();
+        let (stored_objects, stored_parts) = self.storage.counts();
+        S3Stats {
+            bucket_count,
+            stored_objects,
+            stored_parts,
+        }
+    }
+}
+
+/// Aggregated runtime statistics for the S3 service.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct S3Stats {
+    /// Number of active buckets.
+    pub bucket_count: usize,
+    /// Number of stored object data entries (including versions).
+    pub stored_objects: usize,
+    /// Number of in-flight multipart upload parts.
+    pub stored_parts: usize,
 }
 
 #[cfg(test)]

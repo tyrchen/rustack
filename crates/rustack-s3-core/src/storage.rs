@@ -15,29 +15,156 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tracing::{debug, trace, warn};
 
 use crate::{checksums, error::S3ServiceError};
 
-/// Immutable, unpublished upload data; the temporary file is removed on last drop.
+/// Default global memory budget for in-memory staged S3 objects (512 MiB).
+const DEFAULT_S3_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Global atomic memory budget shared across in-memory staged S3 uploads so
+/// concurrent uploads spill gracefully to disk before risking OOM.
+#[derive(Debug)]
+struct S3MemoryBudget {
+    used: AtomicU64,
+    limit: u64,
+}
+
+impl S3MemoryBudget {
+    fn global() -> &'static Self {
+        static BUDGET: OnceLock<S3MemoryBudget> = OnceLock::new();
+        BUDGET.get_or_init(|| {
+            let limit = rustack_core::settings::var("S3_MEMORY_BUDGET_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(DEFAULT_S3_MEMORY_BUDGET_BYTES);
+            S3MemoryBudget {
+                used: AtomicU64::new(0),
+                limit,
+            }
+        })
+    }
+
+    fn try_reserve(&self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut current = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        if bytes > 0 {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Backing payload for a validated [`StagedUpload`].
+enum StagedPayload {
+    /// Small object kept entirely in memory for zero-syscall, zero-copy reads.
+    InMemory { data: Bytes, reserved_bytes: u64 },
+    /// Large object spilled to a private temporary file; removed asynchronously
+    /// on last drop so Tokio worker threads are never blocked by `unlink()`.
+    OnDisk(Option<tempfile::TempPath>),
+}
+
+impl std::fmt::Debug for StagedPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InMemory { data, .. } => f
+                .debug_struct("InMemory")
+                .field("size", &data.len())
+                .finish(),
+            Self::OnDisk(path) => f.debug_tuple("OnDisk").field(path).finish(),
+        }
+    }
+}
+
+impl Drop for StagedPayload {
+    fn drop(&mut self) {
+        match self {
+            Self::InMemory { reserved_bytes, .. } => {
+                S3MemoryBudget::global().release(*reserved_bytes);
+                *reserved_bytes = 0;
+            }
+            Self::OnDisk(path) => {
+                if let Some(temp_path) = path.take() {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn_blocking(move || drop(temp_path));
+                    } else {
+                        drop(temp_path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Immutable, unpublished upload data; kept in memory below the spill threshold
+/// and spilled to a temporary file above it (removed on last drop).
 #[derive(Debug)]
 pub struct StagedUpload {
-    path: tempfile::TempPath,
+    payload: StagedPayload,
     size: u64,
     hashes: checksums::HasherResult,
+    sha256_hex: Option<String>,
 }
 
 impl StagedUpload {
-    /// Open the immutable upload for bounded reads.
+    /// Return the in-memory bytes directly if this upload was not spilled to disk.
+    #[must_use]
+    pub fn as_bytes(&self) -> Option<&Bytes> {
+        match &self.payload {
+            StagedPayload::InMemory { data, .. } => Some(data),
+            StagedPayload::OnDisk(_) => None,
+        }
+    }
+
+    /// Return the precomputed lowercase hex SHA-256 digest when computed during upload.
+    #[must_use]
+    pub fn sha256_hex(&self) -> Option<&str> {
+        self.sha256_hex.as_deref()
+    }
+
+    /// Open the immutable on-disk upload for bounded reads.
+    ///
+    /// # Errors
+    /// Returns an error if the upload is stored in memory or the file cannot be opened.
     pub async fn open(&self) -> Result<tokio::fs::File, std::io::Error> {
-        tokio::time::timeout(Duration::from_secs(5), tokio::fs::File::open(&self.path)).await?
+        let path = self.path().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "in-memory staged upload has no file handle",
+            )
+        })?;
+        tokio::time::timeout(Duration::from_secs(5), tokio::fs::File::open(path)).await?
     }
 
     /// Size of decoded object bytes.
@@ -52,17 +179,26 @@ impl StagedUpload {
         &self.hashes
     }
 
-    /// Return a checksum computed while staging the object.
+    /// Return a checksum computed while staging the object (or computed on-the-fly
+    /// for in-memory uploads when an algorithm was not pre-selected).
     pub fn checksum(
         &self,
         algorithm: checksums::ChecksumAlgorithm,
-    ) -> Result<&str, S3ServiceError> {
-        self.hashes
+    ) -> Result<String, S3ServiceError> {
+        if let Some(found) = self
+            .hashes
             .checksums
             .iter()
             .find(|value| value.algorithm == algorithm)
-            .map(|value| value.value.as_str())
-            .ok_or_else(|| S3ServiceError::Internal(anyhow::anyhow!("missing staged checksum")))
+        {
+            return Ok(found.value.clone());
+        }
+        if let Some(bytes) = self.as_bytes() {
+            return Ok(checksums::compute_checksum(algorithm, bytes));
+        }
+        Err(S3ServiceError::Internal(anyhow::anyhow!(
+            "missing staged checksum"
+        )))
     }
 
     /// Validate an optional Content-MD5 declaration against staged bytes.
@@ -79,17 +215,20 @@ impl StagedUpload {
         Ok(())
     }
 
-    /// Private generated file location, never derived from an S3 key.
+    /// Private generated file location when spilled to disk (`None` if in memory).
     #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        match &self.payload {
+            StagedPayload::InMemory { .. } => None,
+            StagedPayload::OnDisk(path) => path.as_deref(),
+        }
     }
 }
 
-/// Immutable file and validated byte range for a streaming download.
+/// Immutable file or memory buffer and validated byte range for a download.
 #[derive(Debug, Clone)]
 pub struct StagedRead {
-    /// Keep the immutable file alive until the response finishes.
+    /// Keep the immutable payload alive until the response finishes.
     pub upload: Arc<StagedUpload>,
     /// First byte of the selected range.
     pub offset: u64,
@@ -112,6 +251,11 @@ impl StagedRead {
                 std::io::ErrorKind::InvalidData,
                 "object range exceeds proxy budget",
             ));
+        }
+        if let Some(bytes) = self.upload.as_bytes() {
+            let start = usize::try_from(self.offset).map_err(std::io::Error::other)?;
+            let end = usize::try_from(self.offset + self.length).map_err(std::io::Error::other)?;
+            return Ok(bytes.slice(start..end));
         }
         let read = async {
             use tokio::io::AsyncSeekExt as _;
@@ -153,56 +297,204 @@ impl StagedRead {
     }
 }
 
-/// Bounded-memory staging writer. Dropping before finish removes unpublished data.
+enum UploadTarget {
+    InMemory {
+        buffer: BytesMut,
+        reserved_bytes: u64,
+    },
+    OnDisk {
+        file: tokio::fs::File,
+        path: Option<tempfile::TempPath>,
+    },
+}
+
+impl std::fmt::Debug for UploadTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InMemory { buffer, .. } => f
+                .debug_struct("InMemory")
+                .field("len", &buffer.len())
+                .finish(),
+            Self::OnDisk { path, .. } => f.debug_struct("OnDisk").field("path", path).finish(),
+        }
+    }
+}
+
+impl Drop for UploadTarget {
+    fn drop(&mut self) {
+        match self {
+            Self::InMemory { reserved_bytes, .. } => {
+                S3MemoryBudget::global().release(*reserved_bytes);
+                *reserved_bytes = 0;
+            }
+            Self::OnDisk { path, .. } => {
+                if let Some(temp_path) = path.take() {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn_blocking(move || drop(temp_path));
+                    } else {
+                        drop(temp_path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Adaptive bounded-memory staging writer: keeps small objects in memory with
+/// zero disk syscalls and lazily spills to a private temp file once the per-object
+/// threshold or global memory budget is exceeded.
 #[derive(Debug)]
 pub struct UploadWriter {
-    file: tokio::fs::File,
-    path: tempfile::TempPath,
+    target: UploadTarget,
+    memory_threshold: usize,
     size: u64,
     hasher: checksums::StreamingHasher,
+    sha256: Option<sha2::Sha256>,
 }
 
 impl UploadWriter {
-    /// Create a private staging file outside the object namespace.
+    /// All supported S3 checksum algorithms.
+    pub const ALL_CHECKSUMS: &'static [checksums::ChecksumAlgorithm] = &[
+        checksums::ChecksumAlgorithm::Crc32,
+        checksums::ChecksumAlgorithm::Crc32c,
+        checksums::ChecksumAlgorithm::Crc64Nvme,
+        checksums::ChecksumAlgorithm::Sha1,
+        checksums::ChecksumAlgorithm::Sha256,
+    ];
+
+    /// Create an adaptive staging writer with default memory threshold and all checksums.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn new() -> Result<Self, std::io::Error> {
+        Ok(Self::with_options(
+            DEFAULT_MAX_MEMORY_SIZE,
+            Self::ALL_CHECKSUMS,
+            false,
+        ))
+    }
+
+    /// Create an adaptive staging writer with explicit memory threshold,
+    /// selected checksum algorithms, and optional single-pass hex SHA-256 tracking.
+    #[must_use]
+    pub fn with_options(
+        memory_threshold: usize,
+        algorithms: &[checksums::ChecksumAlgorithm],
+        track_sha256_hex: bool,
+    ) -> Self {
+        use sha2::Digest as _;
+        Self {
+            target: UploadTarget::InMemory {
+                buffer: BytesMut::new(),
+                reserved_bytes: 0,
+            },
+            memory_threshold,
+            size: 0,
+            hasher: checksums::StreamingHasher::new(algorithms),
+            sha256: track_sha256_hex.then(sha2::Sha256::new),
+        }
+    }
+
+    /// Spill any buffered in-memory bytes to a private temporary file.
+    async fn spill_to_disk(&mut self) -> Result<(), std::io::Error> {
+        let buffered = match &mut self.target {
+            UploadTarget::InMemory {
+                buffer,
+                reserved_bytes,
+            } => {
+                let data = std::mem::take(buffer);
+                S3MemoryBudget::global().release(*reserved_bytes);
+                *reserved_bytes = 0;
+                data
+            }
+            UploadTarget::OnDisk { .. } => return Ok(()),
+        };
         let temporary = tokio::task::spawn_blocking(tempfile::NamedTempFile::new).await??;
         let (file, path) = temporary.into_parts();
-        Ok(Self {
-            file: tokio::fs::File::from_std(file),
-            path,
-            size: 0,
-            hasher: checksums::StreamingHasher::new(&[
-                checksums::ChecksumAlgorithm::Crc32,
-                checksums::ChecksumAlgorithm::Crc32c,
-                checksums::ChecksumAlgorithm::Crc64Nvme,
-                checksums::ChecksumAlgorithm::Sha1,
-                checksums::ChecksumAlgorithm::Sha256,
-            ]),
-        })
+        let mut async_file = tokio::fs::File::from_std(file);
+        if !buffered.is_empty() {
+            tokio::time::timeout(Duration::from_secs(5), async_file.write_all(&buffered)).await??;
+        }
+        self.target = UploadTarget::OnDisk {
+            file: async_file,
+            path: Some(path),
+        };
+        Ok(())
     }
 
     /// Write one decoded frame with independent storage deadline and size enforcement.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), std::io::Error> {
-        let size = self
+        use sha2::Digest as _;
+        let next_size = self
             .size
             .checked_add(data.len() as u64)
             .filter(|size| *size <= rustack_core::settings::budgets().s3_object_body_bytes)
             .ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "S3 object exceeds 5 GiB")
             })?;
-        tokio::time::timeout(Duration::from_secs(5), self.file.write_all(data)).await??;
+
+        if matches!(self.target, UploadTarget::InMemory { .. }) {
+            let exceeds_threshold =
+                usize::try_from(next_size).map_or(true, |s| s > self.memory_threshold);
+            let can_keep_in_mem =
+                !exceeds_threshold && S3MemoryBudget::global().try_reserve(data.len() as u64);
+            if can_keep_in_mem {
+                if let UploadTarget::InMemory {
+                    buffer,
+                    reserved_bytes,
+                } = &mut self.target
+                {
+                    buffer.extend_from_slice(data);
+                    *reserved_bytes = reserved_bytes.saturating_add(data.len() as u64);
+                }
+            } else {
+                self.spill_to_disk().await?;
+                if let UploadTarget::OnDisk { file, .. } = &mut self.target {
+                    tokio::time::timeout(Duration::from_secs(5), file.write_all(data)).await??;
+                }
+            }
+        } else if let UploadTarget::OnDisk { file, .. } = &mut self.target {
+            tokio::time::timeout(Duration::from_secs(5), file.write_all(data)).await??;
+        }
+
         self.hasher.update(data);
-        self.size = size;
+        if let Some(ref mut sha256) = self.sha256 {
+            sha256.update(data);
+        }
+        self.size = next_size;
         Ok(())
     }
 
     /// Flush and freeze the upload; this does not publish it into object storage.
     pub async fn finish(mut self) -> Result<StagedUpload, std::io::Error> {
-        tokio::time::timeout(Duration::from_secs(5), self.file.flush()).await??;
+        use sha2::Digest as _;
+        let payload = match &mut self.target {
+            UploadTarget::InMemory {
+                buffer,
+                reserved_bytes,
+            } => {
+                let data = std::mem::take(buffer).freeze();
+                let reserved = *reserved_bytes;
+                *reserved_bytes = 0;
+                StagedPayload::InMemory {
+                    data,
+                    reserved_bytes: reserved,
+                }
+            }
+            UploadTarget::OnDisk { file, path } => {
+                tokio::time::timeout(Duration::from_secs(5), file.flush()).await??;
+                StagedPayload::OnDisk(path.take())
+            }
+        };
+        let sha256_hex = self
+            .sha256
+            .take()
+            .map(|digest| hex::encode(digest.finalize()));
+        let hashes =
+            std::mem::replace(&mut self.hasher, checksums::StreamingHasher::new(&[])).finish();
         Ok(StagedUpload {
-            path: self.path,
+            payload,
             size: self.size,
-            hashes: self.hasher.finish(),
+            hashes,
+            sha256_hex,
         })
     }
 }
@@ -261,7 +553,7 @@ impl PreparedObject {
     pub(crate) fn staged_checksum(
         &self,
         algorithm: checksums::ChecksumAlgorithm,
-    ) -> Result<&str, S3ServiceError> {
+    ) -> Result<String, S3ServiceError> {
         match &self.data {
             StoredData::Staged(upload) => upload.checksum(algorithm),
             _ => Err(S3ServiceError::Internal(anyhow::anyhow!(
@@ -345,6 +637,14 @@ impl StoredData {
                 .await
                 .map_err(|error| S3ServiceError::Internal(error.into()))?;
             hasher.update(data);
+        } else if let Self::Staged(upload) = self
+            && let Some(data) = upload.as_bytes()
+        {
+            writer
+                .write(data)
+                .await
+                .map_err(|error| S3ServiceError::Internal(error.into()))?;
+            hasher.update(data);
         } else {
             let mut file = match self {
                 Self::Staged(upload) => upload.open().await,
@@ -386,6 +686,9 @@ impl StoredData {
     async fn read_all(&self) -> Result<Bytes, S3ServiceError> {
         match self {
             Self::Staged(upload) => {
+                if let Some(bytes) = upload.as_bytes() {
+                    return Ok(bytes.clone());
+                }
                 if upload.size() > rustack_core::http::UPSTREAM_BODY_LIMIT {
                     return Err(S3ServiceError::Internal(anyhow::anyhow!(
                         "large object requires streaming read"
@@ -919,6 +1222,12 @@ impl InMemoryStorage {
 
         trace!(path = %path.display(), size, "spilled data to disk");
         Ok(StoredData::OnDisk { path, size })
+    }
+
+    /// Return `(stored_object_entries, stored_part_entries)` counts for diagnostics.
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize) {
+        (self.objects.len(), self.parts.len())
     }
 
     /// Remove all part entries whose bucket matches `bucket`.
