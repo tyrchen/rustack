@@ -1,6 +1,7 @@
 //! Gateway admission, routing, simulation middleware, and runtime health/capability reporting.
 
 use std::{
+    borrow::Cow,
     convert::Infallible,
     future::Future,
     io,
@@ -318,14 +319,13 @@ type BoxedGatewayFuture =
 
 struct RequestMeta {
     service: &'static str,
-    operation: String,
-    resource: Option<String>,
-    key: Option<String>,
+    operation: Cow<'static, str>,
+    resource: Option<Box<str>>,
+    key: Option<Box<str>>,
     is_write: bool,
-    method: String,
-    path: String,
+    recorder: Option<(Box<str>, Box<str>)>,
     content_length: u64,
-    principal: String,
+    principal: Option<Box<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -378,7 +378,7 @@ impl Service<http::Request<Incoming>> for GatewayService {
             .position(|service| service.matches(&req));
         let selected = selected_idx.map(|idx| &self.services[idx]);
         let selected_name = selected.map(|service| service.name());
-        let meta = selected_name.map(|svc| extract_request_meta(svc, &req));
+        let meta = selected_name.map(|svc| extract_request_meta(svc, &req, &self.control));
 
         if let Some(ref m) = meta {
             if let Some(resp) = self.check_iam_and_physics_early(m, started) {
@@ -489,9 +489,10 @@ impl GatewayService {
         started: Instant,
     ) -> Option<Response<GatewayBody>> {
         if self.control.iam.is_active() {
+            let principal = meta.principal.as_deref().unwrap_or("anonymous");
             let action = format!("{}:{}", meta.service, meta.operation);
             let arn = build_resource_arn(meta);
-            if self.control.iam.evaluate(&meta.principal, &action, &arn) == IamDecision::Deny {
+            if self.control.iam.evaluate(principal, &action, &arn) == IamDecision::Deny {
                 let code = if meta.service == "s3" {
                     "AccessDenied"
                 } else {
@@ -502,8 +503,8 @@ impl GatewayService {
                     meta.service,
                     code,
                     Some(&format!(
-                        "User '{}' is not authorized to perform: {action} on resource: {arn}",
-                        meta.principal
+                        "User '{principal}' is not authorized to perform: {action} on resource: \
+                         {arn}"
                     )),
                     Some(status),
                     None,
@@ -527,7 +528,7 @@ impl GatewayService {
     fn evaluate_middleware(&self, meta: &RequestMeta) -> (u64, Option<FaultAction>) {
         let mut delay_us = 0u64;
         if self.control.physics.is_active() {
-            let bucket_key = meta.resource.as_deref().unwrap_or(meta.operation.as_str());
+            let bucket_key = meta.resource.as_deref().unwrap_or(meta.operation.as_ref());
             match self.control.physics.evaluate(
                 meta.service,
                 &meta.operation,
@@ -557,7 +558,7 @@ impl GatewayService {
         let fault = if self.control.faults.has_active_rules() {
             let ctx = FaultContext {
                 service: meta.service,
-                operation: Some(meta.operation.as_str()),
+                operation: Some(meta.operation.as_ref()),
                 resource: meta.resource.as_deref(),
                 key: meta.key.as_deref(),
             };
@@ -633,14 +634,18 @@ fn record_observation(
         ..FinOpsSample::default()
     });
     if control.recorder.is_enabled() {
+        let (method, path) = meta.recorder.as_ref().map_or_else(
+            || ("UNKNOWN".to_owned(), "/".to_owned()),
+            |(m, p)| (m.to_string(), p.to_string()),
+        );
         control.recorder.record(RecordedRequest {
             seq: 0,
             timestamp_ms: rustack_core::clock::global().now_millis(),
-            method: meta.method.clone(),
-            path: meta.path.clone(),
+            method,
+            path,
             service: meta.service.to_owned(),
-            operation: meta.operation.clone(),
-            resource: meta.resource.clone(),
+            operation: meta.operation.to_string(),
+            resource: meta.resource.as_deref().map(str::to_owned),
             status,
             latency_us,
             fault: fault.map(str::to_owned),
@@ -649,38 +654,84 @@ fn record_observation(
     }
 }
 
-fn extract_request_meta(service: &'static str, req: &http::Request<Incoming>) -> RequestMeta {
+fn intern_known_operation(op: &str) -> Cow<'static, str> {
+    match op {
+        "GetItem" => Cow::Borrowed("GetItem"),
+        "PutItem" => Cow::Borrowed("PutItem"),
+        "UpdateItem" => Cow::Borrowed("UpdateItem"),
+        "DeleteItem" => Cow::Borrowed("DeleteItem"),
+        "BatchGetItem" => Cow::Borrowed("BatchGetItem"),
+        "BatchWriteItem" => Cow::Borrowed("BatchWriteItem"),
+        "Query" => Cow::Borrowed("Query"),
+        "Scan" => Cow::Borrowed("Scan"),
+        "TransactWriteItems" => Cow::Borrowed("TransactWriteItems"),
+        "TransactGetItems" => Cow::Borrowed("TransactGetItems"),
+        "CreateTable" => Cow::Borrowed("CreateTable"),
+        "DeleteTable" => Cow::Borrowed("DeleteTable"),
+        "DescribeTable" => Cow::Borrowed("DescribeTable"),
+        "ListTables" => Cow::Borrowed("ListTables"),
+        "UpdateTable" => Cow::Borrowed("UpdateTable"),
+        "SendMessage" => Cow::Borrowed("SendMessage"),
+        "SendMessageBatch" => Cow::Borrowed("SendMessageBatch"),
+        "ReceiveMessage" => Cow::Borrowed("ReceiveMessage"),
+        "DeleteMessage" => Cow::Borrowed("DeleteMessage"),
+        "DeleteMessageBatch" => Cow::Borrowed("DeleteMessageBatch"),
+        "Publish" => Cow::Borrowed("Publish"),
+        "PutEvents" => Cow::Borrowed("PutEvents"),
+        "Invoke" => Cow::Borrowed("Invoke"),
+        "POST" => Cow::Borrowed("POST"),
+        "GET" => Cow::Borrowed("GET"),
+        "PUT" => Cow::Borrowed("PUT"),
+        "DELETE" => Cow::Borrowed("DELETE"),
+        "HEAD" => Cow::Borrowed("HEAD"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+fn extract_request_meta(
+    service: &'static str,
+    req: &http::Request<Incoming>,
+    control: &ControlPlane,
+) -> RequestMeta {
     let content_length = req
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    let principal = extract_principal(req);
-    let method = req.method().as_str().to_owned();
-    let path = req.uri().path().to_owned();
+    let iam_active = control.iam.is_active();
+    let need_key = iam_active || control.faults.has_active_rules();
+    let principal = iam_active.then(|| extract_principal(req));
+    let recorder = control.recorder.is_enabled().then(|| {
+        (
+            Box::from(req.method().as_str()),
+            Box::from(req.uri().path()),
+        )
+    });
 
     if service == "s3" {
-        let trimmed = path.trim_start_matches('/');
-        let (bucket, key) = match trimmed.split_once('/') {
-            Some((b, k)) if !b.is_empty() && !k.is_empty() => {
-                (Some(b.to_owned()), Some(k.to_owned()))
-            }
-            Some((b, _)) if !b.is_empty() => (Some(b.to_owned()), None),
-            None if !trimmed.is_empty() => (Some(trimmed.to_owned()), None),
+        let trimmed = req.uri().path().trim_start_matches('/');
+        let (bucket_str, key_str) = match trimmed.split_once('/') {
+            Some((b, k)) if !b.is_empty() && !k.is_empty() => (Some(b), Some(k)),
+            Some((b, _)) if !b.is_empty() => (Some(b), None),
+            None if !trimmed.is_empty() => (Some(trimmed), None),
             _ => (None, None),
         };
         let query = req.uri().query().unwrap_or("");
-        let operation = infer_s3_operation(req.method(), bucket.is_some(), key.is_some(), query);
+        let operation =
+            infer_s3_operation(req.method(), bucket_str.is_some(), key_str.is_some(), query);
         let is_write = matches!(*req.method(), Method::PUT | Method::POST | Method::DELETE);
         return RequestMeta {
             service,
-            operation: operation.to_owned(),
-            resource: bucket,
-            key,
+            operation: Cow::Borrowed(operation),
+            resource: bucket_str.map(Box::from),
+            key: if need_key {
+                key_str.map(Box::from)
+            } else {
+                None
+            },
             is_write,
-            method,
-            path,
+            recorder,
             content_length,
             principal,
         };
@@ -705,22 +756,21 @@ fn extract_request_meta(service: &'static str, req: &http::Request<Incoming>) ->
     );
     RequestMeta {
         service,
-        operation: op.to_owned(),
+        operation: intern_known_operation(op),
         resource: req
             .headers()
             .get("x-rustack-namespace")
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned),
+            .map(Box::from),
         key: None,
         is_write,
-        method,
-        path,
+        recorder,
         content_length,
         principal,
     }
 }
 
-fn extract_principal(req: &http::Request<Incoming>) -> String {
+fn extract_principal(req: &http::Request<Incoming>) -> Box<str> {
     req.headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -728,7 +778,7 @@ fn extract_principal(req: &http::Request<Incoming>) -> String {
         .and_then(|rest| rest.split('/').next())
         .filter(|s| !s.is_empty())
         .unwrap_or("anonymous")
-        .to_owned()
+        .into()
 }
 
 fn build_resource_arn(meta: &RequestMeta) -> String {

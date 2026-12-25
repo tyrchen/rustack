@@ -6,10 +6,7 @@
 
 use std::{
     fmt::Write as _,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use dashmap::DashMap;
@@ -38,10 +35,58 @@ const BUCKET_LABELS_SECS: [&str; 14] = [
     "0.25", "0.5", "1", "5",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct MetricKey {
     service: &'static str,
-    operation: Box<str>,
+    operation: String,
+}
+
+#[derive(Debug, Clone)]
+struct CounterValues {
+    requests_2xx: u64,
+    requests_4xx: u64,
+    requests_5xx: u64,
+    throttled: u64,
+    fault_injected: u64,
+    duration_sum_us: u64,
+    duration_count: u64,
+    buckets: [u64; 15],
+}
+
+impl CounterValues {
+    fn from_atomic(c: &OperationCounters) -> Self {
+        Self {
+            requests_2xx: c.requests_2xx.load(Ordering::Relaxed),
+            requests_4xx: c.requests_4xx.load(Ordering::Relaxed),
+            requests_5xx: c.requests_5xx.load(Ordering::Relaxed),
+            throttled: c.throttled.load(Ordering::Relaxed),
+            fault_injected: c.fault_injected.load(Ordering::Relaxed),
+            duration_sum_us: c.duration_sum_us.load(Ordering::Relaxed),
+            duration_count: c.duration_count.load(Ordering::Relaxed),
+            buckets: std::array::from_fn(|i| c.buckets[i].load(Ordering::Relaxed)),
+        }
+    }
+
+    fn approx_quantile_us(&self, quantile: f64) -> u64 {
+        let total = self.duration_count;
+        if total == 0 {
+            return 0;
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let target = ((total as f64) * quantile).ceil().max(1.0) as u64;
+        let mut cumulative = 0u64;
+        for (idx, &count) in self.buckets.iter().enumerate() {
+            cumulative += count;
+            if cumulative >= target {
+                return BUCKET_BOUNDS_US.get(idx).copied().unwrap_or(10_000_000);
+            }
+        }
+        10_000_000
+    }
 }
 
 #[derive(Debug, Default)]
@@ -86,27 +131,6 @@ impl OperationCounters {
             .position(|&bound| latency_us <= bound)
             .unwrap_or(14);
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn approx_quantile_us(&self, quantile: f64) -> u64 {
-        let total = self.duration_count.load(Ordering::Relaxed);
-        if total == 0 {
-            return 0;
-        }
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )]
-        let target = ((total as f64) * quantile).ceil().max(1.0) as u64;
-        let mut cumulative = 0u64;
-        for (idx, bucket) in self.buckets.iter().enumerate() {
-            cumulative += bucket.load(Ordering::Relaxed);
-            if cumulative >= target {
-                return BUCKET_BOUNDS_US.get(idx).copied().unwrap_or(10_000_000);
-            }
-        }
-        10_000_000
     }
 }
 
@@ -159,7 +183,7 @@ pub struct MetricsSnapshot {
 /// Shared lock-free gateway metrics collector.
 #[derive(Debug, Default)]
 pub struct GatewayMetrics {
-    operations: DashMap<MetricKey, Arc<OperationCounters>>,
+    operations: DashMap<&'static str, DashMap<Box<str>, OperationCounters>>,
     active_requests: AtomicU64,
     internal_overload_total: AtomicU64,
     s3_bytes_in_total: AtomicU64,
@@ -202,7 +226,7 @@ impl GatewayMetrics {
         self.s3_bytes_out_total.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Observe one completed AWS service request.
+    /// Observe one completed AWS service request (zero-allocation steady-state hot path).
     pub fn observe(
         &self,
         service: &'static str,
@@ -212,20 +236,37 @@ impl GatewayMetrics {
         throttled: bool,
         fault_injected: bool,
     ) {
-        let key = MetricKey {
-            service,
-            operation: operation.into(),
-        };
-        if let Some(entry) = self.operations.get(&key) {
-            entry.observe(status, latency_us, throttled, fault_injected);
+        if let Some(svc_map) = self.operations.get(service)
+            && let Some(counters) = svc_map.get(operation)
+        {
+            counters.observe(status, latency_us, throttled, fault_injected);
             return;
         }
-        let counters = self
-            .operations
-            .entry(key)
-            .or_insert_with(|| Arc::new(OperationCounters::default()))
-            .clone();
-        counters.observe(status, latency_us, throttled, fault_injected);
+        let svc_map = self.operations.entry(service).or_default();
+        svc_map.entry(operation.into()).or_default().observe(
+            status,
+            latency_us,
+            throttled,
+            fault_injected,
+        );
+    }
+
+    fn collect_sorted_entries(&self) -> Vec<(MetricKey, CounterValues)> {
+        let mut entries = Vec::new();
+        for svc_entry in &self.operations {
+            let service = *svc_entry.key();
+            for op_entry in svc_entry.value() {
+                entries.push((
+                    MetricKey {
+                        service,
+                        operation: op_entry.key().to_string(),
+                    },
+                    CounterValues::from_atomic(op_entry.value()),
+                ));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
     }
 
     /// Reset all counters (for example on `/_rustack/admin/reset`).
@@ -239,23 +280,18 @@ impl GatewayMetrics {
     /// Return a structured JSON snapshot of current metrics.
     #[must_use]
     pub fn snapshot(&self) -> MetricsSnapshot {
-        let mut entries: Vec<(MetricKey, Arc<OperationCounters>)> = self
-            .operations
-            .iter()
-            .map(|e| (e.key().clone(), Arc::clone(e.value())))
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let entries = self.collect_sorted_entries();
 
         let mut total_requests = 0u64;
         let mut ops = Vec::with_capacity(entries.len());
         for (key, counters) in entries {
-            let ok = counters.requests_2xx.load(Ordering::Relaxed);
-            let client_errors = counters.requests_4xx.load(Ordering::Relaxed);
-            let server_errors = counters.requests_5xx.load(Ordering::Relaxed);
+            let ok = counters.requests_2xx;
+            let client_errors = counters.requests_4xx;
+            let server_errors = counters.requests_5xx;
             let total = ok + client_errors + server_errors;
             total_requests += total;
-            let sum_us = counters.duration_sum_us.load(Ordering::Relaxed);
-            let count = counters.duration_count.load(Ordering::Relaxed);
+            let sum_us = counters.duration_sum_us;
+            let count = counters.duration_count;
             #[allow(clippy::cast_precision_loss)]
             let avg_latency_us = if count > 0 {
                 sum_us as f64 / count as f64
@@ -264,13 +300,13 @@ impl GatewayMetrics {
             };
             ops.push(OperationMetricSnapshot {
                 service: key.service,
-                operation: key.operation.into_string(),
+                operation: key.operation,
                 total,
                 ok,
                 client_errors,
                 server_errors,
-                throttled: counters.throttled.load(Ordering::Relaxed),
-                fault_injected: counters.fault_injected.load(Ordering::Relaxed),
+                throttled: counters.throttled,
+                fault_injected: counters.fault_injected,
                 avg_latency_us,
                 p50_us: counters.approx_quantile_us(0.50),
                 p99_us: counters.approx_quantile_us(0.99),
@@ -342,12 +378,7 @@ impl GatewayMetrics {
             let _ = writeln!(out, "{name} {value}");
         }
 
-        let mut entries: Vec<(MetricKey, Arc<OperationCounters>)> = self
-            .operations
-            .iter()
-            .map(|e| (e.key().clone(), Arc::clone(e.value())))
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let entries = self.collect_sorted_entries();
 
         if !entries.is_empty() {
             render_operation_counters(&mut out, &entries);
@@ -358,7 +389,7 @@ impl GatewayMetrics {
     }
 }
 
-fn render_operation_counters(out: &mut String, entries: &[(MetricKey, Arc<OperationCounters>)]) {
+fn render_operation_counters(out: &mut String, entries: &[(MetricKey, CounterValues)]) {
     let _ = writeln!(
         out,
         "# HELP rustack_requests_total Completed AWS requests by service, operation, and status \
@@ -368,9 +399,9 @@ fn render_operation_counters(out: &mut String, entries: &[(MetricKey, Arc<Operat
     for (key, c) in entries {
         let svc = escape_label(key.service);
         let op = escape_label(&key.operation);
-        let ok = c.requests_2xx.load(Ordering::Relaxed);
-        let e4 = c.requests_4xx.load(Ordering::Relaxed);
-        let e5 = c.requests_5xx.load(Ordering::Relaxed);
+        let ok = c.requests_2xx;
+        let e4 = c.requests_4xx;
+        let e5 = c.requests_5xx;
         if ok > 0 {
             let _ = writeln!(
                 out,
@@ -401,7 +432,7 @@ fn render_operation_counters(out: &mut String, entries: &[(MetricKey, Arc<Operat
     );
     let _ = writeln!(out, "# TYPE rustack_simulated_throttles_total counter");
     for (key, c) in entries {
-        let t = c.throttled.load(Ordering::Relaxed);
+        let t = c.throttled;
         if t > 0 {
             let svc = escape_label(key.service);
             let op = escape_label(&key.operation);
@@ -418,7 +449,7 @@ fn render_operation_counters(out: &mut String, entries: &[(MetricKey, Arc<Operat
     );
     let _ = writeln!(out, "# TYPE rustack_fault_injections_total counter");
     for (key, c) in entries {
-        let f = c.fault_injected.load(Ordering::Relaxed);
+        let f = c.fault_injected;
         if f > 0 {
             let svc = escape_label(key.service);
             let op = escape_label(&key.operation);
@@ -430,7 +461,7 @@ fn render_operation_counters(out: &mut String, entries: &[(MetricKey, Arc<Operat
     }
 }
 
-fn render_operation_histograms(out: &mut String, entries: &[(MetricKey, Arc<OperationCounters>)]) {
+fn render_operation_histograms(out: &mut String, entries: &[(MetricKey, CounterValues)]) {
     let _ = writeln!(
         out,
         "# HELP rustack_request_duration_seconds End-to-end gateway latency histogram."
@@ -441,22 +472,22 @@ fn render_operation_histograms(out: &mut String, entries: &[(MetricKey, Arc<Oper
         let op = escape_label(&key.operation);
         let mut cumulative = 0u64;
         for (idx, le) in BUCKET_LABELS_SECS.iter().enumerate() {
-            cumulative += c.buckets[idx].load(Ordering::Relaxed);
+            cumulative += c.buckets[idx];
             let _ = writeln!(
                 out,
                 "rustack_request_duration_seconds_bucket{{service=\"{svc}\",operation=\"{op}\",\
                  le=\"{le}\"}} {cumulative}"
             );
         }
-        cumulative += c.buckets[14].load(Ordering::Relaxed);
+        cumulative += c.buckets[14];
         let _ = writeln!(
             out,
             "rustack_request_duration_seconds_bucket{{service=\"{svc}\",operation=\"{op}\",le=\"\
              +Inf\"}} {cumulative}"
         );
         #[allow(clippy::cast_precision_loss)]
-        let sum_secs = c.duration_sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
-        let count = c.duration_count.load(Ordering::Relaxed);
+        let sum_secs = c.duration_sum_us as f64 / 1_000_000.0;
+        let count = c.duration_count;
         let _ = writeln!(
             out,
             "rustack_request_duration_seconds_sum{{service=\"{svc}\",operation=\"{op}\"}} \

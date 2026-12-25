@@ -7,10 +7,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicI64, AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicI64, AtomicU64, Ordering},
 };
 
 use dashmap::DashMap;
@@ -36,13 +33,6 @@ const KMS_USD_PER_REQ: f64 = 0.03 / 10_000.0;
 const BYTES_PER_GB: f64 = 1_073_741_824.0;
 const SECONDS_PER_MONTH: f64 = 30.0 * 86_400.0;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct CostKey {
-    service: &'static str,
-    operation: Box<str>,
-    resource: Box<str>,
-}
-
 #[derive(Debug, Default)]
 struct CostAccumulator {
     requests: AtomicU64,
@@ -53,6 +43,32 @@ struct CostAccumulator {
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     lambda_mb_ms: AtomicU64,
+}
+
+impl CostAccumulator {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn add_sample(&self, sample: &FinOpsSample<'_>) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if sample.rcu > 0.0 {
+            self.rcu_tenths
+                .fetch_add((sample.rcu * 10.0).round() as u64, Ordering::Relaxed);
+        }
+        if sample.wcu > 0.0 {
+            self.wcu_tenths
+                .fetch_add((sample.wcu * 10.0).round() as u64, Ordering::Relaxed);
+        }
+        if sample.bytes_in > 0 {
+            self.bytes_in.fetch_add(sample.bytes_in, Ordering::Relaxed);
+        }
+        if sample.bytes_out > 0 {
+            self.bytes_out
+                .fetch_add(sample.bytes_out, Ordering::Relaxed);
+        }
+        if sample.lambda_mb_ms > 0 {
+            self.lambda_mb_ms
+                .fetch_add(sample.lambda_mb_ms, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Cost breakdown for one AWS service.
@@ -120,11 +136,13 @@ pub struct FinOpsReport {
     pub top_hotspots: Vec<CostHotspot>,
 }
 
+type OperationCostMap = DashMap<Box<str>, DashMap<Box<str>, CostAccumulator>>;
+
 /// Lock-free real-time FinOps cost tracker.
 #[derive(Debug)]
 pub struct FinOpsTracker {
     started_at_ms: AtomicI64,
-    entries: DashMap<CostKey, Arc<CostAccumulator>>,
+    entries: DashMap<&'static str, OperationCostMap>,
 }
 
 impl Default for FinOpsTracker {
@@ -164,41 +182,22 @@ impl FinOpsTracker {
         }
     }
 
-    /// Record one completed AWS operation with optional capacity/byte/compute metrics.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    /// Record one completed AWS operation (zero-allocation steady-state hot path).
     pub fn record(&self, sample: &FinOpsSample<'_>) {
-        let key = CostKey {
-            service: sample.service,
-            operation: sample.operation.into(),
-            resource: sample.resource.unwrap_or("*").into(),
-        };
-        let acc = if let Some(existing) = self.entries.get(&key) {
-            Arc::clone(existing.value())
-        } else {
-            self.entries
-                .entry(key)
-                .or_insert_with(|| Arc::new(CostAccumulator::default()))
-                .clone()
-        };
-        acc.requests.fetch_add(1, Ordering::Relaxed);
-        if sample.rcu > 0.0 {
-            acc.rcu_tenths
-                .fetch_add((sample.rcu * 10.0).round() as u64, Ordering::Relaxed);
+        let resource = sample.resource.unwrap_or("*");
+        if let Some(svc_map) = self.entries.get(sample.service)
+            && let Some(op_map) = svc_map.get(sample.operation)
+            && let Some(acc) = op_map.get(resource)
+        {
+            acc.add_sample(sample);
+            return;
         }
-        if sample.wcu > 0.0 {
-            acc.wcu_tenths
-                .fetch_add((sample.wcu * 10.0).round() as u64, Ordering::Relaxed);
-        }
-        if sample.bytes_in > 0 {
-            acc.bytes_in.fetch_add(sample.bytes_in, Ordering::Relaxed);
-        }
-        if sample.bytes_out > 0 {
-            acc.bytes_out.fetch_add(sample.bytes_out, Ordering::Relaxed);
-        }
-        if sample.lambda_mb_ms > 0 {
-            acc.lambda_mb_ms
-                .fetch_add(sample.lambda_mb_ms, Ordering::Relaxed);
-        }
+        let svc_map = self.entries.entry(sample.service).or_default();
+        let op_map = svc_map.entry(sample.operation.into()).or_default();
+        op_map
+            .entry(resource.into())
+            .or_default()
+            .add_sample(sample);
     }
 
     /// Reset all accumulated cost counters and restart the observation window.
@@ -232,59 +231,64 @@ impl FinOpsTracker {
         let mut raw_hotspots: Vec<CostHotspot> = Vec::new();
         let mut total_observed_usd = 0.0;
 
-        for entry in &self.entries {
-            let key = entry.key();
-            let acc = entry.value();
-            let requests = acc.requests.load(Ordering::Relaxed);
-            #[allow(clippy::cast_precision_loss)]
-            let rcu = acc.rcu_tenths.load(Ordering::Relaxed) as f64 / 10.0;
-            #[allow(clippy::cast_precision_loss)]
-            let wcu = acc.wcu_tenths.load(Ordering::Relaxed) as f64 / 10.0;
-            let bytes_in = acc.bytes_in.load(Ordering::Relaxed);
-            let bytes_out = acc.bytes_out.load(Ordering::Relaxed);
-            let lambda_mb_ms = acc.lambda_mb_ms.load(Ordering::Relaxed);
+        for svc_entry in &self.entries {
+            let service = *svc_entry.key();
+            for op_entry in svc_entry.value() {
+                let operation = op_entry.key().as_ref();
+                for res_entry in op_entry.value() {
+                    let resource = res_entry.key().as_ref();
+                    let acc = res_entry.value();
+                    let requests = acc.requests.load(Ordering::Relaxed);
+                    #[allow(clippy::cast_precision_loss)]
+                    let rcu = acc.rcu_tenths.load(Ordering::Relaxed) as f64 / 10.0;
+                    #[allow(clippy::cast_precision_loss)]
+                    let wcu = acc.wcu_tenths.load(Ordering::Relaxed) as f64 / 10.0;
+                    let bytes_in = acc.bytes_in.load(Ordering::Relaxed);
+                    let bytes_out = acc.bytes_out.load(Ordering::Relaxed);
+                    let lambda_mb_ms = acc.lambda_mb_ms.load(Ordering::Relaxed);
 
-            let usd = estimate_entry_usd(
-                key.service,
-                &key.operation,
-                requests,
-                rcu,
-                wcu,
-                bytes_out,
-                lambda_mb_ms,
-            );
-            total_observed_usd += usd;
+                    let usd = estimate_entry_usd(
+                        service,
+                        operation,
+                        requests,
+                        rcu,
+                        wcu,
+                        bytes_out,
+                        lambda_mb_ms,
+                    );
+                    total_observed_usd += usd;
 
-            let svc =
-                by_service
-                    .entry(key.service.to_owned())
-                    .or_insert_with(|| ServiceCostBreakdown {
-                        requests: 0,
-                        rcu: 0.0,
-                        wcu: 0.0,
-                        bytes_in: 0,
-                        bytes_out: 0,
-                        observed_usd: 0.0,
-                        projected_monthly_usd: 0.0,
+                    let svc = by_service.entry(service.to_owned()).or_insert_with(|| {
+                        ServiceCostBreakdown {
+                            requests: 0,
+                            rcu: 0.0,
+                            wcu: 0.0,
+                            bytes_in: 0,
+                            bytes_out: 0,
+                            observed_usd: 0.0,
+                            projected_monthly_usd: 0.0,
+                        }
                     });
-            svc.requests += requests;
-            svc.rcu += rcu;
-            svc.wcu += wcu;
-            svc.bytes_in += bytes_in;
-            svc.bytes_out += bytes_out;
-            svc.observed_usd += usd;
+                    svc.requests += requests;
+                    svc.rcu += rcu;
+                    svc.wcu += wcu;
+                    svc.bytes_in += bytes_in;
+                    svc.bytes_out += bytes_out;
+                    svc.observed_usd += usd;
 
-            raw_hotspots.push(CostHotspot {
-                service: key.service,
-                operation: key.operation.to_string(),
-                resource: key.resource.to_string(),
-                requests,
-                rcu,
-                wcu,
-                observed_usd: usd,
-                share_percent: 0.0,
-                hint: optimization_hint(key.service, &key.operation, requests, rcu, wcu),
-            });
+                    raw_hotspots.push(CostHotspot {
+                        service,
+                        operation: operation.to_owned(),
+                        resource: resource.to_owned(),
+                        requests,
+                        rcu,
+                        wcu,
+                        observed_usd: usd,
+                        share_percent: 0.0,
+                        hint: optimization_hint(service, operation, requests, rcu, wcu),
+                    });
+                }
+            }
         }
 
         for (svc_name, breakdown) in &mut by_service {
