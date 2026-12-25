@@ -540,6 +540,12 @@ pub struct TableIndexSet {
 }
 
 impl TableIndexSet {
+    /// Returns `true` when the table has no active secondary indexes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.indexes.is_empty()
+    }
+
     /// Insert or replace an index by name.
     pub fn insert(&self, index: SecondaryIndex) {
         self.indexes.insert(index.name.clone(), Arc::new(index));

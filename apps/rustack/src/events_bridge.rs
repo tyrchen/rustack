@@ -1,21 +1,34 @@
 //! Application-owned `EventBridge` → SQS delivery bridge.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use rustack_events_core::delivery::{DeliveryError, Target, TargetDelivery};
 use rustack_sqs_core::provider::RustackSqs;
 use rustack_sqs_model::input::SendMessageInput;
 
-/// Actual in-process SQS target delivery, preserving all FIFO parameters.
+/// Actual in-process EventBridge target delivery (SQS and Lambda).
 #[derive(Debug)]
 pub struct LocalTargetDelivery {
     sqs: Arc<RustackSqs>,
+    #[cfg(feature = "lambda")]
+    lambda: OnceLock<Arc<rustack_lambda_core::provider::RustackLambda>>,
 }
 impl LocalTargetDelivery {
     /// Connect the bridge to an enabled SQS provider.
     pub fn new(sqs: Arc<RustackSqs>) -> Self {
-        Self { sqs }
+        Self {
+            sqs,
+            #[cfg(feature = "lambda")]
+            lambda: OnceLock::new(),
+        }
     }
+
+    /// Attach a Lambda provider after construction to enable `EventBridge → Lambda` delivery.
+    #[cfg(feature = "lambda")]
+    pub fn attach_lambda(&self, lambda: Arc<rustack_lambda_core::provider::RustackLambda>) {
+        let _ = self.lambda.set(lambda);
+    }
+
     fn arn_to_queue_url(&self, arn: &str) -> Result<String, DeliveryError> {
         self.sqs
             .queue_url_for_arn(arn)
@@ -25,10 +38,19 @@ impl LocalTargetDelivery {
 #[async_trait]
 impl TargetDelivery for LocalTargetDelivery {
     fn validate(&self, target: &Target) -> Result<(), DeliveryError> {
-        if let ["arn", _, service, _, _, _] = target.arn.split(':').collect::<Vec<_>>().as_slice() {
+        if let ["arn", _, service, ..] = target.arn.split(':').collect::<Vec<_>>().as_slice() {
+            if *service == "lambda" {
+                #[cfg(feature = "lambda")]
+                if self.lambda.get().is_some() {
+                    return Ok(());
+                }
+                return Err(DeliveryError::Unsupported(
+                    "Lambda service is not enabled for EventBridge target".into(),
+                ));
+            }
             if *service != "sqs" {
                 return Err(DeliveryError::Unsupported(
-                    "Only SQS targets are executable".into(),
+                    "Only SQS and Lambda targets are executable".into(),
                 ));
             }
         }
@@ -50,6 +72,24 @@ impl TargetDelivery for LocalTargetDelivery {
     }
     async fn deliver(&self, target: &Target, event_json: &str) -> Result<(), DeliveryError> {
         self.validate(target)?;
+        if target.arn.starts_with("arn:") && target.arn.contains(":lambda:") {
+            #[cfg(feature = "lambda")]
+            if let Some(lambda) = self.lambda.get() {
+                lambda
+                    .invoke(
+                        &target.arn,
+                        None,
+                        event_json.as_bytes(),
+                        rustack_lambda_core::provider::InvokeKind::Event,
+                    )
+                    .await
+                    .map_err(|error| DeliveryError::TargetError(error.to_string()))?;
+                return Ok(());
+            }
+            return Err(DeliveryError::Unsupported(
+                "Lambda service is not enabled".into(),
+            ));
+        }
         self.sqs
             .send_message(SendMessageInput {
                 queue_url: self.arn_to_queue_url(&target.arn)?,

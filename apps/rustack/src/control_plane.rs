@@ -1,0 +1,722 @@
+//! Control plane HTTP handlers (`/_rustack/*`) for observability, simulation,
+//! FinOps attribution, IAM audit/enforcement, chaos faults, hot snapshots, and
+//! embedded Inspector UI.
+
+use std::sync::Arc;
+
+use http::{
+    Method, Response, StatusCode,
+    header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE},
+};
+use hyper::body::Incoming;
+use rustack_core::{
+    faults::{FaultRegistry, FaultRuleSpec},
+    finops::FinOpsTracker,
+    http::{BodyBudget, collect_body},
+    iam_eval::{IamEvaluator, IamMode, PolicyDocument},
+    metrics::GatewayMetrics,
+    physics::{PhysicsConfig, PhysicsEngine, PhysicsProfile},
+    recorder::{RecorderFilter, RequestRecorder},
+};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+
+use crate::{
+    inspector::INSPECTOR_HTML,
+    runtime::RuntimeWorkers,
+    service::{GatewayBody, gateway_body_from_string},
+};
+
+/// Security policy protecting mutating `/_rustack/*` control-plane endpoints.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AdminSecurity {
+    /// Optional secret token validated in constant time via `X-Rustack-Admin-Token`
+    /// or `Authorization: Bearer <token>`.
+    pub(crate) token: Option<Arc<SecretString>>,
+    /// Fail closed on mutating control endpoints when bound to a non-loopback address
+    /// without a token or dedicated loopback admin listener.
+    pub(crate) fail_closed_non_loopback: bool,
+}
+
+#[derive(Deserialize)]
+struct RecorderToggle {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PhysicsUpdate {
+    Full(PhysicsConfig),
+    Preset { profile: PhysicsProfile },
+}
+
+impl AdminSecurity {
+    /// Authorize a control-plane mutation request.
+    pub(crate) fn authorize(
+        &self,
+        req: &http::Request<Incoming>,
+    ) -> Result<(), Box<Response<GatewayBody>>> {
+        if let Some(ref expected) = self.token {
+            let provided = req
+                .headers()
+                .get("x-rustack-admin-token")
+                .and_then(|v| v.to_str().ok())
+                .or_else(|| {
+                    req.headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                });
+            let authorized = provided.is_some_and(|got| {
+                bool::from(got.as_bytes().ct_eq(expected.expose_secret().as_bytes()))
+            });
+            if !authorized {
+                return Err(Box::new(json_response(
+                    StatusCode::UNAUTHORIZED,
+                    &serde_json::json!({
+                        "error": "missing or invalid X-Rustack-Admin-Token"
+                    }),
+                )));
+            }
+            return Ok(());
+        }
+        if self.fail_closed_non_loopback {
+            return Err(Box::new(json_response(
+                StatusCode::FORBIDDEN,
+                &serde_json::json!({
+                    "error": "mutating control-plane endpoints are disabled on non-loopback binds; configure RUSTACK_ADMIN_TOKEN or --admin-listen 127.0.0.1:<port>"
+                }),
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Shared state for all `/_rustack/*` simulation, observability, and chaos endpoints.
+#[derive(Clone)]
+pub(crate) struct ControlPlane {
+    pub(crate) faults: Arc<FaultRegistry>,
+    pub(crate) metrics: Arc<GatewayMetrics>,
+    pub(crate) recorder: Arc<RequestRecorder>,
+    pub(crate) physics: Arc<PhysicsEngine>,
+    pub(crate) finops: Arc<FinOpsTracker>,
+    pub(crate) iam: Arc<IamEvaluator>,
+    pub(crate) workers: Arc<RuntimeWorkers>,
+    pub(crate) security: AdminSecurity,
+}
+
+impl ControlPlane {
+    /// Returns `true` if `path` is owned by the extended `/_rustack/*` control plane.
+    pub(crate) fn owns_path(path: &str) -> bool {
+        path == "/_rustack/ui"
+            || path == "/_rustack/metrics"
+            || path == "/_rustack/metrics/json"
+            || path == "/_rustack/recorder"
+            || path == "/_rustack/clock"
+            || path.starts_with("/_rustack/clock/")
+            || path == "/_rustack/physics"
+            || path.starts_with("/_rustack/physics/")
+            || path == "/_rustack/finops/report"
+            || path == "/_rustack/finops/reset"
+            || path.starts_with("/_rustack/iam/")
+            || path == "/_rustack/faults"
+            || path.starts_with("/_rustack/faults/")
+            || path == "/_rustack/snapshots/hot"
+            || path.starts_with("/_rustack/snapshots/hot/")
+            || path == "/_rustack/admin/stats"
+            || path == "/_rustack/admin/reset"
+    }
+
+    /// Dispatch a `/_rustack/*` control-plane request.
+    pub(crate) async fn handle(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+
+        if path == "/_rustack/ui" {
+            return handle_ui(&method);
+        }
+        if path == "/_rustack/metrics" {
+            return self.handle_metrics_prometheus(&method);
+        }
+        if path == "/_rustack/metrics/json" {
+            return json_response(StatusCode::OK, &self.metrics.snapshot());
+        }
+        if path == "/_rustack/admin/stats" {
+            return self.handle_admin_stats(&method);
+        }
+        if path == "/_rustack/admin/reset" {
+            if let Err(resp) = self.security.authorize(&req) {
+                return *resp;
+            }
+            return self.handle_admin_reset(&method);
+        }
+        if path == "/_rustack/recorder" {
+            return self.handle_recorder(req).await;
+        }
+        if path == "/_rustack/clock" || path.starts_with("/_rustack/clock/") {
+            return self.handle_clock(req).await;
+        }
+        if path == "/_rustack/physics" || path.starts_with("/_rustack/physics/") {
+            return self.handle_physics(req).await;
+        }
+        if path == "/_rustack/finops/report" || path == "/_rustack/finops/reset" {
+            return self.handle_finops(&req);
+        }
+        if path.starts_with("/_rustack/iam/") {
+            return self.handle_iam(req).await;
+        }
+        if path == "/_rustack/faults" || path.starts_with("/_rustack/faults/") {
+            return self.handle_faults(req).await;
+        }
+        if path == "/_rustack/snapshots/hot" || path.starts_with("/_rustack/snapshots/hot/") {
+            return self.handle_hot_snapshots(req).await;
+        }
+        json_response(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({"error": "unknown control-plane path"}),
+        )
+    }
+
+    fn handle_metrics_prometheus(&self, method: &Method) -> Response<GatewayBody> {
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            return method_not_allowed("GET, HEAD", "metrics requires GET or HEAD");
+        }
+        let gauges = self.workers.prometheus_gauges();
+        let body = if *method == Method::HEAD {
+            String::new()
+        } else {
+            self.metrics.render_prometheus(&gauges)
+        };
+        let mut resp = Response::new(gateway_body_from_string(body));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        );
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+        resp
+    }
+
+    fn handle_admin_stats(&self, method: &Method) -> Response<GatewayBody> {
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            return method_not_allowed("GET, HEAD", "admin stats requires GET or HEAD");
+        }
+        let mut response = json_response(StatusCode::OK, &self.workers.admin_stats());
+        if *method == Method::HEAD {
+            *response.body_mut() = gateway_body_from_string("");
+        }
+        response
+    }
+
+    fn handle_admin_reset(&self, method: &Method) -> Response<GatewayBody> {
+        if *method != Method::POST {
+            return method_not_allowed("POST", "admin reset requires POST");
+        }
+        self.metrics.reset();
+        self.physics.reset();
+        self.finops
+            .reset(rustack_core::clock::global().now_millis());
+        let _ = self.recorder.clear();
+        json_response(StatusCode::OK, &self.workers.admin_reset())
+    }
+
+    async fn handle_recorder(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let method = req.method().clone();
+        match method {
+            Method::GET => {
+                let params: Vec<(String, String)> = req
+                    .uri()
+                    .query()
+                    .map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect())
+                    .unwrap_or_default();
+                let find = |k: &str| {
+                    params
+                        .iter()
+                        .find(|(key, _)| key == k)
+                        .map(|(_, v)| v.as_str())
+                };
+                let filter = RecorderFilter {
+                    limit: find("limit").and_then(|v| v.parse().ok()).unwrap_or(100),
+                    service: find("service"),
+                    operation: find("operation"),
+                    min_status: find("min_status").and_then(|v| v.parse().ok()),
+                };
+                json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "enabled": self.recorder.is_enabled(),
+                        "capacity": self.recorder.capacity(),
+                        "buffered": self.recorder.len(),
+                        "entries": self.recorder.query(&filter),
+                    }),
+                )
+            }
+            Method::POST => {
+                if let Err(resp) = self.security.authorize(&req) {
+                    return *resp;
+                }
+                match read_json::<RecorderToggle>(req).await {
+                    Ok(body) => {
+                        self.recorder.set_enabled(body.enabled);
+                        json_response(
+                            StatusCode::OK,
+                            &serde_json::json!({ "enabled": self.recorder.is_enabled() }),
+                        )
+                    }
+                    Err(resp) => *resp,
+                }
+            }
+            Method::DELETE => {
+                if let Err(resp) = self.security.authorize(&req) {
+                    return *resp;
+                }
+                let cleared = self.recorder.clear();
+                json_response(StatusCode::OK, &serde_json::json!({ "cleared": cleared }))
+            }
+            _ => method_not_allowed("GET, POST, DELETE", "recorder supports GET, POST, DELETE"),
+        }
+    }
+
+    async fn handle_clock(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+        let clock = rustack_core::clock::global();
+
+        if path == "/_rustack/clock" && method == Method::GET {
+            return json_response(StatusCode::OK, &clock.snapshot());
+        }
+        if method != Method::POST {
+            return method_not_allowed("GET, POST", "clock mutation endpoints require POST");
+        }
+        if let Err(resp) = self.security.authorize(&req) {
+            return *resp;
+        }
+        match path.as_str() {
+            "/_rustack/clock/advance" => {
+                #[derive(Default, Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct AdvanceReq {
+                    #[serde(default)]
+                    seconds: i64,
+                    #[serde(default)]
+                    millis: i64,
+                    #[serde(default)]
+                    reap_ttl: bool,
+                }
+                let body: AdvanceReq = match read_json_optional(req).await {
+                    Ok(v) => v,
+                    Err(resp) => return *resp,
+                };
+                let delta_ms = body
+                    .seconds
+                    .saturating_mul(1_000)
+                    .saturating_add(body.millis);
+                clock.advance_millis(delta_ms);
+                let reaped = if body.reap_ttl {
+                    self.workers.reap_ttl_now()
+                } else {
+                    0
+                };
+                json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "clock": clock.snapshot(),
+                        "reapedTtlItems": reaped,
+                    }),
+                )
+            }
+            "/_rustack/clock/freeze" => {
+                #[derive(Default, Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct FreezeReq {
+                    epoch_ms: Option<i64>,
+                }
+                let body: FreezeReq = match read_json_optional(req).await {
+                    Ok(v) => v,
+                    Err(resp) => return *resp,
+                };
+                clock.freeze_at(body.epoch_ms);
+                json_response(StatusCode::OK, &clock.snapshot())
+            }
+            "/_rustack/clock/resume" => {
+                clock.resume();
+                json_response(StatusCode::OK, &clock.snapshot())
+            }
+            "/_rustack/clock/reset" => {
+                clock.reset();
+                json_response(StatusCode::OK, &clock.snapshot())
+            }
+            _ => json_response(
+                StatusCode::NOT_FOUND,
+                &serde_json::json!({"error": "unknown clock action"}),
+            ),
+        }
+    }
+
+    async fn handle_physics(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+        if path == "/_rustack/physics" && method == Method::GET {
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "active": self.physics.is_active(),
+                    "throttledTotal": self.physics.throttled_total(),
+                    "config": self.physics.config(),
+                }),
+            );
+        }
+        if path == "/_rustack/physics/reset" && method == Method::POST {
+            if let Err(resp) = self.security.authorize(&req) {
+                return *resp;
+            }
+            self.physics.reset();
+            return json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" }));
+        }
+        if path == "/_rustack/physics" && matches!(method, Method::PUT | Method::POST) {
+            if let Err(resp) = self.security.authorize(&req) {
+                return *resp;
+            }
+            let update: PhysicsUpdate = match read_json(req).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            let cfg = match update {
+                PhysicsUpdate::Full(c) => c,
+                PhysicsUpdate::Preset { profile } => PhysicsConfig::for_profile(profile),
+            };
+            self.physics.set_config(cfg);
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "active": self.physics.is_active(),
+                    "config": self.physics.config(),
+                }),
+            );
+        }
+        method_not_allowed("GET, PUT, POST", "physics supports GET, PUT, POST")
+    }
+
+    fn handle_finops(&self, req: &http::Request<Incoming>) -> Response<GatewayBody> {
+        let path = req.uri().path();
+        let method = req.method();
+        if path == "/_rustack/finops/report" && *method == Method::GET {
+            let (ddb_bytes, s3_bytes) = self.workers.storage_footprint_bytes();
+            let report = self.finops.report(
+                rustack_core::clock::global().now_millis(),
+                ddb_bytes,
+                s3_bytes,
+            );
+            return json_response(StatusCode::OK, &report);
+        }
+        if path == "/_rustack/finops/reset" && *method == Method::POST {
+            if let Err(resp) = self.security.authorize(req) {
+                return *resp;
+            }
+            self.finops
+                .reset(rustack_core::clock::global().now_millis());
+            return json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" }));
+        }
+        method_not_allowed("GET, POST", "invalid finops method")
+    }
+
+    async fn handle_iam(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+        if path == "/_rustack/iam/audit" && method == Method::GET {
+            return json_response(StatusCode::OK, &self.iam.audit_report());
+        }
+        if let Err(resp) = self.security.authorize(&req) {
+            return *resp;
+        }
+        if path == "/_rustack/iam/mode" && matches!(method, Method::PUT | Method::POST) {
+            #[derive(Deserialize)]
+            struct ModeReq {
+                mode: IamMode,
+            }
+            let body: ModeReq = match read_json(req).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            self.iam.set_mode(body.mode);
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "mode": self.iam.mode() }),
+            );
+        }
+        if path == "/_rustack/iam/policies" && method == Method::POST {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct PolicyReq {
+                name: String,
+                document: PolicyDocument,
+            }
+            let body: PolicyReq = match read_json(req).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            self.iam.put_policy(body.name.clone(), body.document);
+            return json_response(
+                StatusCode::CREATED,
+                &serde_json::json!({ "installed": body.name }),
+            );
+        }
+        if let Some(name) = path.strip_prefix("/_rustack/iam/policies/")
+            && method == Method::DELETE
+        {
+            return if self.iam.remove_policy(name) {
+                json_response(StatusCode::OK, &serde_json::json!({ "deleted": name }))
+            } else {
+                json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": "policy not found" }),
+                )
+            };
+        }
+        json_response(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({ "error": "unknown iam control endpoint" }),
+        )
+    }
+
+    async fn handle_faults(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        if !self.faults.is_enabled() {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                &serde_json::json!({
+                    "error": "fault injection is disabled; start rustack with --enable-faults or RUSTACK_ENABLE_FAULTS=true"
+                }),
+            );
+        }
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+        if path == "/_rustack/faults" && method == Method::GET {
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "rules": self.faults.list_rules() }),
+            );
+        }
+        if let Err(resp) = self.security.authorize(&req) {
+            return *resp;
+        }
+        if path == "/_rustack/faults/scenarios" && method == Method::POST {
+            #[derive(Deserialize)]
+            struct ScenarioReq {
+                seed: Option<u64>,
+                rules: Vec<FaultRuleSpec>,
+            }
+            let body: ScenarioReq = match read_json(req).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            if let Some(seed) = body.seed {
+                self.faults.set_seed(seed);
+            }
+            return match self.faults.add_scenario(body.rules) {
+                Ok(views) => {
+                    json_response(StatusCode::CREATED, &serde_json::json!({ "rules": views }))
+                }
+                Err(msg) => json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": msg }),
+                ),
+            };
+        }
+        if path == "/_rustack/faults" {
+            return match method {
+                Method::POST => match read_json::<FaultRuleSpec>(req).await {
+                    Ok(spec) => match self.faults.add_rule(spec) {
+                        Ok(view) => json_response(StatusCode::CREATED, &view),
+                        Err(msg) => json_response(
+                            StatusCode::BAD_REQUEST,
+                            &serde_json::json!({ "error": msg }),
+                        ),
+                    },
+                    Err(resp) => *resp,
+                },
+                Method::DELETE => json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({ "cleared": self.faults.clear() }),
+                ),
+                _ => method_not_allowed("GET, POST, DELETE", "faults supports GET, POST, DELETE"),
+            };
+        }
+        if let Some(id) = path.strip_prefix("/_rustack/faults/")
+            && !id.is_empty()
+            && !id.contains('/')
+        {
+            if method != Method::DELETE {
+                return method_not_allowed("DELETE", "fault rule item supports DELETE only");
+            }
+            return if self.faults.remove_rule(id) {
+                json_response(StatusCode::OK, &serde_json::json!({ "deleted": id }))
+            } else {
+                json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": "fault rule not found" }),
+                )
+            };
+        }
+        json_response(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({ "error": "unknown fault endpoint" }),
+        )
+    }
+
+    async fn handle_hot_snapshots(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+        if path == "/_rustack/snapshots/hot" && method == Method::GET {
+            let list = self.workers.list_hot_snapshots().await;
+            return json_response(StatusCode::OK, &serde_json::json!({ "snapshots": list }));
+        }
+        if let Err(resp) = self.security.authorize(&req) {
+            return *resp;
+        }
+        let Some(rest) = path.strip_prefix("/_rustack/snapshots/hot/") else {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                &serde_json::json!({ "error": "unknown hot snapshot path" }),
+            );
+        };
+        if let Some(name) = rest.strip_suffix("/take")
+            && method == Method::POST
+            && is_valid_snapshot_name(name)
+        {
+            return match self.workers.take_hot_snapshot(name.to_owned()).await {
+                Ok(info) => json_response(StatusCode::CREATED, &info),
+                Err(err) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &serde_json::json!({ "error": err.to_string() }),
+                ),
+            };
+        }
+        if let Some(name) = rest.strip_suffix("/restore")
+            && method == Method::POST
+            && is_valid_snapshot_name(name)
+        {
+            return match self.workers.restore_hot_snapshot(name).await {
+                Ok(true) => json_response(StatusCode::OK, &serde_json::json!({ "restored": name })),
+                Ok(false) => json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": "hot snapshot not found" }),
+                ),
+                Err(err) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &serde_json::json!({ "error": err.to_string() }),
+                ),
+            };
+        }
+        if method == Method::DELETE && is_valid_snapshot_name(rest) {
+            return if self.workers.delete_hot_snapshot(rest).await {
+                json_response(StatusCode::OK, &serde_json::json!({ "deleted": rest }))
+            } else {
+                json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": "hot snapshot not found" }),
+                )
+            };
+        }
+        json_response(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({ "error": "invalid hot snapshot operation or name" }),
+        )
+    }
+}
+
+fn is_valid_snapshot_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn handle_ui(method: &Method) -> Response<GatewayBody> {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return method_not_allowed("GET, HEAD", "UI requires GET or HEAD");
+    }
+    let body = if *method == Method::HEAD {
+        ""
+    } else {
+        INSPECTOR_HTML
+    };
+    let mut resp = Response::new(gateway_body_from_string(body));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        http::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp
+}
+
+async fn read_json<T: for<'de> Deserialize<'de>>(
+    req: http::Request<Incoming>,
+) -> Result<T, Box<Response<GatewayBody>>> {
+    let bytes = collect_body(req.into_body(), BodyBudget::control())
+        .await
+        .map_err(|err| {
+            Box::new(json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": format!("failed to read body: {err}") }),
+            ))
+        })?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        Box::new(json_response(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({ "error": format!("invalid JSON payload: {err}") }),
+        ))
+    })
+}
+
+async fn read_json_optional<T: Default + for<'de> Deserialize<'de>>(
+    req: http::Request<Incoming>,
+) -> Result<T, Box<Response<GatewayBody>>> {
+    let bytes = collect_body(req.into_body(), BodyBudget::control())
+        .await
+        .map_err(|err| {
+            Box::new(json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": format!("failed to read body: {err}") }),
+            ))
+        })?;
+    if bytes.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&bytes).map_err(|err| {
+        Box::new(json_response(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({ "error": format!("invalid JSON payload: {err}") }),
+        ))
+    })
+}
+
+fn method_not_allowed(allow: &'static str, msg: &str) -> Response<GatewayBody> {
+    let mut reply = json_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        &serde_json::json!({ "error": msg }),
+    );
+    reply
+        .headers_mut()
+        .insert(ALLOW, http::HeaderValue::from_static(allow));
+    reply
+}
+
+pub(crate) fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response<GatewayBody> {
+    let (status, body) = match serde_json::to_string(value) {
+        Ok(body) => (status, body),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{\"error\":\"serialization failed\"}".to_owned(),
+        ),
+    };
+    let mut response = Response::new(gateway_body_from_string(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    response
+}

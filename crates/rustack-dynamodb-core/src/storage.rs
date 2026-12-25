@@ -569,10 +569,20 @@ impl TableStorage {
         primary_key: PrimaryKey,
         item: HashMap<String, AttributeValue>,
     ) -> Option<HashMap<String, AttributeValue>> {
+        let new_size = calculate_item_size(&item);
+        self.put_prepared_with_size(primary_key, item, new_size)
+    }
+
+    /// Commit an item whose key, value, and encoded byte size were already computed.
+    pub(crate) fn put_prepared_with_size(
+        &self,
+        primary_key: PrimaryKey,
+        item: HashMap<String, AttributeValue>,
+        new_size: u64,
+    ) -> Option<HashMap<String, AttributeValue>> {
         let sort_key = primary_key
             .sort_key
             .unwrap_or(SortableAttributeValue::Sentinel);
-        let new_size = calculate_item_size(&item);
 
         let stored = StoredItem {
             attributes: item,

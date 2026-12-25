@@ -6,11 +6,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clock;
 mod config;
 mod error;
 pub mod faults;
+pub mod finops;
 pub mod http;
+pub mod iam_eval;
 pub mod json;
+pub mod metrics;
+pub mod physics;
+pub mod recorder;
 pub mod settings;
 mod state;
 mod types;

@@ -353,6 +353,15 @@ impl RustackS3 {
             Some(version_id)
         };
 
+        self.emit_object_event(
+            &bucket_name,
+            "s3:ObjectCreated:Put",
+            &key,
+            write_result.size,
+            Some(write_result.etag.clone()),
+            real_version_id.clone(),
+        );
+
         let cksum = checksum_to_fields(&checksum);
         Ok(PutObjectOutput {
             e_tag: Some(write_result.etag),
@@ -744,6 +753,15 @@ impl RustackS3 {
 
         debug!(bucket = %bucket_name, key = %key, "delete_object completed");
 
+        self.emit_object_event(
+            &bucket_name,
+            "s3:ObjectRemoved:Delete",
+            &key,
+            0,
+            None,
+            version_id_to_remove.clone(),
+        );
+
         Ok(DeleteObjectOutput {
             delete_marker: if delete_marker_version_id {
                 Some(true)
@@ -826,6 +844,19 @@ impl RustackS3 {
 
         for (key, version_id) in storage_deletes {
             self.storage.delete_object(&bucket_name, &key, &version_id);
+        }
+
+        for item in &deleted {
+            if let Some(ref key) = item.key {
+                self.emit_object_event(
+                    &bucket_name,
+                    "s3:ObjectRemoved:Delete",
+                    key,
+                    0,
+                    None,
+                    item.version_id.clone(),
+                );
+            }
         }
 
         debug!(
@@ -983,6 +1014,15 @@ impl RustackS3 {
         } else {
             Some(dst_version_id)
         };
+
+        self.emit_object_event(
+            &dst_bucket,
+            "s3:ObjectCreated:Copy",
+            &dst_key,
+            write_result.size,
+            Some(write_result.etag.clone()),
+            real_version_id.clone(),
+        );
 
         let copy_result = CopyObjectResult {
             e_tag: Some(write_result.etag),

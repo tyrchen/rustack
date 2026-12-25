@@ -31,20 +31,27 @@
 //! | `RUST_LOG` | *(unset)* | Fine-grained tracing filter (overrides `LOG_LEVEL`) |
 //! | `RUSTACK_SNAPSHOT_DIR` | `.rustack/snapshots` | Snapshot storage root |
 
+mod control_plane;
+#[cfg(feature = "lambda")]
+mod esm_supervisor;
 #[cfg(feature = "events")]
 mod events_bridge;
 mod gateway;
 #[cfg(feature = "s3")]
 mod handler;
+mod inspector;
 #[cfg(all(feature = "lambda", unix))]
 mod lambda_docker;
 #[cfg(all(feature = "lambda", feature = "s3"))]
 mod lambda_s3_bridge;
 mod runtime;
+#[cfg(feature = "s3")]
+mod s3_event_bridge;
 mod service;
 mod snapshot;
 #[cfg(feature = "sns")]
 mod sns_bridge;
+mod tls;
 #[cfg(feature = "stepfunctions")]
 mod workflows;
 
@@ -77,7 +84,15 @@ use rustack_cloudwatch_core::handler::RustackCloudWatchHandler;
 use rustack_cloudwatch_core::provider::RustackCloudWatch;
 #[cfg(feature = "cloudwatch")]
 use rustack_cloudwatch_http::service::{CloudWatchHttpConfig, CloudWatchHttpService};
-use rustack_core::{faults::FaultRegistry, settings};
+use rustack_core::{
+    faults::FaultRegistry,
+    finops::FinOpsTracker,
+    iam_eval::{IamEvaluator, IamMode},
+    metrics::GatewayMetrics,
+    physics::{PhysicsConfig, PhysicsEngine, PhysicsProfile},
+    recorder::{DEFAULT_RECORDER_CAPACITY, RequestRecorder},
+    settings::{self, RuntimeBudgets, RuntimeProfile},
+};
 #[cfg(feature = "dynamodb")]
 use rustack_dynamodb_core::config::DynamoDBConfig;
 #[cfg(feature = "dynamodb")]
@@ -220,6 +235,7 @@ use rustack_sts_core::handler::RustackStsHandler;
 use rustack_sts_core::provider::RustackSts;
 #[cfg(feature = "sts")]
 use rustack_sts_http::service::{StsHttpConfig, StsHttpService};
+use secrecy::SecretString;
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::Instant};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -231,6 +247,7 @@ use crate::sns_bridge::RustackSqsPublisher;
 #[cfg(feature = "stepfunctions")]
 use crate::workflows::{WorkflowRuntime, WorkflowSupervisor};
 use crate::{
+    control_plane::{AdminSecurity, ControlPlane},
     gateway::GatewayService,
     runtime::RuntimeWorkers,
     service::ServiceRouter,
@@ -246,6 +263,19 @@ const BIN_NAME: &str = "rustack";
 /// Short product description used by `--help`.
 const DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
 
+/// Runtime flags parsed for [`CliAction::Run`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RunFlags {
+    snapshot: Option<String>,
+    enable_faults: bool,
+    profile: Option<RuntimeProfile>,
+    admin_listen: Option<String>,
+    physics: Option<PhysicsProfile>,
+    iam_mode: Option<IamMode>,
+    chaos_seed: Option<u64>,
+    tls_self_signed: bool,
+}
+
 /// Classification of command-line invocation.
 ///
 /// Parsed once up front by [`classify_args`] so `main` can dispatch without
@@ -253,12 +283,7 @@ const DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     /// Start the gateway server (the default).
-    Run {
-        /// Optional named runtime snapshot to load/save.
-        snapshot: Option<String>,
-        /// Enable the `/_rustack/faults` chaos fault injection control plane.
-        enable_faults: bool,
-    },
+    Run(RunFlags),
     /// Print help text to stdout and exit 0.
     Help,
     /// Print version to stdout and exit 0.
@@ -271,11 +296,29 @@ enum CliAction {
     MissingFlagValue(String),
 }
 
+fn next_flag_value(
+    flag: &str,
+    inline: Option<&str>,
+    iter: &mut std::vec::IntoIter<String>,
+) -> Result<String, CliAction> {
+    if let Some(val) = inline {
+        if val.is_empty() {
+            return Err(CliAction::MissingFlagValue(flag.to_owned()));
+        }
+        return Ok(val.to_owned());
+    }
+    match iter.next() {
+        Some(v) if !v.starts_with('-') => Ok(v),
+        _ => Err(CliAction::MissingFlagValue(flag.to_owned())),
+    }
+}
+
 /// Classify a sequence of CLI arguments (including argv\[0\]) into a [`CliAction`].
 ///
 /// Precedence: `--help` > `--version` > `--health-check`. The binary takes no
 /// positional arguments: any unexpected token (including unknown flags) is
 /// rejected as an unknown flag.
+#[allow(clippy::too_many_lines)]
 fn classify_args<I, S>(args: I) -> CliAction
 where
     I: IntoIterator<Item = S>,
@@ -294,46 +337,41 @@ where
         return CliAction::Version;
     }
 
-    let mut action = CliAction::Run {
-        snapshot: None,
-        enable_faults: false,
-    };
+    let mut action = CliAction::Run(RunFlags::default());
     let mut iter = tokens.into_iter();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
             "-h" | "--help" => return CliAction::Help,
             "-v" | "--version" => return CliAction::Version,
             "--health-check" => {
-                if !matches!(
-                    action,
-                    CliAction::Run {
-                        snapshot: None,
-                        enable_faults: false
-                    }
-                ) {
+                if !matches!(action, CliAction::Run(ref f) if *f == RunFlags::default()) {
                     return CliAction::UnknownFlag(
-                        "conflicting --health-check/--snapshot/--enable-faults options".to_owned(),
+                        "conflicting --health-check and runtime flags".to_owned(),
                     );
                 }
                 action = CliAction::HealthCheck;
             }
             "--enable-faults" => match &mut action {
-                CliAction::Run { enable_faults, .. } => *enable_faults = true,
-                _ => {
-                    return CliAction::UnknownFlag(
-                        "conflicting --health-check/--enable-faults options".to_owned(),
-                    );
-                }
+                CliAction::Run(flags) => flags.enable_faults = true,
+                _ => return CliAction::UnknownFlag("conflicting --enable-faults".to_owned()),
+            },
+            "--tls-self-signed" => match &mut action {
+                CliAction::Run(flags) => flags.tls_self_signed = true,
+                _ => return CliAction::UnknownFlag("conflicting --tls-self-signed".to_owned()),
             },
             "--snapshot" => {
-                let Some(name) = iter.next() else {
-                    return CliAction::MissingFlagValue("--snapshot".to_owned());
+                let name = match next_flag_value("--snapshot", inline, &mut iter) {
+                    Ok(v) => v,
+                    Err(err) => return err,
                 };
-                if name.starts_with('-') {
-                    return CliAction::MissingFlagValue("--snapshot".to_owned());
-                }
                 match &mut action {
-                    CliAction::Run { snapshot, .. } if snapshot.is_none() => *snapshot = Some(name),
+                    CliAction::Run(flags) if flags.snapshot.is_none() => {
+                        flags.snapshot = Some(name);
+                    }
                     _ => {
                         return CliAction::UnknownFlag(
                             "duplicate or conflicting --snapshot option".to_owned(),
@@ -341,22 +379,62 @@ where
                     }
                 }
             }
-            other if other.starts_with("--snapshot=") => {
-                let Some((_, name)) = other.split_once('=') else {
-                    return CliAction::MissingFlagValue("--snapshot".to_owned());
+            "--profile" => {
+                let raw = match next_flag_value("--profile", inline, &mut iter) {
+                    Ok(v) => v,
+                    Err(err) => return err,
                 };
-                if name.is_empty() {
-                    return CliAction::MissingFlagValue("--snapshot".to_owned());
-                }
+                let Some(parsed) = RuntimeProfile::from_str_opt(&raw) else {
+                    return CliAction::UnknownFlag(format!("invalid --profile '{raw}'"));
+                };
                 match &mut action {
-                    CliAction::Run { snapshot, .. } if snapshot.is_none() => {
-                        *snapshot = Some(name.to_owned());
+                    CliAction::Run(flags) => flags.profile = Some(parsed),
+                    _ => return CliAction::UnknownFlag("conflicting --profile".to_owned()),
+                }
+            }
+            "--admin-listen" => {
+                let raw = match next_flag_value("--admin-listen", inline, &mut iter) {
+                    Ok(v) => v,
+                    Err(err) => return err,
+                };
+                match &mut action {
+                    CliAction::Run(flags) => flags.admin_listen = Some(raw),
+                    _ => return CliAction::UnknownFlag("conflicting --admin-listen".to_owned()),
+                }
+            }
+            "--physics" => {
+                let raw = match next_flag_value("--physics", inline, &mut iter) {
+                    Ok(v) => v,
+                    Err(err) => return err,
+                };
+                match &mut action {
+                    CliAction::Run(flags) => {
+                        flags.physics = Some(PhysicsProfile::from_env_str(&raw));
                     }
-                    _ => {
-                        return CliAction::UnknownFlag(
-                            "duplicate or conflicting --snapshot option".to_owned(),
-                        );
-                    }
+                    _ => return CliAction::UnknownFlag("conflicting --physics".to_owned()),
+                }
+            }
+            "--iam-mode" => {
+                let raw = match next_flag_value("--iam-mode", inline, &mut iter) {
+                    Ok(v) => v,
+                    Err(err) => return err,
+                };
+                match &mut action {
+                    CliAction::Run(flags) => flags.iam_mode = Some(IamMode::from_env_str(&raw)),
+                    _ => return CliAction::UnknownFlag("conflicting --iam-mode".to_owned()),
+                }
+            }
+            "--chaos-seed" => {
+                let raw = match next_flag_value("--chaos-seed", inline, &mut iter) {
+                    Ok(v) => v,
+                    Err(err) => return err,
+                };
+                let Ok(seed) = raw.parse::<u64>() else {
+                    return CliAction::UnknownFlag(format!("invalid --chaos-seed '{raw}'"));
+                };
+                match &mut action {
+                    CliAction::Run(flags) => flags.chaos_seed = Some(seed),
+                    _ => return CliAction::UnknownFlag("conflicting --chaos-seed".to_owned()),
                 }
             }
             other => return CliAction::UnknownFlag(other.to_string()),
@@ -380,15 +458,28 @@ fn help_text() -> String {
          -v, --version         Print version information and exit\n        \
          --health-check        Probe the gateway health endpoint, exit 0 if healthy\n        \
          --snapshot <name>     Load snapshot before serving and save it on shutdown\n        \
-         --enable-faults       Enable /_rustack/faults chaos fault injection control plane\n\
+         --profile <mode>      Admission profile: dev, benchmark, soak (default: dev)\n        \
+         --admin-listen <addr> Dedicated control-plane bind address (e.g. 127.0.0.1:4567)\n        \
+         --physics <profile>   AWS physics simulation: instant, aws_realistic, aws_stressed\n        \
+         --iam-mode <mode>     IAM evaluation mode: off, audit, enforce (default: off)\n        \
+         --enable-faults       Enable /_rustack/faults chaos fault injection control plane\n        \
+         --chaos-seed <u64>    Deterministic PRNG seed for chaos & physics simulation\n        \
+         --tls-self-signed     Enable native rustls HTTPS with an ephemeral self-signed cert\n\
          \n\
          ENVIRONMENT:\n    \
          GATEWAY_LISTEN        Bind address (default: 127.0.0.1:4566)\n    \
          SERVICES              Comma-separated list of services to enable (default: all compiled-in)\n    \
          LOG_LEVEL             Log level filter (default: info)\n    \
          RUST_LOG              Fine-grained tracing filter (overrides LOG_LEVEL)\n    \
+         RUSTACK_PROFILE       Admission profile: dev, benchmark, soak\n    \
+         RUSTACK_ADMIN_LISTEN  Dedicated control-plane listener address\n    \
+         RUSTACK_ADMIN_TOKEN   Token required by mutating /_rustack/* control endpoints\n    \
+         RUSTACK_PHYSICS       Physics simulation profile: instant, aws_realistic, aws_stressed\n    \
+         RUSTACK_IAM_MODE      IAM evaluation mode: off, audit, enforce\n    \
          RUSTACK_SNAPSHOT_DIR  Snapshot storage root (default: .rustack/snapshots)\n    \
          RUSTACK_ENABLE_FAULTS Enable /_rustack/faults chaos fault injection (true/1)\n    \
+         RUSTACK_CHAOS_SEED    Deterministic PRNG seed (u64)\n    \
+         RUSTACK_TLS_CERT/KEY  PEM certificate & private key paths for HTTPS\n    \
          ACCESS_KEY,SECRET_KEY Static credentials (also accepts AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)\n\
          \n\
          COMPILED-IN SERVICES:\n    \
@@ -682,13 +773,17 @@ fn build_credential_provider() -> Option<Arc<dyn rustack_auth::CredentialProvide
     )])))
 }
 
-/// Accept bounded connections, then return the shared shutdown deadline and drain result.
+/// Accept bounded connections (optional TLS + optional dedicated admin port),
+/// then return the shared shutdown deadline and drain result.
+#[allow(clippy::too_many_lines)]
 async fn serve(
     listener: Arc<TcpListener>,
+    admin_listener: Option<Arc<TcpListener>>,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     service: GatewayService,
+    budgets: RuntimeBudgets,
     cleanup_reserve: Duration,
 ) -> Result<(Instant, Result<()>)> {
-    let budgets = settings::budgets();
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let mut http = HttpConnBuilder::new(TokioExecutor::new());
     http.http1()
@@ -721,6 +816,21 @@ async fn serve(
             result = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Err(error)) = result { warn!(error = %error, "connection task failed"); }
             }
+            result = async {
+                match admin_listener.as_ref() {
+                    Some(al) => al.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let (stream, peer_addr) = result.context("accept admin connection")?;
+                let svc = service.clone().admin_only();
+                let conn = graceful.watch(http.serve_connection(TokioIo::new(stream), svc).into_owned());
+                tasks.spawn(async move {
+                    if let Err(error) = conn.await {
+                        warn!(%peer_addr, error = %error, "admin connection error");
+                    }
+                });
+            }
             result = listener.accept() => {
                 let (stream, peer_addr) = result.context("accept gateway connection")?;
                 let (permit, svc) = if let Ok(permit) = Arc::clone(&connections).try_acquire_owned() {
@@ -732,16 +842,35 @@ async fn serve(
                     drop(stream);
                     continue;
                 };
-                let conn = graceful.watch(http.serve_connection(TokioIo::new(stream), svc).into_owned());
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    if let Err(error) = conn.await { warn!(%peer_addr, error = %error, "connection error"); }
-                });
+                if let Some(acceptor) = tls_acceptor.clone() {
+                    let http_clone = http.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        match acceptor.accept(stream).await {
+                            Ok(tls_stream) => {
+                                if let Err(error) = http_clone
+                                    .serve_connection(TokioIo::new(tls_stream), svc)
+                                    .await
+                                {
+                                    warn!(%peer_addr, error = %error, "TLS connection error");
+                                }
+                            }
+                            Err(error) => warn!(%peer_addr, error = %error, "TLS handshake failed"),
+                        }
+                    });
+                } else {
+                    let conn = graceful.watch(http.serve_connection(TokioIo::new(stream), svc).into_owned());
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        if let Err(error) = conn.await { warn!(%peer_addr, error = %error, "connection error"); }
+                    });
+                }
             }
         }
     }
     service.state().drain();
     drop(listener);
+    drop(admin_listener);
     let deadline = Instant::now() + Duration::from_secs(budgets.shutdown_seconds);
     info!("stopped ingress; draining connections");
     let drain_deadline = deadline - cleanup_reserve;
@@ -1230,6 +1359,8 @@ fn build_services_with_runtime(
 
     // ----- EventBridge (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "events")]
+    let mut events_delivery_handle: Option<Arc<LocalTargetDelivery>> = None;
+    #[cfg(feature = "events")]
     if is_enabled("events") {
         let events_config = EventsConfig::from_env();
         info!(
@@ -1238,7 +1369,9 @@ fn build_services_with_runtime(
         );
         let delivery: Arc<dyn rustack_events_core::delivery::TargetDelivery> =
             if let Some(ref sqs) = sqs_provider_arc {
-                Arc::new(LocalTargetDelivery::new(Arc::clone(sqs)))
+                let local = Arc::new(LocalTargetDelivery::new(Arc::clone(sqs)));
+                events_delivery_handle = Some(Arc::clone(&local));
+                local
             } else {
                 Arc::new(rustack_events_core::delivery::UnavailableTargetDelivery)
             };
@@ -1340,6 +1473,21 @@ fn build_services_with_runtime(
     // ----- S3 provider (built early so Lambda code fetches and the
     // CloudFront data plane can share it; S3 registration stays last) -----
     #[cfg(feature = "s3")]
+    let s3_event_sink: Option<Arc<crate::s3_event_bridge::LocalS3EventSink>> = if is_enabled("s3") {
+        Some(Arc::new(crate::s3_event_bridge::LocalS3EventSink {
+            #[cfg(feature = "sqs")]
+            sqs: sqs_provider_arc.clone(),
+            #[cfg(feature = "sns")]
+            sns: workers.sns.clone(),
+            #[cfg(feature = "events")]
+            events: workers.events.clone(),
+            #[cfg(feature = "lambda")]
+            lambda: std::sync::OnceLock::new(),
+        }))
+    } else {
+        None
+    };
+    #[cfg(feature = "s3")]
     let s3_provider_arc: Option<Arc<RustackS3>> = if is_enabled("s3") {
         let s3_config = S3Config::from_env();
         info!(
@@ -1348,7 +1496,13 @@ fn build_services_with_runtime(
             s3_skip_signature_validation = s3_config.s3_skip_signature_validation,
             "initializing S3 service",
         );
-        Some(Arc::new(RustackS3::new(s3_config)))
+        let mut s3_provider = RustackS3::new(s3_config);
+        if let Some(ref sink) = s3_event_sink {
+            s3_provider.set_event_sink(
+                Arc::clone(sink) as Arc<dyn rustack_s3_core::notification::S3EventSink>
+            );
+        }
+        Some(Arc::new(s3_provider))
     } else {
         None
     };
@@ -1390,7 +1544,22 @@ fn build_services_with_runtime(
         #[cfg(not(unix))]
         let lambda_provider = RustackLambda::new(lambda_config.clone());
         let lambda_provider = Arc::new(lambda_provider.with_code_fetcher(code_fetcher));
+        #[cfg(feature = "events")]
+        if let Some(ref delivery) = events_delivery_handle {
+            delivery.attach_lambda(Arc::clone(&lambda_provider));
+        }
+        #[cfg(feature = "s3")]
+        if let Some(ref sink) = s3_event_sink {
+            let _ = sink.lambda.set(Arc::clone(&lambda_provider));
+        }
         providers.register_lambda(Arc::clone(&lambda_provider));
+        workers.esm_supervisor = crate::esm_supervisor::EsmSupervisorHandle::start(
+            Arc::clone(&lambda_provider),
+            #[cfg(feature = "sqs")]
+            sqs_provider_arc.clone(),
+            #[cfg(feature = "dynamodbstreams")]
+            workers.dynamodb_streams.clone(),
+        );
         workers.lambda = Some(Arc::clone(&lambda_provider));
         let lambda_handler = RustackLambdaHandler::new(Arc::clone(&lambda_provider));
         let lambda_http_config = build_lambda_http_config(&lambda_config);
@@ -1487,6 +1656,30 @@ fn lambda_data_directory() -> std::path::PathBuf {
     )
 }
 
+async fn resolve_tls_acceptor(cli_self_signed: bool) -> Result<Option<tokio_rustls::TlsAcceptor>> {
+    let cert_path = settings::var("RUSTACK_TLS_CERT")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let key_path = settings::var("RUSTACK_TLS_KEY")
+        .ok()
+        .filter(|v| !v.is_empty());
+    if let (Some(cert), Some(key)) = (cert_path.as_deref(), key_path.as_deref()) {
+        return Ok(Some(
+            tls::acceptor_from_pem_files(std::path::Path::new(cert), std::path::Path::new(key))
+                .await?,
+        ));
+    }
+    if cert_path.is_some() ^ key_path.is_some() {
+        anyhow::bail!("both RUSTACK_TLS_CERT and RUSTACK_TLS_KEY must be set together");
+    }
+    let env_self_signed = settings::var("RUSTACK_TLS_SELF_SIGNED")
+        .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "TRUE" | "YES"));
+    if cli_self_signed || env_self_signed {
+        return Ok(Some(tls::self_signed_acceptor()?));
+    }
+    Ok(None)
+}
+
 fn shutdown_cleanup_reserve(shutdown: Duration, docker_cleanup: Option<Duration>) -> Duration {
     let floor = (shutdown / 10).min(Duration::from_secs(1));
     docker_cleanup.map_or(floor, |cleanup| cleanup.min(shutdown / 2).max(floor))
@@ -1510,7 +1703,7 @@ fn main() -> Result<()> {
 async fn run() -> Result<()> {
     // Parse CLI flags once and dispatch. Help / version are handled before
     // any tracing or config work so they're cheap and side-effect free.
-    let (snapshot_name, cli_enable_faults) = match classify_args(std::env::args()) {
+    let run_flags = match classify_args(std::env::args()) {
         CliAction::Help => {
             print!("{}", help_text());
             return Ok(());
@@ -1545,20 +1738,82 @@ async fn run() -> Result<()> {
             }
             return Ok(());
         }
-        CliAction::Run {
-            snapshot,
-            enable_faults,
-        } => (snapshot, enable_faults),
+        CliAction::Run(flags) => flags,
     };
 
     let config = settings::initialize().await?;
     let listen_addr = gateway_listen_addr();
     let log = log_level();
     init_tracing(&log)?;
+
     let env_enable_faults = settings::var("RUSTACK_ENABLE_FAULTS")
         .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "TRUE" | "YES"));
-    let faults = Arc::new(FaultRegistry::new(cli_enable_faults || env_enable_faults));
-    let snapshot_config = snapshot_name.map(SnapshotConfig::from_name).transpose()?;
+    let chaos_seed = run_flags.chaos_seed.or_else(|| {
+        settings::var("RUSTACK_CHAOS_SEED")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+    });
+    let faults = Arc::new(match chaos_seed {
+        Some(seed) => FaultRegistry::with_seed(run_flags.enable_faults || env_enable_faults, seed),
+        None => FaultRegistry::new(run_flags.enable_faults || env_enable_faults),
+    });
+
+    let profile = run_flags
+        .profile
+        .or_else(|| {
+            settings::var("RUSTACK_PROFILE")
+                .ok()
+                .and_then(|v| RuntimeProfile::from_str_opt(&v))
+        })
+        .unwrap_or_default();
+    let budgets = profile.apply_to(settings::budgets());
+
+    let physics_profile = run_flags
+        .physics
+        .or_else(|| {
+            settings::var("RUSTACK_PHYSICS")
+                .ok()
+                .map(|v| PhysicsProfile::from_env_str(&v))
+        })
+        .unwrap_or_default();
+    let physics = Arc::new(PhysicsEngine::new(
+        PhysicsConfig::for_profile(physics_profile),
+        chaos_seed.unwrap_or(0x51A7_C0DE_1234_5678),
+    ));
+
+    let iam_mode = run_flags
+        .iam_mode
+        .or_else(|| {
+            settings::var("RUSTACK_IAM_MODE")
+                .ok()
+                .map(|v| IamMode::from_env_str(&v))
+        })
+        .unwrap_or_default();
+    let iam = Arc::new(IamEvaluator::new(iam_mode));
+
+    let recorder_enabled = settings::var("RUSTACK_RECORDER_ENABLED")
+        .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "TRUE" | "YES"));
+    let recorder_capacity = settings::var("RUSTACK_RECORDER_CAPACITY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_RECORDER_CAPACITY);
+    let recorder = Arc::new(RequestRecorder::new(recorder_enabled, recorder_capacity));
+    let metrics = Arc::new(GatewayMetrics::new());
+    let finops = Arc::new(FinOpsTracker::default());
+
+    let tls_acceptor = resolve_tls_acceptor(run_flags.tls_self_signed).await?;
+    let admin_listen_addr = run_flags
+        .admin_listen
+        .or_else(|| settings::var("RUSTACK_ADMIN_LISTEN").ok());
+    let admin_token = settings::var("RUSTACK_ADMIN_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| Arc::new(SecretString::from(v)));
+
+    let snapshot_config = run_flags
+        .snapshot
+        .map(SnapshotConfig::from_name)
+        .transpose()?;
 
     let enabled = parse_enabled_services();
 
@@ -1750,6 +2005,17 @@ async fn run() -> Result<()> {
         }
     };
 
+    let admin_listener = if let Some(ref admin_addr_str) = admin_listen_addr {
+        let admin_addr: SocketAddr = admin_addr_str
+            .parse()
+            .with_context(|| format!("invalid admin bind address: {admin_addr_str}"))?;
+        Some(Arc::new(
+            bind_before_deadline(admin_addr, startup_deadline).await?,
+        ))
+    } else {
+        None
+    };
+
     let Runtime {
         services,
         providers,
@@ -1758,9 +2024,23 @@ async fn run() -> Result<()> {
         mut workflows,
     } = runtime;
     let workers = Arc::new(workers);
+    let non_loopback = !addr.ip().is_loopback();
+    let control = Arc::new(ControlPlane {
+        faults: Arc::clone(&faults),
+        metrics,
+        recorder,
+        physics,
+        finops,
+        iam,
+        workers: Arc::clone(&workers),
+        security: AdminSecurity {
+            token: admin_token,
+            fail_closed_non_loopback: non_loopback && admin_listener.is_none(),
+        },
+    });
     let gateway = GatewayService::new(services)
-        .with_workers(Arc::clone(&workers))
-        .with_faults(Arc::clone(&faults));
+        .with_budgets(budgets.clone())
+        .with_control_plane(control);
     #[cfg(feature = "lambda")]
     let gateway = match gateway_instance {
         Some(instance) => gateway.with_runtime_identity(instance),
@@ -1770,6 +2050,9 @@ async fn run() -> Result<()> {
 
     info!(
         %addr,
+        profile = profile.as_str(),
+        tls = tls_acceptor.is_some(),
+        admin_listen = ?admin_listen_addr,
         services = ?service_names,
         version = VERSION,
         "starting Rustack Server",
@@ -1783,10 +2066,19 @@ async fn run() -> Result<()> {
     #[cfg(not(all(feature = "lambda", unix)))]
     let docker_cleanup = None;
     let cleanup_reserve = shutdown_cleanup_reserve(
-        Duration::from_secs(settings::budgets().shutdown_seconds),
+        Duration::from_secs(budgets.shutdown_seconds),
         docker_cleanup,
     );
-    let (deadline, serve_result) = match serve(listener, gateway, cleanup_reserve).await {
+    let (deadline, serve_result) = match serve(
+        listener,
+        admin_listener,
+        tls_acceptor,
+        gateway,
+        budgets,
+        cleanup_reserve,
+    )
+    .await
+    {
         Ok(outcome) => outcome,
         Err(error) => (
             Instant::now() + Duration::from_secs(settings::budgets().shutdown_seconds),
@@ -2282,10 +2574,7 @@ mod tests {
     fn test_should_classify_no_args_as_run() {
         assert_eq!(
             classify_args(["rustack"]),
-            CliAction::Run {
-                snapshot: None,
-                enable_faults: false,
-            }
+            CliAction::Run(RunFlags::default())
         );
     }
 
@@ -2293,17 +2582,35 @@ mod tests {
     fn test_should_classify_enable_faults_flag() {
         assert_eq!(
             classify_args(["rustack", "--enable-faults"]),
-            CliAction::Run {
-                snapshot: None,
+            CliAction::Run(RunFlags {
                 enable_faults: true,
-            }
+                ..RunFlags::default()
+            })
         );
         assert_eq!(
-            classify_args(["rustack", "--snapshot=dev", "--enable-faults"]),
-            CliAction::Run {
+            classify_args([
+                "rustack",
+                "--snapshot=dev",
+                "--enable-faults",
+                "--profile",
+                "benchmark",
+                "--physics",
+                "aws_realistic",
+                "--iam-mode=audit",
+                "--chaos-seed",
+                "12345",
+                "--tls-self-signed",
+            ]),
+            CliAction::Run(RunFlags {
                 snapshot: Some("dev".to_owned()),
                 enable_faults: true,
-            }
+                profile: Some(RuntimeProfile::Benchmark),
+                admin_listen: None,
+                physics: Some(PhysicsProfile::AwsRealistic),
+                iam_mode: Some(IamMode::Audit),
+                chaos_seed: Some(12345),
+                tls_self_signed: true,
+            })
         );
     }
 
@@ -2356,10 +2663,10 @@ mod tests {
     fn test_should_classify_snapshot_flag() {
         assert_eq!(
             classify_args(["rustack", "--snapshot", "dev"]),
-            CliAction::Run {
+            CliAction::Run(RunFlags {
                 snapshot: Some("dev".to_owned()),
-                enable_faults: false,
-            }
+                ..RunFlags::default()
+            })
         );
     }
 
@@ -2367,10 +2674,10 @@ mod tests {
     fn test_should_classify_snapshot_equals_flag() {
         assert_eq!(
             classify_args(["rustack", "--snapshot=dev"]),
-            CliAction::Run {
+            CliAction::Run(RunFlags {
                 snapshot: Some("dev".to_owned()),
-                enable_faults: false,
-            }
+                ..RunFlags::default()
+            })
         );
     }
 

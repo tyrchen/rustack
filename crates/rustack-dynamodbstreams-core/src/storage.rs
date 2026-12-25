@@ -408,6 +408,40 @@ impl StreamStore {
         self.streams.get(stream_arn)
     }
 
+    /// Return the next sequence number (exclusive upper bound) for shard 0 of `stream_arn`.
+    #[must_use]
+    pub fn latest_sequence(&self, stream_arn: &str) -> Option<u64> {
+        let stream = self.streams.get(stream_arn)?;
+        let shard = stream.shard.read();
+        Some(shard.base_sequence_number + shard.records.len() as u64)
+    }
+
+    /// Read up to `limit` records from shard 0 starting at `from_seq` (inclusive),
+    /// returning the records and the next sequence cursor to resume from.
+    #[must_use]
+    pub fn read_records_from(
+        &self,
+        stream_arn: &str,
+        from_seq: u64,
+        limit: usize,
+    ) -> Option<(Vec<StreamChangeRecord>, u64)> {
+        let stream = self.streams.get(stream_arn)?;
+        let shard = stream.shard.read();
+        let effective_seq = from_seq.max(shard.base_sequence_number);
+        let offset =
+            usize::try_from(effective_seq - shard.base_sequence_number).unwrap_or(usize::MAX);
+        if offset >= shard.records.len() {
+            return Some((
+                Vec::new(),
+                shard.base_sequence_number + shard.records.len() as u64,
+            ));
+        }
+        let end = (offset + limit.max(1)).min(shard.records.len());
+        let records = shard.records.range(offset..end).cloned().collect();
+        let next_seq = shard.base_sequence_number + end as u64;
+        Some((records, next_seq))
+    }
+
     /// List all streams, optionally filtered by table name.
     #[must_use]
     pub fn list_streams(&self, table_name: Option<&str>) -> Vec<StreamSummary> {
@@ -587,7 +621,7 @@ fn create_record(stream: &TableStream, event: &ChangeEvent, region: &str) -> Str
     };
 
     #[allow(clippy::cast_precision_loss)]
-    let approx_time = chrono::Utc::now().timestamp() as f64;
+    let approx_time = rustack_core::clock::global().now_secs() as f64;
 
     StreamChangeRecord {
         event_id: uuid::Uuid::new_v4().to_string(),
@@ -618,7 +652,8 @@ fn stream_arn(region: &str, account_id: &str, table_name: &str, stream_label: &s
 
 /// Generate a stream label from the current timestamp.
 fn generate_stream_label() -> String {
-    chrono::Utc::now()
+    rustack_core::clock::global()
+        .now_utc()
         .format("%Y-%m-%dT%H:%M:%S%.3f")
         .to_string()
 }

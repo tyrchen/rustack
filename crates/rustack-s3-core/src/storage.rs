@@ -798,6 +798,12 @@ impl InMemoryStorage {
         }
     }
 
+    /// Return live bytes charged against the global in-memory S3 staging budget.
+    #[must_use]
+    pub fn memory_used_bytes(&self) -> u64 {
+        S3MemoryBudget::global().used.load(Ordering::Relaxed)
+    }
+
     /// Return the default maximum in-memory object size (512 KiB).
     #[must_use]
     pub fn default_max_memory_size() -> usize {
