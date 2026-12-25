@@ -35,7 +35,6 @@ pub fn gateway_body_from_string(s: impl Into<String>) -> GatewayBody {
 }
 
 /// Preserve arbitrary data-plane bytes without lossy UTF-8 conversion.
-#[cfg(any(feature = "apigatewayv2", feature = "lambda"))]
 pub fn gateway_body_from_bytes(bytes: Bytes) -> GatewayBody {
     Full::new(bytes)
         .map_err(|never: Infallible| match never {})

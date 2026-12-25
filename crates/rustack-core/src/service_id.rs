@@ -76,6 +76,9 @@ pub enum ServiceId {
     Fis,
     /// Amazon `EventBridge` Scheduler (`scheduler`).
     Scheduler,
+    /// Amazon Bedrock Runtime (`bedrock-runtime`).
+    #[serde(rename = "bedrock-runtime")]
+    BedrockRuntime,
 }
 
 /// Wire protocol family spoken by an AWS service.
@@ -144,7 +147,7 @@ pub struct ServiceDescriptor {
 }
 
 impl ServiceId {
-    /// Exhaustive list of all 24 Rustack services in canonical registration order.
+    /// Exhaustive list of all 25 Rustack services in canonical registration order.
     pub const ALL: &'static [Self] = &[
         Self::S3,
         Self::DynamoDb,
@@ -170,6 +173,7 @@ impl ServiceId {
         Self::CognitoIdp,
         Self::Fis,
         Self::Scheduler,
+        Self::BedrockRuntime,
     ];
 
     /// Return the static [`ServiceDescriptor`] for this service.
@@ -612,6 +616,24 @@ impl ServiceId {
                     health_checked: true,
                 },
             },
+            Self::BedrockRuntime => ServiceDescriptor {
+                id: self,
+                wire_name: "bedrock-runtime",
+                sigv4_name: "bedrock",
+                protocol: WireProtocol::RestJson,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
         }
     }
 
@@ -663,6 +685,7 @@ impl FromStr for ServiceId {
             "cognito-idp" | "cognito" => Ok(Self::CognitoIdp),
             "fis" => Ok(Self::Fis),
             "scheduler" | "eventbridge-scheduler" => Ok(Self::Scheduler),
+            "bedrock-runtime" | "bedrock" => Ok(Self::BedrockRuntime),
             other => Err(RustackError::InvalidServiceId(other.to_owned())),
         }
     }
@@ -698,7 +721,7 @@ mod tests {
             assert!(desc.lifecycle.chaos_aware);
             assert!(desc.lifecycle.iam_enforced);
         }
-        assert_eq!(ServiceId::ALL.len(), 24);
+        assert_eq!(ServiceId::ALL.len(), 25);
     }
 
     #[test]

@@ -56,8 +56,9 @@ use crate::{
     expression::{
         AttributePath, EvalContext, PathElement, UpdateExpr, collect_names_from_expr,
         collect_names_from_projection, collect_names_from_update, collect_paths_from_expr,
-        collect_values_from_expr, collect_values_from_update, parse_condition, parse_projection,
-        parse_update,
+        collect_values_from_expr, collect_values_from_update,
+        parse_condition_cached as parse_condition, parse_projection_cached as parse_projection,
+        parse_update_cached as parse_update,
     },
     index::{SecondaryIndex, SecondaryIndexKind, TableIndexSet},
     state::{DynamoDBServiceState, DynamoDBStats, DynamoDBTable, DynamoDBTableStats},
@@ -2032,7 +2033,7 @@ impl RustackDynamoDB {
             old_for_return.as_ref(),
             &item,
             &table.key_schema,
-            parsed_update.as_ref(),
+            parsed_update.as_deref(),
             &input.expression_attribute_names,
         );
 

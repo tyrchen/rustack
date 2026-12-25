@@ -31,6 +31,7 @@
 //! | `RUST_LOG` | *(unset)* | Fine-grained tracing filter (overrides `LOG_LEVEL`) |
 //! | `RUSTACK_SNAPSHOT_DIR` | `.rustack/snapshots` | Snapshot storage root |
 
+mod bedrock;
 mod cli_tools;
 mod cognito;
 mod control_plane;
@@ -1019,7 +1020,10 @@ const fn is_service_compiled_in(id: rustack_core::ServiceId) -> bool {
         ServiceId::Sts => cfg!(feature = "sts"),
         ServiceId::CloudFront => cfg!(feature = "cloudfront"),
         ServiceId::CloudFrontDataPlane => cfg!(feature = "cloudfront-dataplane"),
-        ServiceId::CognitoIdp | ServiceId::Fis | ServiceId::Scheduler => true,
+        ServiceId::CognitoIdp
+        | ServiceId::Fis
+        | ServiceId::Scheduler
+        | ServiceId::BedrockRuntime => true,
     }
 }
 
@@ -1632,6 +1636,20 @@ fn build_services_with_runtime(
         workers.scheduler = Some(Arc::clone(&scheduler_provider));
         services.push(Box::new(scheduler::SchedulerServiceRouter::new(
             scheduler_provider,
+        )));
+    }
+
+    // ----- Amazon Bedrock Runtime (deterministic GenAI mock + chaos runtime) -----
+    if is_enabled("bedrock-runtime") {
+        let bedrock_provider = Arc::new(bedrock::RustackBedrock::new());
+        workers.register_resettable(
+            rustack_core::ServiceId::BedrockRuntime,
+            Arc::clone(&bedrock_provider),
+            bedrock::RustackBedrock::reset,
+        );
+        workers.bedrock = Some(Arc::clone(&bedrock_provider));
+        services.push(Box::new(bedrock::BedrockServiceRouter::new(
+            bedrock_provider,
         )));
     }
 

@@ -98,6 +98,7 @@ pub(crate) struct RuntimeWorkers {
     #[cfg(feature = "sts")]
     pub(crate) sts: Option<Arc<rustack_sts_core::provider::RustackSts>>,
     pub(crate) scheduler: Option<Arc<crate::scheduler::RustackScheduler>>,
+    pub(crate) bedrock: Option<Arc<crate::bedrock::RustackBedrock>>,
     pub(crate) hot_snapshots: tokio::sync::Mutex<BTreeMap<String, HotSnapshotEntry>>,
 }
 

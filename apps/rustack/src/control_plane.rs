@@ -193,6 +193,7 @@ impl ControlPlane {
             || path.starts_with("/_rustack/faults/")
             || path == "/_rustack/chaos/scorecard"
             || path == "/_rustack/chaos/scorecard/reset"
+            || path == "/_rustack/bedrock/rules"
             || path == "/_rustack/snapshots/hot"
             || path.starts_with("/_rustack/snapshots/hot/")
             || path == "/_rustack/admin/stats"
@@ -256,6 +257,9 @@ impl ControlPlane {
         if path == "/_rustack/chaos/scorecard" || path == "/_rustack/chaos/scorecard/reset" {
             return self.handle_chaos_scorecard(&req, &path);
         }
+        if path == "/_rustack/bedrock/rules" {
+            return self.handle_bedrock_rules(req).await;
+        }
         if path == "/_rustack/lifecycle" {
             if let Err(resp) = self.security.authorize_read(&req) {
                 return *resp;
@@ -293,6 +297,43 @@ impl ControlPlane {
             StatusCode::NOT_FOUND,
             &serde_json::json!({"error": "unknown control-plane path"}),
         )
+    }
+
+    async fn handle_bedrock_rules(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let Some(ref bedrock) = self.workers.bedrock else {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({ "error": "bedrock-runtime service is not enabled" }),
+            );
+        };
+        let method = req.method().clone();
+        if matches!(method, Method::GET | Method::HEAD) {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            return json_response(StatusCode::OK, &bedrock.snapshot());
+        }
+        if let Err(resp) = self.security.authorize(&req) {
+            return *resp;
+        }
+        match method {
+            Method::POST => {
+                let spec: crate::bedrock::BedrockRuleSpec = match read_json(req).await {
+                    Ok(v) => v,
+                    Err(resp) => return *resp,
+                };
+                let rec = bedrock.add_rule(spec);
+                json_response(StatusCode::CREATED, &rec)
+            }
+            Method::DELETE => {
+                bedrock.reset();
+                json_response(StatusCode::OK, &serde_json::json!({ "status": "cleared" }))
+            }
+            _ => method_not_allowed(
+                "GET, HEAD, POST, DELETE",
+                "bedrock rules require GET, POST, or DELETE",
+            ),
+        }
     }
 
     fn handle_chaos_scorecard(

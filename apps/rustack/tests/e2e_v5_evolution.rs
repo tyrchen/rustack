@@ -21,4 +21,5 @@ mod e2e_v5_evolution {
     mod suite_01_chaos_v2_semantic;
     mod suite_02_v5_p1_security_parity;
     mod suite_03_v5_p2_fis_scheduler_fnurl;
+    mod suite_04_v5_p3_perf_cache_bedrock;
 }

@@ -72,6 +72,7 @@ test-e2e:
 		--test e2e_compute_network_obs \
 		--test e2e_security_identity_crypto \
 		--test e2e_control_chaos_production \
+		--test e2e_v5_evolution \
 		-- --test-threads=8
 
 check-lifecycle:
