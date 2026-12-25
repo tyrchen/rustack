@@ -56,6 +56,7 @@ const KEYS: &[&str] = &[
     "S3_VIRTUAL_HOSTING",
     "S3_DOMAIN",
     "S3_MAX_MEMORY_OBJECT_SIZE",
+    "S3_MEMORY_BUDGET_BYTES",
     "LAMBDA_DOCKER_ENABLED",
     "LAMBDA_DOCKER_SOCKET",
     "LAMBDA_DOCKER_RELAY_IMAGE",
@@ -87,6 +88,9 @@ const KEYS: &[&str] = &[
     "RUSTACK_WORKSPACE_ROOT",
     "RUSTACK_SNAPSHOT_DIR",
     "RUSTACK_SNAPSHOT_PERF_FILE",
+    "RUSTACK_ENABLE_FAULTS",
+    "RUSTACK_TTL_MODE",
+    "RUSTACK_TTL_REAP_INTERVAL_MS",
     "EVENTS_HOST",
     "EVENTS_PORT",
     "LOGS_HOST",
@@ -104,6 +108,7 @@ const KEYS: &[&str] = &[
     "CLOUDWATCH_MAX_RETENTION_SECONDS",
     "CLOUDWATCH_MAX_POINTS_PER_SERIES",
     "DYNAMODB_MAX_TRANSACTION_TOKENS",
+    "DYNAMODB_DISABLE_STREAMS",
     "DYNAMODBSTREAMS_MAX_RECORDS_PER_SHARD",
     "DYNAMODBSTREAMS_MAX_RECORD_AGE_SECONDS",
     "SES_REQUIRE_VERIFIED_IDENTITY",
@@ -908,6 +913,8 @@ fn validate_value(key: &str, value: &mut String) -> Result<(), SettingsError> {
                 | "CLOUDFRONT_FAIL_ON_FUNCTION"
                 | "CLOUDFRONT_FORWARD_USER_METADATA"
                 | "SES_REQUIRE_VERIFIED_IDENTITY"
+                | "RUSTACK_ENABLE_FAULTS"
+                | "DYNAMODB_DISABLE_STREAMS"
         );
     if boolean {
         *value = match value.to_ascii_lowercase().as_str() {
@@ -915,6 +922,15 @@ fn validate_value(key: &str, value: &mut String) -> Result<(), SettingsError> {
             "false" | "no" | "off" | "0" => "false".to_owned(),
             _ => return Err(invalid(key, "expected boolean")),
         };
+    } else if key == "RUSTACK_TTL_MODE" {
+        let lower = value.to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "aws_delayed" | "aws-delayed" | "delayed" | "eager"
+        ) {
+            return Err(invalid(key, "expected aws_delayed or eager"));
+        }
+        *value = lower;
     } else if key == "LAMBDA_EXECUTOR" {
         if !matches!(
             value.as_str(),
@@ -953,21 +969,9 @@ fn validate_value(key: &str, value: &mut String) -> Result<(), SettingsError> {
         || key.ends_with("_SECONDS")
         || key.contains("_MAX_")
         || key.ends_with("_LIMIT_BYTES")
+        || key.ends_with("_BUDGET_BYTES")
     {
-        let number = value
-            .parse::<u64>()
-            .map_err(|_| invalid(key, "expected bounded nonnegative integer"))?;
-        let zero_allowed = key.contains("PROPAGATION") || key == "S3_MAX_MEMORY_OBJECT_SIZE";
-        let max = if key.ends_with("_MS") {
-            86_400_000
-        } else if key.ends_with("_SECS") || key.ends_with("_SECONDS") {
-            31_536_000
-        } else {
-            5 * 1024 * 1024 * 1024
-        };
-        if (!zero_allowed && number == 0) || number > max {
-            return Err(invalid(key, "outside supported range"));
-        }
+        validate_bounded_integer(key, value)?;
     } else if key.ends_with("_HOST") || key.ends_with("_DOMAIN") || key.ends_with("_DOMAIN_SUFFIX")
     {
         if value.len() > 253
@@ -977,6 +981,27 @@ fn validate_value(key: &str, value: &mut String) -> Result<(), SettingsError> {
         {
             return Err(invalid(key, "invalid hostname or address"));
         }
+    }
+    Ok(())
+}
+
+fn validate_bounded_integer(key: &str, value: &str) -> Result<(), SettingsError> {
+    let number = value
+        .parse::<u64>()
+        .map_err(|_| invalid(key, "expected bounded nonnegative integer"))?;
+    let zero_allowed = key.contains("PROPAGATION")
+        || key == "S3_MAX_MEMORY_OBJECT_SIZE"
+        || key == "S3_MEMORY_BUDGET_BYTES"
+        || key == "RUSTACK_TTL_REAP_INTERVAL_MS";
+    let max = if key.ends_with("_MS") {
+        86_400_000
+    } else if key.ends_with("_SECS") || key.ends_with("_SECONDS") {
+        31_536_000
+    } else {
+        5 * 1024 * 1024 * 1024
+    };
+    if (!zero_allowed && number == 0) || number > max {
+        return Err(invalid(key, "outside supported range"));
     }
     Ok(())
 }
@@ -1357,6 +1382,53 @@ mod docker_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_should_accept_new_dynamodb_s3_and_fault_env_settings() {
+        let env_map = BTreeMap::from([
+            ("RUSTACK_ENABLE_FAULTS".to_owned(), "true".to_owned()),
+            ("DYNAMODB_DISABLE_STREAMS".to_owned(), "false".to_owned()),
+            ("RUSTACK_TTL_MODE".to_owned(), "eager".to_owned()),
+            ("RUSTACK_TTL_REAP_INTERVAL_MS".to_owned(), "0".to_owned()),
+            ("S3_MEMORY_BUDGET_BYTES".to_owned(), "134217728".to_owned()),
+        ]);
+        let parsed = ValidatedSettings::parse("", &env_map).unwrap();
+        assert_eq!(
+            parsed
+                .values
+                .get("RUSTACK_ENABLE_FAULTS")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            parsed
+                .values
+                .get("DYNAMODB_DISABLE_STREAMS")
+                .map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            parsed.values.get("RUSTACK_TTL_MODE").map(String::as_str),
+            Some("eager")
+        );
+        assert_eq!(
+            parsed
+                .values
+                .get("RUSTACK_TTL_REAP_INTERVAL_MS")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            parsed
+                .values
+                .get("S3_MEMORY_BUDGET_BYTES")
+                .map(String::as_str),
+            Some("134217728")
+        );
+
+        let bad_ttl = BTreeMap::from([("RUSTACK_TTL_MODE".to_owned(), "invalid".to_owned())]);
+        assert!(ValidatedSettings::parse("", &bad_ttl).is_err());
     }
 }
 
