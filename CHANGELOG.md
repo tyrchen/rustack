@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.16.0](https://github.com/tyrchen/rustack/compare/v0.15.2...v0.16.0) - 2026-12-25
+
+### Features
+
+- **Rustack V5 Architecture Evolution — Semantic Chaos 2.0, New AWS Services & Peak Throughput (#125)**:
+  - **Semantic Chaos 2.0 & Resilience Scorecard**: Added `FaultPhase::PostExecution` (commits real DynamoDB/S3/SQS writes before injecting 500/TCP RST/Blackhole/Truncate/Corrupt/Delay to test client idempotency under ambiguous outcomes), `FaultAction::StaleRead` (serves real `PreviousRevision` historical items or phantom misses on `ConsistentRead=false` until `SimClock` converges), `FaultAction::ClockSkew` (`RequestTimeTooSkewed`), `FaultAction::SqsReorder` (deterministic standard-queue reordering while preserving FIFO ordering), and live `GET /_rustack/chaos/scorecard` / `POST /_rustack/chaos/scorecard/reset`.
+  - **Deep Security & Protocol Parity**: RFC 5480 X.509 SPKI DER output for KMS `GenerateDataKeyPair` (P-256/P-384/P-521); IAM `NotAction`, `NotResource`, `Null`, `StringEqualsIgnoreCase`, `Numeric*`, and IPv4 CIDR `IpAddress`/`NotIpAddress` operators plus live SQS Queue policy ARN evaluation under `--iam-mode enforce`; STS `AssumeRoleWithWebIdentity` compact JWT, `SimClock` `exp`, and live Cognito RS256 cryptographic signature verification; Cognito User Pool Groups CRUD + `cognito:groups` JWT claim + `AdminDisableUser`/`AdminEnableUser`/`AdminUpdateUserAttributes`/`UpdateUserPool`/`ChangePassword`; DynamoDB PartiQL `IS MISSING`, `IS NOT MISSING`, and `CONTAINS(...)`.
+  - **AWS Fault Injection Service (`ServiceId::Fis`, `fis`)**: Full REST-JSON `/experimentTemplates` and `/experiments` lifecycle translating standard AWS FIS actions directly into live `FaultRegistry` rules with automatic rule cleanup on `StopExperiment` and `/_rustack/admin/reset`.
+  - **Amazon EventBridge Scheduler (`ServiceId::Scheduler`, `scheduler`)**: Full REST-JSON `/schedules` and `/schedule-groups` lifecycle driven deterministically by `SimClock` (`at(...)`, `rate(...)`, `cron(...)`, `ActionAfterCompletion=DELETE`), delivering synchronously to local SQS, SNS, and EventBridge targets on `/_rustack/clock/advance`.
+  - **Lambda Function URL Data Plane**: Live HTTP execution at `/lambda-url/{function}[/{alias}]/...` with AWS Function URL Payload v2.0, CORS preflight/response headers, `AuthType=AWS_IAM` SigV4 enforcement, structured `{ statusCode, headers, cookies, body, isBase64Encoded }` responses, and `RUSTACK_DEV_ENDPOINT` hot-reload support.
+  - **Amazon Bedrock Runtime (`ServiceId::BedrockRuntime`, `bedrock-runtime`)**: Deterministic `/model/{modelId}/invoke`, `/converse`, and `/converse-stream` (valid `application/vnd.amazon.eventstream` binary framing with IEEE CRC32 checksums) plus programmable mock/chaos rules at `/_rustack/bedrock/rules` (fixed text, TTFT delay, `429 ThrottlingException`, mid-stream truncation).
+  - **DynamoDB Expression AST Lock-Free Cache**: Bounded 4,096-entry `DashMap` AST compilation cache (`parse_condition_cached`, `parse_update_cached`, `parse_projection_cached`) eliminating redundant lexing/parsing across all 18 hot-path provider call sites.
+  - **25-Service Full Lifecycle Closure & 1,575 E2E Tests**: All 25 canonical `ServiceId`s verified healthy and 100% lifecycle-closed (`closed: true`, `closureGaps: []`) across 1,575 black-box runtime E2E tests.
+
 ## [0.15.2](https://github.com/tyrchen/rustack/compare/v0.15.1...v0.15.2) - 2026-12-25
 
 ### Features
