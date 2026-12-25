@@ -1271,6 +1271,7 @@ fn is_compiled_in(name: &str) -> bool {
         || (name == "iam" && cfg!(feature = "iam"))
         || (name == "sts" && cfg!(feature = "sts"))
         || (name == "cloudfront" && cfg!(feature = "cloudfront"))
+        || name == "cognito-idp"
 }
 
 /// Parse the `SERVICES` environment variable into a list of service names.
@@ -1343,6 +1344,7 @@ fn parse_services_value(raw: &str) -> Vec<String> {
         if cfg!(feature = "sts") {
             all.push("sts".to_string());
         }
+        all.push("cognito-idp".to_string());
         if cfg!(feature = "cloudfront") {
             all.push("cloudfront".to_string());
         }
