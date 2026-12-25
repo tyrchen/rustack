@@ -1,5 +1,7 @@
 //! SSM provider implementing Phase 0, Phase 1, and Phase 2 operations.
 
+use std::sync::Arc;
+
 use rustack_ssm_model::{
     error::{SsmError, SsmErrorCode},
     input::{
@@ -45,11 +47,21 @@ const MAX_DESCRIBE_MAX_RESULTS: i32 = 50;
 /// The only valid resource type for tag operations.
 const RESOURCE_TYPE_PARAMETER: &str = "Parameter";
 
+/// Application-owned KMS crypto port used to encrypt/decrypt SSM `SecureString`
+/// parameters without creating a core-to-core dependency on `rustack-kms-core`.
+pub trait SsmKmsCrypto: Send + Sync + std::fmt::Debug + 'static {
+    /// Encrypt plaintext with an optional KMS key ID, returning a base64 ciphertext.
+    fn encrypt(&self, key_id: Option<&str>, plaintext: &[u8]) -> Result<String, String>;
+    /// Decrypt a base64 KMS ciphertext back to UTF-8 plaintext.
+    fn decrypt(&self, ciphertext_b64: &str) -> Result<String, String>;
+}
+
 /// The SSM Parameter Store provider.
 #[derive(Debug)]
 pub struct RustackSsm {
     config: SsmConfig,
     store: ParameterStore,
+    kms_crypto: Option<Arc<dyn SsmKmsCrypto>>,
 }
 
 impl RustackSsm {
@@ -59,7 +71,39 @@ impl RustackSsm {
         Self {
             config,
             store: ParameterStore::new(),
+            kms_crypto: None,
         }
+    }
+
+    /// Attach a KMS crypto port so `SecureString` parameters are encrypted at rest
+    /// and decrypted only when `WithDecryption=true`.
+    #[must_use]
+    pub fn with_kms_crypto(mut self, crypto: Arc<dyn SsmKmsCrypto>) -> Self {
+        self.kms_crypto = Some(crypto);
+        self
+    }
+
+    fn maybe_decrypt_param(
+        &self,
+        param: &mut rustack_ssm_model::types::Parameter,
+        with_decryption: bool,
+    ) -> Result<(), SsmError> {
+        if !with_decryption
+            || param.parameter_type.as_deref() != Some("SecureString")
+            || self.kms_crypto.is_none()
+        {
+            return Ok(());
+        }
+        if let (Some(crypto), Some(val)) = (self.kms_crypto.as_ref(), param.value.as_deref()) {
+            let plain = crypto.decrypt(val).map_err(|reason| {
+                SsmError::with_message(
+                    SsmErrorCode::InternalServerError,
+                    format!("KMS decryption failed: {reason}"),
+                )
+            })?;
+            param.value = Some(plain);
+        }
+        Ok(())
     }
 
     /// Export SSM Parameter Store state for runtime snapshots.
@@ -128,9 +172,21 @@ impl RustackSsm {
             vec![]
         };
 
+        let stored_value = if param_type == rustack_ssm_model::types::ParameterType::SecureString
+            && let Some(ref crypto) = self.kms_crypto
+        {
+            crypto
+                .encrypt(input.key_id.as_deref(), input.value.as_bytes())
+                .map_err(|reason| {
+                    SsmError::validation(format!("KMS encryption failed: {reason}"))
+                })?
+        } else {
+            input.value
+        };
+
         let (version, effective_tier) = self.store.put_parameter(
             &input.name,
-            input.value,
+            stored_value,
             param_type,
             input.description,
             input.key_id,
@@ -156,12 +212,13 @@ impl RustackSsm {
     ) -> Result<GetParameterOutput, SsmError> {
         let parsed = parse_name_with_selector(&input.name)?;
 
-        let param = self.store.get_parameter(
+        let mut param = self.store.get_parameter(
             &parsed.name,
             parsed.selector.as_ref(),
             &self.config.default_region,
             &self.config.default_account_id,
         )?;
+        self.maybe_decrypt_param(&mut param, input.with_decryption.unwrap_or(false))?;
 
         Ok(GetParameterOutput {
             parameter: Some(param),
@@ -179,11 +236,15 @@ impl RustackSsm {
             )));
         }
 
-        let (parameters, invalid_parameters) = self.store.get_parameters(
+        let (mut parameters, invalid_parameters) = self.store.get_parameters(
             &input.names,
             &self.config.default_region,
             &self.config.default_account_id,
         );
+        let decrypt = input.with_decryption.unwrap_or(false);
+        for param in &mut parameters {
+            self.maybe_decrypt_param(param, decrypt)?;
+        }
 
         Ok(GetParametersOutput {
             parameters,

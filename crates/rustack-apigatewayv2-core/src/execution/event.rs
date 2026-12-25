@@ -59,6 +59,15 @@ pub struct RequestContext {
     pub stage: String,
     /// Timestamp in epoch milliseconds.
     pub time_epoch: i64,
+    /// Authorizer output (`jwt` or `lambda` claims/context), if authorized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorizer: Option<serde_json::Value>,
+    /// WebSocket connection ID when executing a WebSocket route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    /// WebSocket event type (`CONNECT`, `DISCONNECT`, `MESSAGE`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
 }
 
 /// HTTP information in the request context.
@@ -102,6 +111,12 @@ pub struct LambdaEventParams<'a> {
     pub account_id: &'a str,
     /// AWS region.
     pub region: &'a str,
+    /// Optional authorizer context injected by JWT or Lambda authorizer.
+    pub authorizer: Option<serde_json::Value>,
+    /// Optional WebSocket connection ID.
+    pub connection_id: Option<&'a str>,
+    /// Optional WebSocket event type.
+    pub event_type: Option<&'a str>,
 }
 
 /// Build a Lambda event v2 from request components.
@@ -158,7 +173,10 @@ pub fn build_lambda_event(params: &LambdaEventParams<'_>) -> ApiGatewayV2Event {
             request_id: uuid::Uuid::new_v4().to_string(),
             route_key: params.route_key.to_owned(),
             stage: params.stage_name.to_owned(),
-            time_epoch: chrono::Utc::now().timestamp_millis(),
+            time_epoch: rustack_core::clock::global().now_millis(),
+            authorizer: params.authorizer.clone(),
+            connection_id: params.connection_id.map(str::to_owned),
+            event_type: params.event_type.map(str::to_owned),
         },
         body: event_body,
         is_base64_encoded: is_base64,

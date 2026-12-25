@@ -32,6 +32,7 @@
 //! | `RUSTACK_SNAPSHOT_DIR` | `.rustack/snapshots` | Snapshot storage root |
 
 mod cli_tools;
+mod cognito;
 mod control_plane;
 #[cfg(feature = "lambda")]
 mod esm_supervisor;
@@ -42,6 +43,7 @@ mod gateway;
 mod handler;
 mod iam_bridge;
 mod inspector;
+mod kms_bridge;
 #[cfg(all(feature = "lambda", unix))]
 mod lambda_docker;
 #[cfg(all(feature = "lambda", feature = "s3"))]
@@ -1571,6 +1573,34 @@ fn build_services_with_runtime(
         None
     };
 
+    // ----- Cognito User Pools (lightweight pure-Rust RS256 IDP + JWKS) -----
+    let cognito_provider: Option<Arc<cognito::RustackCognito>> = if is_enabled("cognito-idp") {
+        let region = settings::var("DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+        let account =
+            settings::var("DEFAULT_ACCOUNT_ID").unwrap_or_else(|_| "000000000000".to_owned());
+        let listen =
+            settings::var("GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:4566".to_owned());
+        let issuer_base = format!("http://{listen}");
+        let provider = Arc::new(cognito::RustackCognito::new(region, account, issuer_base));
+        services.push(Box::new(cognito::CognitoServiceRouter::new(Arc::clone(
+            &provider,
+        ))));
+        Some(provider)
+    } else {
+        None
+    };
+
+    // Pre-initialize KMS provider so SSM SecureString and Secrets Manager can
+    // use real envelope encryption right from construction.
+    #[cfg(feature = "kms")]
+    let kms_provider_arc: Option<(KmsConfig, Arc<RustackKms>)> = if is_enabled("kms") {
+        let kms_config = KmsConfig::from_env();
+        let kms_provider = Arc::new(RustackKms::new(kms_config.clone()));
+        Some((kms_config, kms_provider))
+    } else {
+        None
+    };
+
     // ----- SSM (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "ssm")]
     if is_enabled("ssm") {
@@ -1579,7 +1609,20 @@ fn build_services_with_runtime(
             ssm_skip_signature_validation = ssm_config.skip_signature_validation,
             "initializing SSM service",
         );
-        let ssm_provider = Arc::new(RustackSsm::new(ssm_config.clone()));
+        let mut ssm = RustackSsm::new(ssm_config.clone());
+        #[cfg(feature = "kms")]
+        if let Some((_, ref kms)) = kms_provider_arc {
+            let iam_enforce =
+                settings::var("RUSTACK_IAM_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("enforce"));
+            ssm = ssm.with_kms_crypto(Arc::new(kms_bridge::LocalKmsCryptoBridge::new(
+                Arc::clone(kms),
+                "alias/aws/ssm",
+                #[cfg(feature = "iam")]
+                workers.iam.clone(),
+                iam_enforce,
+            )));
+        }
+        let ssm_provider = Arc::new(ssm);
         providers.register_ssm(Arc::clone(&ssm_provider));
         let ssm_handler = RustackSsmHandler::new(Arc::clone(&ssm_provider));
         let ssm_http_config = build_ssm_http_config(&ssm_config);
@@ -1757,14 +1800,12 @@ fn build_services_with_runtime(
 
     // ----- KMS (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "kms")]
-    if is_enabled("kms") {
-        let kms_config = KmsConfig::from_env();
+    if let Some((kms_config, kms_provider)) = kms_provider_arc.clone() {
         info!(
             kms_skip_signature_validation = kms_config.skip_signature_validation,
             "initializing KMS service",
         );
-        let kms_provider = RustackKms::new(kms_config.clone());
-        let kms_handler = RustackKmsHandler::new(Arc::new(kms_provider));
+        let kms_handler = RustackKmsHandler::new(kms_provider);
         let kms_http_config = build_kms_http_config(&kms_config);
         let kms_service = KmsHttpService::new(Arc::new(kms_handler), kms_http_config);
         services.push(Box::new(service::KmsServiceRouter::new(kms_service)));
@@ -1803,8 +1844,20 @@ fn build_services_with_runtime(
             secretsmanager_skip_signature_validation = sm_config.skip_signature_validation,
             "initializing Secrets Manager service",
         );
-        let sm_provider = RustackSecretsManager::new(sm_config.clone());
-        let sm_handler = RustackSecretsManagerHandler::new(Arc::new(sm_provider));
+        let mut sm = RustackSecretsManager::new(sm_config.clone());
+        #[cfg(feature = "kms")]
+        if let Some((_, ref kms)) = kms_provider_arc {
+            let iam_enforce =
+                settings::var("RUSTACK_IAM_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("enforce"));
+            sm = sm.with_kms_crypto(Arc::new(kms_bridge::LocalKmsCryptoBridge::new(
+                Arc::clone(kms),
+                "alias/aws/secretsmanager",
+                #[cfg(feature = "iam")]
+                workers.iam.clone(),
+                iam_enforce,
+            )));
+        }
+        let sm_handler = RustackSecretsManagerHandler::new(Arc::new(sm));
         let sm_http_config = build_secretsmanager_http_config(&sm_config);
         let sm_service = SecretsManagerHttpService::new(Arc::new(sm_handler), sm_http_config);
         services.push(Box::new(service::SecretsManagerServiceRouter::new(
@@ -1820,7 +1873,14 @@ fn build_services_with_runtime(
             apigatewayv2_skip_signature_validation = apigw_config.skip_signature_validation,
             "initializing API Gateway v2 service",
         );
-        let apigw_provider = Arc::new(RustackApiGatewayV2::new(apigw_config.clone())?);
+        let mut apigw = RustackApiGatewayV2::new(apigw_config.clone())?;
+        if let Some(ref cog) = cognito_provider {
+            apigw =
+                apigw
+                    .with_jwt_verifier(Arc::clone(cog)
+                        as Arc<dyn rustack_apigatewayv2_core::provider::JwtVerifier>);
+        }
+        let apigw_provider = Arc::new(apigw);
         providers.register_apigatewayv2(Arc::clone(&apigw_provider));
         let apigw_handler = RustackApiGatewayV2Handler::new(Arc::clone(&apigw_provider));
         let apigw_http_config = build_apigatewayv2_http_config(&apigw_config);

@@ -35,11 +35,19 @@ fn default_status() -> u16 {
 ///
 /// Constructs the event payload, sends it to the Lambda invoke endpoint,
 /// and transforms the response.
+#[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
 pub async fn handle_lambda_proxy(
     provider: &RustackApiGatewayV2,
     api_id: &str,
     stage_name: &str,
     route_key: &str,
+    method: &str,
+    path: &str,
+    path_params: &HashMap<String, String>,
+    stage_variables: &HashMap<String, String>,
+    authorizer: Option<serde_json::Value>,
+    connection_id: Option<&str>,
+    event_type: Option<&str>,
     integration: &IntegrationRecord,
     headers: &http::HeaderMap,
     body: &[u8],
@@ -55,14 +63,17 @@ pub async fn handle_lambda_proxy(
         api_id,
         stage_name,
         route_key,
-        method: "GET",
-        path: "/",
+        method,
+        path,
         headers,
         body,
-        path_params: &HashMap::new(),
-        stage_variables: &HashMap::new(),
+        path_params,
+        stage_variables,
         account_id: &provider.config().account_id,
         region: &provider.config().default_region,
+        authorizer,
+        connection_id,
+        event_type,
     });
 
     let event_json = serde_json::to_vec(&event).map_err(|e| {
