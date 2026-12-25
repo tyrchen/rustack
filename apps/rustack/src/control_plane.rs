@@ -835,6 +835,31 @@ impl ControlPlane {
                 }),
             );
         }
+        if path == "/_rustack/physics/hot-partitions"
+            && matches!(method, Method::GET | Method::HEAD)
+        {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            let limit = req
+                .uri()
+                .query()
+                .and_then(|q| {
+                    q.split('&')
+                        .find_map(|p| p.strip_prefix("limit="))
+                        .and_then(|v| v.parse::<usize>().ok())
+                })
+                .map_or(25, |n| n.clamp(1, 256));
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "active": self.physics.is_active(),
+                    "throttledTotal": self.physics.throttled_total(),
+                    "staleReadsTotal": self.physics.stale_reads_total(),
+                    "hotPartitions": self.physics.top_hot_partitions(limit),
+                }),
+            );
+        }
         if path == "/_rustack/physics/reset" && method == Method::POST {
             if let Err(resp) = self.security.authorize(&req) {
                 return *resp;

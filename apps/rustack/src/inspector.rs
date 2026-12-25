@@ -4,8 +4,9 @@
 //! engineering workbench featuring:
 //! - Live Benchmark Validity Guard banner (Tokio stall, FDs, memory governor)
 //! - Inline SVG real-time time-series sparklines (QPS, P99 latency, throttles)
-//! - Interactive Chaos & Async-Mesh Fault Authoring form
-//! - Virtual Clock time-travel, AWS Physics & Hot Partitions panel
+//! - Interactive Chaos 3.0 & Async-Mesh Fault Authoring form (waveforms, post-execution, cascading)
+//! - Chaos Resilience Scorecard & Bedrock 2.0 / AWS FIS Studio panels
+//! - Virtual Clock time-travel, AWS Physics & Dedicated Hot Partitions panel
 //! - Hot Snapshot Manager + Live State Diff Viewer (`/{a}/diff/{b}`)
 //! - Interactive Data Browser (DynamoDB tables/items, S3 buckets/objects, SQS queues)
 //! - FinOps USD Attribution + What-If AWS Bill Optimizer
@@ -18,7 +19,7 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Rustack v3.0 Digital Twin, Data Browser &amp; Chaos Workbench</title>
+<title>Rustack v6.0 Digital Twin, Data Browser &amp; Chaos Studio</title>
 <style>
   :root {
     --bg: #090d12; --panel: #111722; --panel-2: #161f2e; --border: #233044;
@@ -78,7 +79,7 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
 <body>
 <header>
   <div>
-    <h1>Rustack v3.0 Digital Twin, Data Browser &amp; Chaos Workbench <span id="ver" class="pill">loading...</span></h1>
+    <h1>Rustack v6.0 Digital Twin, Data Browser &amp; Chaos Studio <span id="ver" class="pill">loading...</span></h1>
   </div>
   <div class="row" style="margin:0">
     <input id="token" type="password" placeholder="Admin / Read-Only Token" style="width:170px"/>
@@ -119,12 +120,14 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
   </section>
 
   <section class="card">
-    <h2>Interactive Chaos, L4 &amp; Async-Mesh Injector <button onclick="del('/_rustack/faults')">Clear Faults</button></h2>
+    <h2>Interactive Chaos 3.0, L4 &amp; Async-Mesh Injector <button onclick="del('/_rustack/faults')">Clear Faults</button></h2>
     <div class="row">
       <select id="f-svc">
         <option value="dynamodb">dynamodb</option><option value="s3">s3</option>
         <option value="sqs">sqs</option><option value="events">events</option>
-        <option value="lambda">lambda</option><option value="tcp">tcp (L4)</option>
+        <option value="lambda">lambda</option><option value="kms">kms</option>
+        <option value="cognito-idp">cognito-idp</option><option value="apigateway">apigateway</option>
+        <option value="bedrock-runtime">bedrock-runtime</option><option value="tcp">tcp (L4)</option>
         <option value="*">* (all)</option>
       </select>
       <input id="f-op" placeholder="Operation (e.g. GetObject)" style="width:130px"/>
@@ -135,6 +138,12 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
       <select id="f-type">
         <option value="error">Error (503/400)</option>
         <option value="delay">Delay (ms)</option>
+        <option value="staleRead">StaleRead (ms)</option>
+        <option value="clockSkew">ClockSkew (sec)</option>
+        <option value="sqsReorder">SqsReorder</option>
+        <option value="dependencyOutage">DependencyOutage</option>
+        <option value="poisonPill">PoisonPill</option>
+        <option value="sqsLeaseExpiryRace">SqsLeaseExpiryRace</option>
         <option value="tcpReset">TCP Reset</option>
         <option value="requestBodyReset">RequestBodyReset</option>
         <option value="acceptReset">AcceptReset (L4)</option>
@@ -147,11 +156,38 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
         <option value="lambdaColdStart">LambdaColdStart (ms)</option>
         <option value="lambdaThrottle429">LambdaThrottle429</option>
       </select>
+      <select id="f-phase">
+        <option value="preExecution">preExecution</option>
+        <option value="postExecution">postExecution</option>
+      </select>
+      <select id="f-wave">
+        <option value="constant">constant</option>
+        <option value="rampUp">rampUp</option>
+        <option value="sawtooth">sawtooth</option>
+        <option value="spike">spike</option>
+      </select>
       <input id="f-val" value="250" style="width:70px"/>
       <input id="f-prob" value="1.0" placeholder="Prob" style="width:50px"/>
       <button onclick="addChaosRule()">Inject Rule</button>
     </div>
     <pre id="faults">Loading...</pre>
+  </section>
+
+  <section class="card">
+    <h2>Chaos Resilience Scorecard
+      <span>
+        <span id="score-pill" class="pill pill-ok">100</span>
+        <button onclick="post('/_rustack/chaos/scorecard/reset', {})">Reset Scorecard</button>
+      </span>
+    </h2>
+    <pre id="scorecard">Loading...</pre>
+  </section>
+
+  <section class="card">
+    <h2>Bedrock 2.0 Studio &amp; AWS FIS Experiments
+      <button onclick="del('/_rustack/bedrock/rules')">Clear Bedrock Rules</button>
+    </h2>
+    <pre id="bedrock-fis">Loading...</pre>
   </section>
 
   <section class="card">
@@ -286,18 +322,28 @@ async function addChaosRule() {
   const res = document.getElementById('f-res').value.trim() || null;
   const az = document.getElementById('f-az').value.trim() || null;
   const typ = document.getElementById('f-type').value;
+  const phase = document.getElementById('f-phase').value;
+  const wave = document.getElementById('f-wave').value;
   const num = Number(document.getElementById('f-val').value || 100);
   const prob = Number(document.getElementById('f-prob').value || 1.0);
   let action = {type: typ};
   if (typ === 'error') action = {type: 'error', code: svc === 's3' ? 'SlowDown' : 'InternalServerError', statusCode: 503};
   else if (typ === 'delay') action = {type: 'delay', delayMs: num};
+  else if (typ === 'staleRead') action = {type: 'staleRead', lagMs: Math.max(100, num)};
+  else if (typ === 'clockSkew') action = {type: 'clockSkew', driftSeconds: Math.max(301, num)};
+  else if (typ === 'dependencyOutage') action = {type: 'dependencyOutage', dependency: svc === '*' ? 'kms' : svc, code: 'DependencyFailureException'};
+  else if (typ === 'poisonPill') action = {type: 'poisonPill', corruptBody: '{"corrupted":true,"poison":1'};
   else if (typ === 'blackhole') action = {type: 'blackhole', durationMs: num};
   else if (typ === 'truncateBody') action = {type: 'truncateBody', afterBytes: num};
   else if (typ === 'corruptBody') action = {type: 'corruptBody', offset: num};
   else if (typ === 'partialBatch') action = {type: 'partialBatch', unprocessedCount: num};
   else if (typ === 'sqsDuplicate') action = {type: 'sqsDuplicate', copies: Math.max(2, num)};
   else if (typ === 'lambdaColdStart') action = {type: 'lambdaColdStart', delayMs: num};
-  await post('/_rustack/faults', {service: svc, operation: op, resource: res, az: az, probability: prob, action});
+  let waveform = null;
+  if (wave === 'rampUp') waveform = {type: 'rampUp', startProbability: 0.0, endProbability: prob, durationMs: 30000};
+  else if (wave === 'sawtooth') waveform = {type: 'sawtooth', minProbability: 0.0, maxProbability: prob, periodMs: 15000};
+  else if (wave === 'spike') waveform = {type: 'spike', baseProbability: 0.0, spikeProbability: prob, periodMs: 20000, spikeDurationMs: 4000};
+  await post('/_rustack/faults', {service: svc, operation: op, resource: res, az: az, phase, probability: prob, waveform, action});
 }
 async function exportRepro() {
   const bundle = await getJson('/_rustack/repro/export');
@@ -324,16 +370,20 @@ function renderSpark(values) {
   svg.innerHTML = `<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${pts}" />`;
 }
 async function refreshAll() {
-  const [health, guard, metrics, clock, physics, finops, whatIf, iam, faults, wa, traces, ns, snaps] = await Promise.all([
+  const [health, guard, metrics, clock, physics, hotParts, finops, whatIf, iam, faults, scorecard, bedrock, fis, wa, traces, ns, snaps] = await Promise.all([
     getJson('/_health/ready'),
     getJson('/_rustack/health/guard'),
     getJson('/_rustack/metrics/json'),
     getJson('/_rustack/clock'),
     getJson('/_rustack/physics'),
+    getJson('/_rustack/physics/hot-partitions?limit=16'),
     getJson('/_rustack/finops/report'),
     getJson('/_rustack/finops/what-if'),
     getJson('/_rustack/iam/audit'),
     getJson('/_rustack/faults'),
+    getJson('/_rustack/chaos/scorecard'),
+    getJson('/_rustack/bedrock/rules'),
+    getJson('/experiments'),
     getJson('/_rustack/report/well-architected'),
     getJson('/_rustack/traces?limit=25'),
     getJson('/_rustack/namespaces'),
@@ -375,13 +425,22 @@ async function refreshAll() {
   }, null, 2);
   document.getElementById('physics').textContent = JSON.stringify({
     active: physics.active, throttledTotal: physics.throttledTotal, staleReadsTotal: physics.staleReadsTotal,
-    topHotPartitions: physics.topHotPartitions || [],
+    hotPartitions: hotParts.hotPartitions || physics.topHotPartitions || [],
   }, null, 2);
   document.getElementById('finops').textContent = JSON.stringify({
     projectedMonthlyUsd: finops.projectedMonthlyUsd, monthlyStorageUsd: finops.monthlyStorageUsd,
     finopsDiff: wa.finopsDiff || null, whatIfScenarios: whatIf.scenarios || [],
   }, null, 2);
   document.getElementById('faults').textContent = JSON.stringify(faults, null, 2);
+  const scoreVal = typeof scorecard.resilienceScore === 'number' ? scorecard.resilienceScore.toFixed(1) : '—';
+  const sp = document.getElementById('score-pill');
+  sp.textContent = `score ${scoreVal}`;
+  sp.className = 'pill ' + ((scorecard.resilienceScore || 100) >= 80 ? 'pill-ok' : ((scorecard.resilienceScore || 0) >= 50 ? 'pill-warn' : 'pill-err'));
+  document.getElementById('scorecard').textContent = JSON.stringify(scorecard, null, 2);
+  document.getElementById('bedrock-fis').textContent = JSON.stringify({
+    bedrockRules: bedrock.rules || bedrock,
+    fisExperiments: fis.experiments || [],
+  }, null, 2);
   document.getElementById('wa-report').textContent = JSON.stringify({
     findings: wa.findings || [], iamSummary: wa.iamSummary || {}, leastPrivilegePolicy: iam.leastPrivilegePolicy || {},
   }, null, 2);
