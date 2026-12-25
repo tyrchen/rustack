@@ -1585,7 +1585,15 @@ async fn run_deploy(
                     endpoint,
                     Method::POST,
                     "/",
-                    &[("content-type", "application/x-www-form-urlencoded")],
+                    &[
+                        ("content-type", "application/x-www-form-urlencoded"),
+                        (
+                            "authorization",
+                            "AWS4-HMAC-SHA256 \
+                             Credential=test/20260101/us-east-1/sns/aws4_request, \
+                             SignedHeaders=host, Signature=00",
+                        ),
+                    ],
                     Some(Bytes::from(form)),
                 )
                 .await?;
