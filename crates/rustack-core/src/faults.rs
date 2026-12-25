@@ -99,6 +99,61 @@ pub enum FaultAction {
     },
     /// Async Lambda chaos: reject invocation with `429 TooManyRequestsException`.
     LambdaThrottle429,
+    /// Semantic `DynamoDB` chaos: serve a real historical/pre-update item (or phantom
+    /// miss) from `now - lag_ms` on eventually consistent (`ConsistentRead=false`) reads.
+    #[serde(rename_all = "camelCase")]
+    StaleRead {
+        /// Replication lag window in milliseconds.
+        lag_ms: u64,
+    },
+    /// Semantic auth/clock chaos: return `RequestTimeTooSkewed` simulating client/server
+    /// clock drift exceeding AWS's 5-minute `SigV4` tolerance window.
+    #[serde(rename_all = "camelCase")]
+    ClockSkew {
+        /// Simulated clock skew in seconds (e.g. `360` or `-360`).
+        drift_seconds: i64,
+    },
+    /// Async SQS chaos: deterministically reorder messages returned by `ReceiveMessage`
+    /// on standard (non-FIFO) queues to verify out-of-order consumer resilience.
+    SqsReorder,
+}
+
+/// Execution phase at which a fault rule fires.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FaultPhase {
+    /// Intercept before dispatching to the AWS service provider (default).
+    #[default]
+    PreExecution,
+    /// Allow the AWS service provider to commit/execute first, then inject the fault
+    /// before returning the response (tests client idempotency under ambiguous outcomes).
+    PostExecution,
+}
+
+/// Quantitative resilience assessment returned by `GET /_rustack/chaos/scorecard`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChaosScorecardSnapshot {
+    /// Total AWS requests observed since server start or last reset.
+    pub total_requests: u64,
+    /// Requests where a chaos fault fired.
+    pub fault_injected_requests: u64,
+    /// Post-execution ambiguous-outcome faults (write committed, response failed).
+    pub post_execution_faults: u64,
+    /// Eventually consistent `DynamoDB` stale reads served.
+    pub stale_reads_served: u64,
+    /// Requests observed while at least one fault rule was active.
+    pub requests_during_chaos: u64,
+    /// Client/server errors (`4xx`/`5xx`) observed during active chaos.
+    pub errors_during_chaos: u64,
+    /// Observed client retry burst ratio (`requests_during_chaos / fault_injected_requests`).
+    pub retry_amplification_ratio: f64,
+    /// Overall resilience score in `0..=100`.
+    pub resilience_score: u8,
+    /// Letter grade (`"A"`, `"B"`, `"C"`, `"D"`, or `"F"`).
+    pub grade: &'static str,
+    /// Actionable resilience recommendations derived from observed traffic.
+    pub recommendations: Vec<String>,
 }
 
 /// Request payload for `POST /_rustack/faults`.
@@ -139,6 +194,9 @@ pub struct FaultRuleSpec {
     /// Optional scenario timeline active duration in milliseconds (after `start_after_ms`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Execution phase at which the fault fires (`preExecution` default or `postExecution`).
+    #[serde(default)]
+    pub phase: FaultPhase,
     /// Fault effect to inject.
     pub action: FaultAction,
 }
@@ -249,8 +307,16 @@ impl InstalledRule {
 pub struct FaultRegistry {
     enabled: bool,
     active_count: AtomicUsize,
+    post_exec_count: AtomicUsize,
+    stale_read_count: AtomicUsize,
     rules: RwLock<Vec<InstalledRule>>,
     prng_state: AtomicU64,
+    total_requests: AtomicU64,
+    fault_injected_requests: AtomicU64,
+    post_execution_faults: AtomicU64,
+    stale_reads_served: AtomicU64,
+    requests_during_chaos: AtomicU64,
+    errors_during_chaos: AtomicU64,
 }
 
 impl Default for FaultRegistry {
@@ -266,8 +332,16 @@ impl FaultRegistry {
         Self {
             enabled,
             active_count: AtomicUsize::new(0),
+            post_exec_count: AtomicUsize::new(0),
+            stale_read_count: AtomicUsize::new(0),
             rules: RwLock::new(Vec::new()),
             prng_state: AtomicU64::new(seed | 1),
+            total_requests: AtomicU64::new(0),
+            fault_injected_requests: AtomicU64::new(0),
+            post_execution_faults: AtomicU64::new(0),
+            stale_reads_served: AtomicU64::new(0),
+            requests_during_chaos: AtomicU64::new(0),
+            errors_during_chaos: AtomicU64::new(0),
         }
     }
 
@@ -342,7 +416,7 @@ impl FaultRegistry {
             matched: AtomicU64::new(0),
             hits: AtomicU64::new(0),
         });
-        self.active_count.store(rules.len(), Ordering::Release);
+        self.sync_rule_counters(&rules);
         Ok(view)
     }
 
@@ -385,7 +459,7 @@ impl FaultRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = rules.len();
         rules.retain(|r| r.id != id);
-        self.active_count.store(rules.len(), Ordering::Release);
+        self.sync_rule_counters(&rules);
         rules.len() != before
     }
 
@@ -397,8 +471,146 @@ impl FaultRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = rules.len();
         rules.clear();
-        self.active_count.store(0, Ordering::Release);
+        self.sync_rule_counters(&rules);
         count
+    }
+
+    fn sync_rule_counters(&self, rules: &[InstalledRule]) {
+        self.active_count.store(rules.len(), Ordering::Release);
+        let post_exec = rules
+            .iter()
+            .filter(|r| r.spec.phase == FaultPhase::PostExecution)
+            .count();
+        self.post_exec_count.store(post_exec, Ordering::Release);
+        let stale_reads = rules
+            .iter()
+            .filter(|r| matches!(r.spec.action, FaultAction::StaleRead { .. }))
+            .count();
+        self.stale_read_count.store(stale_reads, Ordering::Release);
+    }
+
+    /// Returns `true` when at least one `FaultPhase::PostExecution` rule is active.
+    #[must_use]
+    #[inline]
+    pub fn has_post_execution_rules(&self) -> bool {
+        self.enabled && self.post_exec_count.load(Ordering::Relaxed) > 0
+    }
+
+    /// Returns `true` when at least one `FaultAction::StaleRead` rule is active.
+    #[must_use]
+    #[inline]
+    pub fn has_stale_read_rules(&self) -> bool {
+        self.enabled && self.stale_read_count.load(Ordering::Relaxed) > 0
+    }
+
+    /// Observe one completed AWS request for the live Chaos Resilience Scorecard.
+    pub fn record_request(&self, status: u16, fault_injected: bool) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        if fault_injected {
+            self.fault_injected_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.has_active_rules() || fault_injected {
+            self.requests_during_chaos.fetch_add(1, Ordering::Relaxed);
+            if status >= 400 {
+                self.errors_during_chaos.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Increment the counter of post-execution ambiguous-outcome faults injected.
+    pub fn record_post_execution_fault(&self) {
+        self.post_execution_faults.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Increment the counter of stale `DynamoDB` reads served under chaos/physics.
+    pub fn record_stale_read(&self) {
+        self.stale_reads_served.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Reset all Chaos Resilience Scorecard counters.
+    pub fn reset_scorecard(&self) {
+        self.total_requests.store(0, Ordering::Relaxed);
+        self.fault_injected_requests.store(0, Ordering::Relaxed);
+        self.post_execution_faults.store(0, Ordering::Relaxed);
+        self.stale_reads_served.store(0, Ordering::Relaxed);
+        self.requests_during_chaos.store(0, Ordering::Relaxed);
+        self.errors_during_chaos.store(0, Ordering::Relaxed);
+    }
+
+    /// Build a live snapshot of the Chaos Resilience Scorecard (`GET /_rustack/chaos/scorecard`).
+    #[must_use]
+    pub fn scorecard(&self) -> ChaosScorecardSnapshot {
+        let total = self.total_requests.load(Ordering::Relaxed);
+        let faults = self.fault_injected_requests.load(Ordering::Relaxed);
+        let post_exec = self.post_execution_faults.load(Ordering::Relaxed);
+        let stale = self.stale_reads_served.load(Ordering::Relaxed);
+        let during = self.requests_during_chaos.load(Ordering::Relaxed);
+        let errors = self.errors_during_chaos.load(Ordering::Relaxed);
+
+        #[allow(clippy::cast_precision_loss)]
+        let retry_amplification_ratio = if faults > 0 {
+            during as f64 / faults as f64
+        } else {
+            1.0
+        };
+
+        let mut penalty: u8 = 0;
+        let mut recommendations = Vec::new();
+        if faults > 0 && retry_amplification_ratio > 5.0 {
+            penalty = penalty.saturating_add(35);
+            recommendations.push(
+                "Detected high retry amplification (>5x) during chaos; configure exponential \
+                 backoff with jitter and adaptive retry budgets."
+                    .to_owned(),
+            );
+        } else if faults > 0 && retry_amplification_ratio > 3.0 {
+            penalty = penalty.saturating_add(15);
+            recommendations.push(
+                "Elevated retry amplification (>3x) observed; review max retry attempts and \
+                 circuit breaker thresholds."
+                    .to_owned(),
+            );
+        }
+        if during > 0 && errors.saturating_mul(100) / during > 50 {
+            penalty = penalty.saturating_add(25);
+            recommendations.push(
+                "Over 50% of requests failed during chaos; add graceful degradation, hedged \
+                 reads, or fallback caches."
+                    .to_owned(),
+            );
+        }
+        if post_exec > 0 {
+            recommendations.push(format!(
+                "Verified {post_exec} post-execution ambiguous-outcome fault(s); ensure \
+                 idempotency tokens/conditions guarded against duplicate side effects."
+            ));
+        }
+        if stale > 0 {
+            recommendations.push(format!(
+                "Served {stale} eventually consistent stale read(s); use ConsistentRead=true for \
+                 read-after-write critical paths."
+            ));
+        }
+        let resilience_score = 100u8.saturating_sub(penalty);
+        let grade = match resilience_score {
+            90..=100 => "A",
+            80..=89 => "B",
+            70..=79 => "C",
+            60..=69 => "D",
+            _ => "F",
+        };
+        ChaosScorecardSnapshot {
+            total_requests: total,
+            fault_injected_requests: faults,
+            post_execution_faults: post_exec,
+            stale_reads_served: stale,
+            requests_during_chaos: during,
+            errors_during_chaos: errors,
+            retry_amplification_ratio,
+            resilience_score,
+            grade,
+            recommendations,
+        }
     }
 
     /// Evaluate the request context against installed rules and return the first
@@ -408,17 +620,77 @@ impl FaultRegistry {
         self.evaluate_filtered(ctx, |_| true)
     }
 
-    /// Evaluate the request context for gateway-level faults (`Error`, `Delay`,
-    /// `TruncateBody`), leaving `PartialBatch` and `AcceptReset` rules untouched
-    /// so their respective boundaries consume them cleanly.
+    /// Evaluate the request context for pre-execution gateway-level faults (`Error`, `Delay`,
+    /// `TruncateBody`, `ClockSkew`, etc.), leaving `PostExecution`, `PartialBatch`,
+    /// `AcceptReset`, `StaleRead`, and `SqsReorder` rules untouched.
     #[must_use]
     pub fn evaluate_gateway(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
         self.evaluate_filtered(ctx, |rule| {
-            !matches!(
-                rule.spec.action,
-                FaultAction::PartialBatch { .. } | FaultAction::AcceptReset
-            )
+            rule.spec.phase == FaultPhase::PreExecution
+                && !matches!(
+                    rule.spec.action,
+                    FaultAction::PartialBatch { .. }
+                        | FaultAction::AcceptReset
+                        | FaultAction::StaleRead { .. }
+                        | FaultAction::SqsReorder
+                )
         })
+    }
+
+    /// Evaluate `FaultPhase::PostExecution` rules after the AWS service provider
+    /// has already executed/committed state (tests client idempotency under
+    /// ambiguous write outcomes).
+    #[must_use]
+    pub fn evaluate_post_execution(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
+        if !self.has_post_execution_rules() {
+            return None;
+        }
+        self.evaluate_filtered(ctx, |rule| rule.spec.phase == FaultPhase::PostExecution)
+    }
+
+    /// Evaluate `FaultAction::StaleRead` rules for a `DynamoDB` table and return
+    /// the configured replication lag in milliseconds when triggered.
+    #[must_use]
+    pub fn evaluate_stale_read(&self, table_name: &str) -> Option<u64> {
+        if !self.has_stale_read_rules() {
+            return None;
+        }
+        let ctx = FaultContext {
+            service: "dynamodb",
+            operation: Some("GetItem"),
+            resource: Some(table_name),
+            key: None,
+            region: None,
+            az: None,
+        };
+        match self.evaluate_filtered(&ctx, |rule| {
+            matches!(rule.spec.action, FaultAction::StaleRead { .. })
+        }) {
+            Some(FaultAction::StaleRead { lag_ms }) => Some(lag_ms),
+            _ => None,
+        }
+    }
+
+    /// Evaluate `FaultAction::SqsReorder` rules for a standard SQS queue.
+    #[must_use]
+    pub fn evaluate_sqs_reorder(&self, queue_name: &str) -> bool {
+        if !self.has_active_rules() {
+            return false;
+        }
+        let ctx = FaultContext {
+            service: "sqs",
+            operation: Some("ReceiveMessage"),
+            resource: Some(queue_name),
+            key: None,
+            region: None,
+            az: None,
+        };
+        matches!(
+            self.evaluate_filtered(&ctx, |rule| {
+                matches!(rule.spec.action, FaultAction::SqsReorder)
+            }),
+            Some(FaultAction::SqsReorder)
+        )
     }
 
     /// Evaluate only L4 TCP `FaultAction::AcceptReset` rules at connection accept
@@ -451,8 +723,15 @@ impl FaultRegistry {
     #[must_use]
     pub fn evaluate_resource_scoped(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
         self.evaluate_filtered(ctx, |rule| {
-            rule.spec.resource.is_some()
-                && !matches!(rule.spec.action, FaultAction::PartialBatch { .. })
+            rule.spec.phase == FaultPhase::PreExecution
+                && rule.spec.resource.is_some()
+                && !matches!(
+                    rule.spec.action,
+                    FaultAction::PartialBatch { .. }
+                        | FaultAction::StaleRead { .. }
+                        | FaultAction::SqsReorder
+                        | FaultAction::AcceptReset
+                )
         })
     }
 
@@ -609,6 +888,7 @@ mod tests {
                 probability: None,
                 start_after_ms: None,
                 duration_ms: None,
+                phase: FaultPhase::PreExecution,
                 action: FaultAction::Error {
                     code: "TransactionCanceledException".to_owned(),
                     message: Some("injected conflict".to_owned()),
@@ -655,6 +935,7 @@ mod tests {
                 probability: None,
                 start_after_ms: None,
                 duration_ms: None,
+                phase: FaultPhase::PreExecution,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 3,
                 },

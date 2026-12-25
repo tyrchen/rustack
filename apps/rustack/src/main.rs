@@ -1315,7 +1315,9 @@ fn build_services_with_runtime(
             sqs_skip_signature_validation = sqs_config.skip_signature_validation,
             "initializing SQS service",
         );
-        let sqs_provider = Arc::new(RustackSqs::new(sqs_config.clone()));
+        let mut sqs_raw = RustackSqs::new(sqs_config.clone());
+        sqs_raw.set_faults(Arc::clone(&faults));
+        let sqs_provider = Arc::new(sqs_raw);
         providers.register_sqs(Arc::clone(&sqs_provider));
         workers.register_resettable(
             rustack_core::ServiceId::Sqs,

@@ -191,6 +191,8 @@ impl ControlPlane {
             || path.starts_with("/_rustack/iam/")
             || path == "/_rustack/faults"
             || path.starts_with("/_rustack/faults/")
+            || path == "/_rustack/chaos/scorecard"
+            || path == "/_rustack/chaos/scorecard/reset"
             || path == "/_rustack/snapshots/hot"
             || path.starts_with("/_rustack/snapshots/hot/")
             || path == "/_rustack/admin/stats"
@@ -250,6 +252,25 @@ impl ControlPlane {
                 return *resp;
             }
             return self.handle_admin_reset(&method);
+        }
+        if path == "/_rustack/chaos/scorecard" {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            if !matches!(method, Method::GET | Method::HEAD) {
+                return method_not_allowed("GET, HEAD", "chaos scorecard requires GET or HEAD");
+            }
+            return json_response(StatusCode::OK, &self.faults.scorecard());
+        }
+        if path == "/_rustack/chaos/scorecard/reset" {
+            if let Err(resp) = self.security.authorize(&req) {
+                return *resp;
+            }
+            if method != Method::POST {
+                return method_not_allowed("POST", "chaos scorecard reset requires POST");
+            }
+            self.faults.reset_scorecard();
+            return json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" }));
         }
         if path == "/_rustack/lifecycle" {
             if let Err(resp) = self.security.authorize_read(&req) {
@@ -600,6 +621,7 @@ impl ControlPlane {
             return method_not_allowed("POST", "admin reset requires POST");
         }
         self.metrics.reset();
+        self.faults.reset_scorecard();
         self.physics.reset();
         self.health_guard.reset();
         self.namespaces.reset();
