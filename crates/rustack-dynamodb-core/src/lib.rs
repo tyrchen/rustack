@@ -8,6 +8,7 @@ pub mod error;
 pub mod expression;
 pub mod handler;
 pub mod index;
+pub mod partiql;
 pub mod provider;
 pub mod snapshot;
 pub mod state;

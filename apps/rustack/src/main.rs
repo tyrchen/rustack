@@ -312,6 +312,45 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
     let rest = &tokens[1..];
     match first {
         "doctor" => Some(CliAction::Subcommand(cli_tools::Subcommand::Doctor)),
+        "deploy" => {
+            let mut template_path = None;
+            let mut endpoint = "http://127.0.0.1:4566".to_owned();
+            let mut snapshot = None;
+            let mut admin_token = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--endpoint" if i + 1 < rest.len() => {
+                        endpoint.clone_from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    "--snapshot" if i + 1 < rest.len() => {
+                        snapshot = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    "--admin-token" if i + 1 < rest.len() => {
+                        admin_token = Some(rest[i + 1].clone());
+                        i += 2;
+                    }
+                    other if !other.starts_with('-') && template_path.is_none() => {
+                        template_path = Some(std::path::PathBuf::from(other));
+                        i += 1;
+                    }
+                    other => return Some(CliAction::UnknownFlag(other.to_owned())),
+                }
+            }
+            let Some(template_path) = template_path else {
+                return Some(CliAction::MissingFlagValue(
+                    "deploy requires <template.yaml|json>".to_owned(),
+                ));
+            };
+            Some(CliAction::Subcommand(cli_tools::Subcommand::Deploy {
+                template_path,
+                endpoint,
+                snapshot,
+                admin_token,
+            }))
+        }
         "env" => {
             let mut endpoint = "http://127.0.0.1:4566".to_owned();
             let mut region = "us-east-1".to_owned();

@@ -1473,6 +1473,24 @@ impl RustackLambda {
         if invocation_type == InvokeKind::DryRun {
             return Ok(InvokeOutcome::DryRun);
         }
+        // Hot-reload dev bridge: if the function declares `RUSTACK_DEV_ENDPOINT`
+        // or the process sets `RUSTACK_LAMBDA_HOT_RELOAD_URL`, forward the invoke
+        // JSON directly over HTTP/1.1 to the developer's local process (0ms rebuild).
+        if let Some(hot_url) = record
+            .latest
+            .environment
+            .get("RUSTACK_DEV_ENDPOINT")
+            .cloned()
+            .or_else(|| {
+                std::env::var("RUSTACK_LAMBDA_HOT_RELOAD_URL")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+        {
+            return self
+                .invoke_hot_reload(&record, &hot_url, payload, invocation_type)
+                .await;
+        }
         let wants_logs = capture_logs || self.log_sink.is_some();
         let handle = self
             .admit_invocation(
@@ -1630,6 +1648,120 @@ impl RustackLambda {
             outcome.log_tail = None;
         }
         Ok(InvokeOutcome::Sync(outcome))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn invoke_hot_reload(
+        &self,
+        record: &FunctionRecord,
+        base_url: &str,
+        payload: &[u8],
+        invocation_type: InvokeKind,
+    ) -> Result<InvokeOutcome, LambdaServiceError> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let uri: http::Uri =
+            base_url
+                .parse()
+                .map_err(|e| LambdaServiceError::InvalidParameter {
+                    message: format!("Invalid hot-reload endpoint URL '{base_url}': {e}"),
+                })?;
+        let host = uri
+            .host()
+            .ok_or_else(|| LambdaServiceError::InvalidParameter {
+                message: format!("Hot-reload URL missing host: {base_url}"),
+            })?
+            .to_owned();
+        let port = uri.port_u16().unwrap_or(80);
+        let req_path = match uri.path_and_query().map(http::uri::PathAndQuery::as_str) {
+            Some("/" | "") | None => {
+                format!("/2015-03-31/functions/{}/invocations", record.name)
+            }
+            Some(custom) => custom.to_owned(),
+        };
+        let fn_name = record.name.clone();
+        let payload_bytes = Bytes::copy_from_slice(payload);
+        let timeout_secs = u64::from(record.latest.timeout.max(1));
+
+        let send_fut = async move {
+            let stream = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::TcpStream::connect((host.as_str(), port)),
+            )
+            .await
+            .map_err(|_| LambdaServiceError::Internal {
+                message: format!("Hot-reload endpoint {host}:{port} connect timeout"),
+            })?
+            .map_err(|e| LambdaServiceError::Internal {
+                message: format!("Hot-reload endpoint {host}:{port} connect failed: {e}"),
+            })?;
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                    .await
+                    .map_err(|e| LambdaServiceError::Internal {
+                        message: format!("Hot-reload HTTP handshake failed: {e}"),
+                    })?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let host_hdr = if port == 80 {
+                host
+            } else {
+                format!("{host}:{port}")
+            };
+            let req = http::Request::builder()
+                .method("POST")
+                .uri(&req_path)
+                .header("host", host_hdr)
+                .header("content-type", "application/json")
+                .header("x-rustack-function-name", &fn_name)
+                .header("x-rustack-request-id", &request_id)
+                .body(http_body_util::Full::new(payload_bytes))
+                .map_err(|e| LambdaServiceError::Internal {
+                    message: format!("Hot-reload request build failed: {e}"),
+                })?;
+            let resp =
+                tokio::time::timeout(Duration::from_secs(timeout_secs), sender.send_request(req))
+                    .await
+                    .map_err(|_| LambdaServiceError::Internal {
+                        message: "Hot-reload invocation timed out".to_owned(),
+                    })?
+                    .map_err(|e| LambdaServiceError::Internal {
+                        message: format!("Hot-reload request failed: {e}"),
+                    })?;
+            let status = resp.status().as_u16();
+            let function_error = resp
+                .headers()
+                .get("x-amz-function-error")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+                .or_else(|| (status >= 400).then(|| "Unhandled".to_owned()));
+            let body = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .map_err(|e| LambdaServiceError::Internal {
+                    message: format!("Hot-reload body read failed: {e}"),
+                })?
+                .to_bytes();
+            Ok::<crate::executor::InvokeResponse, LambdaServiceError>(
+                crate::executor::InvokeResponse {
+                    status: 200,
+                    payload: body,
+                    function_error,
+                    log_tail: None,
+                    executed_version: "$LATEST".to_owned(),
+                },
+            )
+        };
+
+        if invocation_type == InvokeKind::Event {
+            let req_id = uuid::Uuid::new_v4().to_string();
+            tokio::spawn(async move {
+                let _ = send_fut.await;
+            });
+            return Ok(InvokeOutcome::Async { request_id: req_id });
+        }
+
+        let response = send_fut.await?;
+        Ok(InvokeOutcome::Sync(response))
     }
 
     /// Admit a cancellable synchronous invocation for an internal service adapter.

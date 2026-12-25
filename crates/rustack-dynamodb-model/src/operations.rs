@@ -63,6 +63,12 @@ pub enum DynamoDBOperation {
     /// Write items atomically across tables.
     TransactWriteItems,
 
+    // PartiQL
+    /// Execute a single PartiQL statement (`SELECT`, `INSERT`, `UPDATE`, `DELETE`).
+    ExecuteStatement,
+    /// Execute up to 25 PartiQL statements in a batch.
+    BatchExecuteStatement,
+
     // Describe
     /// Describe account limits for DynamoDB.
     DescribeLimits,
@@ -97,6 +103,8 @@ impl DynamoDBOperation {
             Self::UpdateTimeToLive => "UpdateTimeToLive",
             Self::TransactGetItems => "TransactGetItems",
             Self::TransactWriteItems => "TransactWriteItems",
+            Self::ExecuteStatement => "ExecuteStatement",
+            Self::BatchExecuteStatement => "BatchExecuteStatement",
             Self::DescribeLimits => "DescribeLimits",
             Self::DescribeEndpoints => "DescribeEndpoints",
         }
@@ -128,6 +136,8 @@ impl DynamoDBOperation {
             "UpdateTimeToLive" => Some(Self::UpdateTimeToLive),
             "TransactGetItems" => Some(Self::TransactGetItems),
             "TransactWriteItems" => Some(Self::TransactWriteItems),
+            "ExecuteStatement" => Some(Self::ExecuteStatement),
+            "BatchExecuteStatement" => Some(Self::BatchExecuteStatement),
             "DescribeLimits" => Some(Self::DescribeLimits),
             "DescribeEndpoints" => Some(Self::DescribeEndpoints),
             _ => None,

@@ -351,6 +351,16 @@ fn dispatch(
             let output = provider.handle_transact_write_items(input)?;
             serialize(&output, &request_id)
         }
+        DynamoDBOperation::ExecuteStatement => {
+            let input = deserialize(body)?;
+            let output = crate::partiql::execute_statement(provider, input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::BatchExecuteStatement => {
+            let input = deserialize(body)?;
+            let output = crate::partiql::batch_execute_statement(provider, input)?;
+            serialize(&output, &request_id)
+        }
         DynamoDBOperation::DescribeLimits => {
             let input = deserialize(body)?;
             let output = provider.handle_describe_limits(input)?;

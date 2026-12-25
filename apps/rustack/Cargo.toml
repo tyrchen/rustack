@@ -175,6 +175,7 @@ subtle = { workspace = true }
 tempfile = { workspace = true }
 tokio-rustls = { workspace = true }
 uuid = { workspace = true }
+yaml-rust2 = { workspace = true }
 zstd = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
