@@ -3223,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-cli"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3454,7 +3454,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-core"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3481,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodb-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodbstreams-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4062,7 +4062,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-s3-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4316,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-sqs-core"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4492,7 +4492,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-sts-core"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
