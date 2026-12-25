@@ -25,6 +25,7 @@ pub mod checksums;
 pub mod config;
 pub mod cors;
 pub mod error;
+pub mod notification;
 pub mod ops;
 pub mod provider;
 pub mod snapshot;

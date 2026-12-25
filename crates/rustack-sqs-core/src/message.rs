@@ -114,23 +114,22 @@ pub fn generate_receipt_handle(message_id: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(raw)
 }
 
-/// Get the current epoch time in milliseconds.
+/// Get the current epoch time in milliseconds (respecting `SimClock`).
 #[must_use]
-#[allow(clippy::cast_possible_truncation)] // Epoch millis fits in u64 for millennia.
 pub fn now_epoch_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    rustack_core::clock::global()
+        .now_millis()
+        .max(0)
+        .cast_unsigned()
 }
 
-/// Get the current epoch time in seconds.
+/// Get the current epoch time in seconds (respecting `SimClock`).
 #[must_use]
 pub fn now_epoch_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    rustack_core::clock::global()
+        .now_secs()
+        .max(0)
+        .cast_unsigned()
 }
 
 #[cfg(test)]

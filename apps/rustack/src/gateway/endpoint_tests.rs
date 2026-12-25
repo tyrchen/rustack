@@ -380,3 +380,112 @@ async fn test_should_inject_dynamodb_and_s3_faults_via_control_plane() {
             .starts_with("HTTP/1.1 200")
     );
 }
+
+#[cfg(all(feature = "dynamodb", feature = "s3"))]
+#[tokio::test]
+async fn test_should_serve_metrics_recorder_clock_physics_finops_iam_hot_snapshots_and_ui() {
+    let gateway = build_chaos_gateway().await;
+
+    // 1. UI Inspector renders HTML.
+    let ui = exchange(gateway.clone(), "GET", "/_rustack/ui").await;
+    assert!(ui.starts_with("HTTP/1.1 200"));
+    assert!(ui.contains("Rustack Simulation"));
+
+    // 2. Enable Request Recorder, run an S3 GET, and verify Metrics + Recorder + FinOps.
+    let rec_on = "POST /_rustack/recorder HTTP/1.1\r\nHost: fixture\r\nConnection: \
+                  close\r\nContent-Type: application/json\r\nContent-Length: \
+                  16\r\n\r\n{\"enabled\":true}";
+    let rec_on_resp = String::from_utf8(exchange_raw(gateway.clone(), rec_on).await).unwrap();
+    assert!(rec_on_resp.starts_with("HTTP/1.1 200"));
+
+    let s3_get = exchange(gateway.clone(), "GET", "/chaos-bucket/payload.bin").await;
+    assert!(s3_get.starts_with("HTTP/1.1 200"));
+
+    let metrics = exchange(gateway.clone(), "GET", "/_rustack/metrics").await;
+    assert!(metrics.starts_with("HTTP/1.1 200"));
+    assert!(metrics.contains("rustack_requests_total"));
+    assert!(metrics.contains("GetObject"));
+
+    let rec_list = exchange(gateway.clone(), "GET", "/_rustack/recorder?limit=10").await;
+    assert!(rec_list.starts_with("HTTP/1.1 200"));
+    assert!(rec_list.contains("GetObject"));
+
+    let finops = exchange(gateway.clone(), "GET", "/_rustack/finops/report").await;
+    assert!(finops.starts_with("HTTP/1.1 200"));
+    assert!(finops.contains("projectedMonthlyUsd"));
+
+    // 3. Virtual clock advance + reset.
+    let adv_body = r#"{"seconds":3600,"reapTtl":true}"#;
+    let adv_req = format!(
+        "POST /_rustack/clock/advance HTTP/1.1\r\nHost: fixture\r\nConnection: \
+         close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{adv_body}",
+        adv_body.len()
+    );
+    let adv_resp = String::from_utf8(exchange_raw(gateway.clone(), &adv_req).await).unwrap();
+    assert!(adv_resp.starts_with("HTTP/1.1 200"));
+    assert!(adv_resp.contains("reapedTtlItems"));
+    let _ = exchange(gateway.clone(), "POST", "/_rustack/clock/reset").await;
+
+    // 4. IAM Enforce mode denies unauthorized S3 GET with 403 AccessDenied & logs audit.
+    let iam_body = r#"{"mode":"enforce"}"#;
+    let iam_req = format!(
+        "PUT /_rustack/iam/mode HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\nContent-Type: \
+         application/json\r\nContent-Length: {}\r\n\r\n{iam_body}",
+        iam_body.len()
+    );
+    assert!(
+        String::from_utf8(exchange_raw(gateway.clone(), &iam_req).await)
+            .unwrap()
+            .starts_with("HTTP/1.1 200")
+    );
+    let denied = exchange(gateway.clone(), "GET", "/chaos-bucket/payload.bin").await;
+    assert!(denied.starts_with("HTTP/1.1 403"));
+    assert!(denied.contains("<Code>AccessDenied</Code>"));
+
+    let audit = exchange(gateway.clone(), "GET", "/_rustack/iam/audit").await;
+    assert!(audit.starts_with("HTTP/1.1 200"));
+    assert!(audit.contains("leastPrivilegePolicy"));
+
+    // Reset IAM back to Off and verify Physics throttling + CorruptBody + Hot Snapshot.
+    let iam_off = r#"{"mode":"off"}"#;
+    let iam_off_req = format!(
+        "PUT /_rustack/iam/mode HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\nContent-Type: \
+         application/json\r\nContent-Length: {}\r\n\r\n{iam_off}",
+        iam_off.len()
+    );
+    let _ = exchange_raw(gateway.clone(), &iam_off_req).await;
+
+    // CorruptBody flips byte 0 of payload.bin ('0' -> 0x30 ^ 0xFF = 0xCF).
+    assert!(
+        post_fault_rule(
+            gateway.clone(),
+            r#"{"service":"s3","operation":"GetObject","count":1,"action":{"type":"corruptBody","offset":0}}"#,
+        )
+        .await
+        .starts_with("HTTP/1.1 201")
+    );
+    let corrupted = exchange_raw(
+        gateway.clone(),
+        "GET /chaos-bucket/payload.bin HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let split = corrupted.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let payload = &corrupted[split + 4..];
+    assert_eq!(payload[0], b'0' ^ 0xFF);
+    assert_eq!(&payload[1..4], b"123");
+
+    // Hot snapshot take + list + restore + delete.
+    let take = exchange(gateway.clone(), "POST", "/_rustack/snapshots/hot/base/take").await;
+    assert!(take.starts_with("HTTP/1.1 201"));
+    let list = exchange(gateway.clone(), "GET", "/_rustack/snapshots/hot").await;
+    assert!(list.contains("\"base\""));
+    let restore = exchange(
+        gateway.clone(),
+        "POST",
+        "/_rustack/snapshots/hot/base/restore",
+    )
+    .await;
+    assert!(restore.starts_with("HTTP/1.1 200"));
+    let del = exchange(gateway, "DELETE", "/_rustack/snapshots/hot/base").await;
+    assert!(del.starts_with("HTTP/1.1 200"));
+}

@@ -102,6 +102,25 @@ impl TtlReaperHandle {
     }
 }
 
+/// In-memory named hot snapshot for instant rollback between chaos / benchmark runs.
+pub(crate) struct HotSnapshotEntry {
+    created_at_ms: i64,
+    #[cfg(feature = "dynamodb")]
+    dynamodb: Option<rustack_dynamodb_core::snapshot::DynamoDBSnapshot>,
+    #[cfg(feature = "dynamodbstreams")]
+    dynamodb_streams: Option<rustack_dynamodbstreams_core::storage::StreamStoreSnapshot>,
+    #[cfg(feature = "s3")]
+    s3: Option<(rustack_s3_core::snapshot::S3Snapshot, tempfile::TempDir)>,
+}
+
+/// Summary view of one named hot snapshot.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HotSnapshotInfo {
+    pub(crate) name: String,
+    pub(crate) created_at_ms: i64,
+}
+
 /// Handles retained until quiescence, snapshot publication, and final shutdown.
 #[derive(Default)]
 pub(crate) struct RuntimeWorkers {
@@ -121,10 +140,13 @@ pub(crate) struct RuntimeWorkers {
     pub(crate) sns: Option<Arc<rustack_sns_core::provider::RustackSns>>,
     #[cfg(feature = "lambda")]
     pub(crate) lambda: Option<Arc<rustack_lambda_core::provider::RustackLambda>>,
+    #[cfg(feature = "lambda")]
+    pub(crate) esm_supervisor: Option<crate::esm_supervisor::EsmSupervisorHandle>,
     #[cfg(all(feature = "lambda", unix))]
     pub(crate) docker: Option<rustack_lambda_core::docker::DockerRuntimeStatus>,
     #[cfg(feature = "sqs")]
     pub(crate) sqs: Option<Arc<rustack_sqs_core::provider::RustackSqs>>,
+    pub(crate) hot_snapshots: tokio::sync::Mutex<BTreeMap<String, HotSnapshotEntry>>,
 }
 
 impl fmt::Debug for RuntimeWorkers {
@@ -245,6 +267,176 @@ impl RuntimeWorkers {
             .map(crate::workflows::WorkflowStatus::capabilities)
     }
 
+    /// Return `(dynamodb_bytes, s3_bytes)` storage footprint for FinOps and Prometheus gauges.
+    pub(crate) fn storage_footprint_bytes(&self) -> (u64, u64) {
+        #[cfg(feature = "dynamodb")]
+        let ddb_bytes = self
+            .dynamodb
+            .as_ref()
+            .map_or(0, |d| d.stats().total_size_bytes);
+        #[cfg(not(feature = "dynamodb"))]
+        let ddb_bytes = 0u64;
+
+        #[cfg(feature = "s3")]
+        let s3_bytes = self
+            .s3
+            .as_ref()
+            .map_or(0, |s| s.storage().memory_used_bytes());
+        #[cfg(not(feature = "s3"))]
+        let s3_bytes = 0u64;
+
+        (ddb_bytes, s3_bytes)
+    }
+
+    /// Build Prometheus extra gauges summarizing live DynamoDB / S3 / Streams footprints.
+    pub(crate) fn prometheus_gauges(&self) -> Vec<(&'static str, &'static str, u64)> {
+        let mut gauges = Vec::new();
+        #[cfg(feature = "dynamodb")]
+        if let Some(ddb) = &self.dynamodb {
+            let s = ddb.stats();
+            gauges.push((
+                "rustack_dynamodb_tables",
+                "Number of active DynamoDB tables.",
+                s.table_count as u64,
+            ));
+            gauges.push((
+                "rustack_dynamodb_items",
+                "Total stored DynamoDB items across all tables.",
+                s.total_items,
+            ));
+            gauges.push((
+                "rustack_dynamodb_bytes",
+                "Estimated DynamoDB item storage bytes.",
+                s.total_size_bytes,
+            ));
+        }
+        #[cfg(feature = "dynamodbstreams")]
+        if let Some(streams) = &self.dynamodb_streams {
+            let s = streams.stats();
+            gauges.push((
+                "rustack_dynamodb_streams_buffered_records",
+                "Total buffered DynamoDB Streams records.",
+                s.total_buffered_records as u64,
+            ));
+        }
+        #[cfg(feature = "s3")]
+        if let Some(s3) = &self.s3 {
+            let s = s3.stats();
+            gauges.push((
+                "rustack_s3_buckets",
+                "Number of active S3 buckets.",
+                s.bucket_count as u64,
+            ));
+            gauges.push((
+                "rustack_s3_stored_objects",
+                "Number of stored S3 object bodies.",
+                s.stored_objects as u64,
+            ));
+            gauges.push((
+                "rustack_s3_memory_used_bytes",
+                "Live bytes charged against S3MemoryBudget.",
+                s3.storage().memory_used_bytes(),
+            ));
+        }
+        gauges
+    }
+
+    /// Trigger an immediate DynamoDB TTL expiration sweep (used after virtual clock advance).
+    pub(crate) fn reap_ttl_now(&self) -> usize {
+        #[cfg(feature = "dynamodb")]
+        if let Some(ddb) = &self.dynamodb {
+            let mut total = 0usize;
+            loop {
+                let reaped = ddb.reap_expired_ttl_items(1024);
+                total += reaped;
+                if reaped < 1024 {
+                    break;
+                }
+            }
+            return total;
+        }
+        0
+    }
+
+    /// List currently stored named hot snapshots.
+    pub(crate) async fn list_hot_snapshots(&self) -> Vec<HotSnapshotInfo> {
+        self.hot_snapshots
+            .lock()
+            .await
+            .iter()
+            .map(|(name, entry)| HotSnapshotInfo {
+                name: name.clone(),
+                created_at_ms: entry.created_at_ms,
+            })
+            .collect()
+    }
+
+    /// Capture an in-memory hot snapshot of DynamoDB, Streams, and S3 without stopping the server.
+    pub(crate) async fn take_hot_snapshot(&self, name: String) -> Result<HotSnapshotInfo> {
+        let created_at_ms = rustack_core::clock::global().now_millis();
+        #[cfg(feature = "dynamodb")]
+        let dynamodb = self.dynamodb.as_ref().map(|d| d.export_snapshot());
+        #[cfg(feature = "dynamodbstreams")]
+        let dynamodb_streams = self.dynamodb_streams.as_ref().map(|s| s.export_snapshot());
+        #[cfg(feature = "s3")]
+        let s3 = if let Some(s3) = &self.s3 {
+            let dir = tempfile::tempdir()?;
+            let snap = s3
+                .export_snapshot(dir.path())
+                .await
+                .map_err(|err| anyhow::anyhow!("S3 hot snapshot export failed: {err}"))?;
+            Some((snap, dir))
+        } else {
+            None
+        };
+        let info = HotSnapshotInfo {
+            name: name.clone(),
+            created_at_ms,
+        };
+        self.hot_snapshots.lock().await.insert(
+            name,
+            HotSnapshotEntry {
+                created_at_ms,
+                #[cfg(feature = "dynamodb")]
+                dynamodb,
+                #[cfg(feature = "dynamodbstreams")]
+                dynamodb_streams,
+                #[cfg(feature = "s3")]
+                s3,
+            },
+        );
+        Ok(info)
+    }
+
+    /// Restore DynamoDB, Streams, and S3 state from a previously captured hot snapshot.
+    pub(crate) async fn restore_hot_snapshot(&self, name: &str) -> Result<bool> {
+        let guard = self.hot_snapshots.lock().await;
+        let Some(entry) = guard.get(name) else {
+            return Ok(false);
+        };
+        #[cfg(feature = "dynamodb")]
+        if let (Some(ddb), Some(snap)) = (&self.dynamodb, &entry.dynamodb) {
+            ddb.import_snapshot(snap.clone())
+                .map_err(|err| anyhow::anyhow!("DynamoDB hot snapshot restore failed: {err}"))?;
+        }
+        #[cfg(feature = "dynamodbstreams")]
+        if let (Some(streams), Some(snap)) = (&self.dynamodb_streams, &entry.dynamodb_streams) {
+            streams.import_snapshot(snap.clone());
+        }
+        #[cfg(feature = "s3")]
+        if let (Some(s3), Some((snap, dir))) = (&self.s3, &entry.s3) {
+            s3.import_snapshot(snap.clone(), dir.path())
+                .await
+                .map_err(|err| anyhow::anyhow!("S3 hot snapshot restore failed: {err}"))?;
+        }
+        Ok(true)
+    }
+
+    /// Delete a stored hot snapshot by name.
+    pub(crate) async fn delete_hot_snapshot(&self, name: &str) -> bool {
+        self.hot_snapshots.lock().await.remove(name).is_some()
+    }
+
     /// Collect live data-plane statistics for `GET /_rustack/admin/stats`.
     pub(crate) fn admin_stats(&self) -> serde_json::Value {
         let mut out = serde_json::Map::new();
@@ -298,6 +490,12 @@ impl RuntimeWorkers {
     #[cfg(any(feature = "events", feature = "sns", feature = "dynamodb"))]
     pub(crate) async fn quiesce_producers(&self, deadline: tokio::time::Instant) -> Result<()> {
         check_deadline(deadline)?;
+        #[cfg(feature = "lambda")]
+        if let Some(esm) = &self.esm_supervisor {
+            tokio::time::timeout_at(deadline, esm.stop())
+                .await
+                .context("ESM supervisor stop deadline exceeded")?;
+        }
         #[cfg(feature = "dynamodb")]
         if let Some(reaper) = &self.dynamodb_ttl_reaper {
             tokio::time::timeout_at(deadline, reaper.stop())
@@ -361,6 +559,10 @@ impl RuntimeWorkers {
         // a failed queue worker must not delay killing Lambda child processes.
         let ((), events_result, (), lambda_result, ()) = tokio::join!(
             async {
+                #[cfg(feature = "lambda")]
+                if let Some(esm) = &self.esm_supervisor {
+                    esm.stop().await;
+                }
                 #[cfg(feature = "dynamodb")]
                 if let Some(reaper) = &self.dynamodb_ttl_reaper {
                     reaper.stop().await;

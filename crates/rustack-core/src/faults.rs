@@ -55,6 +55,19 @@ pub enum FaultAction {
         /// Number of trailing batch items to return as unprocessed.
         unprocessed_count: usize,
     },
+    /// Flip a byte in the response payload at `offset` (tests client checksum validation).
+    #[serde(rename_all = "camelCase")]
+    CorruptBody {
+        /// Byte offset to flip (`0` = first byte).
+        #[serde(default)]
+        offset: usize,
+    },
+    /// Throttle HTTP response streaming to `bytes_per_sec` (tests read timeouts & slow consumers).
+    #[serde(rename_all = "camelCase")]
+    BandwidthThrottle {
+        /// Target streaming rate in bytes per second.
+        bytes_per_sec: u64,
+    },
 }
 
 /// Request payload for `POST /_rustack/faults`.
@@ -82,6 +95,13 @@ pub struct FaultRuleSpec {
     /// Trigger probability in `0.0..=1.0` (default `1.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probability: Option<f64>,
+    /// Optional scenario timeline delay (ms after rule installation before active, using
+    /// [`crate::clock::SimClock`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_after_ms: Option<u64>,
+    /// Optional scenario timeline active duration in milliseconds (after `start_after_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     /// Fault effect to inject.
     pub action: FaultAction,
 }
@@ -117,11 +137,33 @@ pub struct FaultContext<'a> {
 struct InstalledRule {
     id: String,
     spec: FaultRuleSpec,
+    installed_at_ms: i64,
     matched: AtomicU64,
     hits: AtomicU64,
 }
 
 impl InstalledRule {
+    fn is_within_window(&self, now_ms: i64) -> bool {
+        if let Some(start_after) = self.spec.start_after_ms {
+            let start_ms = self
+                .installed_at_ms
+                .saturating_add(start_after.cast_signed());
+            if now_ms < start_ms {
+                return false;
+            }
+            if let Some(dur) = self.spec.duration_ms
+                && now_ms >= start_ms.saturating_add(dur.cast_signed())
+            {
+                return false;
+            }
+        } else if let Some(dur) = self.spec.duration_ms
+            && now_ms >= self.installed_at_ms.saturating_add(dur.cast_signed())
+        {
+            return false;
+        }
+        true
+    }
+
     fn matches(&self, ctx: &FaultContext<'_>) -> bool {
         if self.spec.service != "*" && !self.spec.service.eq_ignore_ascii_case(ctx.service) {
             return false;
@@ -164,6 +206,22 @@ impl Default for FaultRegistry {
 }
 
 impl FaultRegistry {
+    /// Create a new fault registry with an explicit deterministic PRNG seed.
+    #[must_use]
+    pub fn with_seed(enabled: bool, seed: u64) -> Self {
+        Self {
+            enabled,
+            active_count: AtomicUsize::new(0),
+            rules: RwLock::new(Vec::new()),
+            prng_state: AtomicU64::new(seed | 1),
+        }
+    }
+
+    /// Reset the deterministic PRNG seed at runtime.
+    pub fn set_seed(&self, seed: u64) {
+        self.prng_state.store(seed | 1, Ordering::Release);
+    }
+
     /// Create a new fault registry. When `enabled` is `false`, management APIs
     /// should reject rule writes and `evaluate` always returns `None`.
     #[must_use]
@@ -179,12 +237,7 @@ impl FaultRegistry {
             seed_bytes[6],
             seed_bytes[7],
         ]) | 1;
-        Self {
-            enabled,
-            active_count: AtomicUsize::new(0),
-            rules: RwLock::new(Vec::new()),
-            prng_state: AtomicU64::new(seed),
-        }
+        Self::with_seed(enabled, seed)
     }
 
     /// Whether fault injection control plane is enabled on this server.
@@ -223,6 +276,7 @@ impl FaultRegistry {
             matched: 0,
             hits: 0,
         };
+        let installed_at_ms = crate::clock::global().now_millis();
         let mut rules = self
             .rules
             .write()
@@ -230,11 +284,24 @@ impl FaultRegistry {
         rules.push(InstalledRule {
             id,
             spec,
+            installed_at_ms,
             matched: AtomicU64::new(0),
             hits: AtomicU64::new(0),
         });
         self.active_count.store(rules.len(), Ordering::Release);
         Ok(view)
+    }
+
+    /// Install a batch of timeline scenario rules in one call.
+    ///
+    /// # Errors
+    /// Returns an error if any rule specification is invalid.
+    pub fn add_scenario(&self, specs: Vec<FaultRuleSpec>) -> Result<Vec<FaultRuleView>, String> {
+        let mut views = Vec::with_capacity(specs.len());
+        for spec in specs {
+            views.push(self.add_rule(spec)?);
+        }
+        Ok(views)
     }
 
     /// List all currently installed rules with hit counters.
@@ -345,8 +412,12 @@ impl FaultRegistry {
             .rules
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_ms = crate::clock::global().now_millis();
         for rule in rules.iter() {
-            if !action_filter(&rule.spec.action) || !rule.matches(ctx) {
+            if !action_filter(&rule.spec.action)
+                || !rule.is_within_window(now_ms)
+                || !rule.matches(ctx)
+            {
                 continue;
             }
             if self.try_trigger_rule(rule) {
@@ -357,6 +428,9 @@ impl FaultRegistry {
     }
 
     fn try_trigger_rule(&self, rule: &InstalledRule) -> bool {
+        if !rule.is_within_window(crate::clock::global().now_millis()) {
+            return false;
+        }
         let prev_matched = rule.matched.fetch_add(1, Ordering::AcqRel);
         if prev_matched < rule.spec.after {
             return false;
@@ -401,6 +475,30 @@ impl FaultRegistry {
     }
 }
 
+/// Fast, allocation-minimal scan extracting the `"TableName"` string value
+/// from a DynamoDB JSON request payload without full JSON deserialization.
+#[must_use]
+pub fn extract_dynamodb_table_name(body: &[u8]) -> Option<String> {
+    let needle = b"\"TableName\"";
+    let pos = body.windows(needle.len()).position(|w| w == needle)?;
+    let mut rest = &body[pos + needle.len()..];
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if b == b':' {
+            break;
+        }
+    }
+    while let Some((&b, tail)) = rest.split_first() {
+        if !b.is_ascii_whitespace() {
+            break;
+        }
+        rest = tail;
+    }
+    let rest = rest.strip_prefix(b"\"")?;
+    let end = rest.iter().position(|&b| b == b'"')?;
+    std::str::from_utf8(&rest[..end]).ok().map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +515,8 @@ mod tests {
                 after: 1,
                 count: Some(1),
                 probability: None,
+                start_after_ms: None,
+                duration_ms: None,
                 action: FaultAction::Error {
                     code: "TransactionCanceledException".to_owned(),
                     message: Some("injected conflict".to_owned()),
@@ -457,6 +557,8 @@ mod tests {
                 after: 0,
                 count: Some(1),
                 probability: None,
+                start_after_ms: None,
+                duration_ms: None,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 3,
                 },

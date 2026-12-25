@@ -11,7 +11,11 @@
 use std::sync::Arc;
 
 use crate::{
-    config::S3Config, cors::CorsIndex, state::service::S3ServiceState, storage::InMemoryStorage,
+    config::S3Config,
+    cors::CorsIndex,
+    notification::{NoopS3EventSink, S3EventSink, S3NotificationEvent, dispatch_notifications},
+    state::service::S3ServiceState,
+    storage::InMemoryStorage,
 };
 
 /// The main S3 provider.
@@ -38,6 +42,8 @@ pub struct RustackS3 {
     pub(crate) cors_index: Arc<CorsIndex>,
     /// Provider configuration.
     pub(crate) config: Arc<S3Config>,
+    /// Cross-service notification sink (SQS/SNS/Lambda/EventBridge).
+    pub(crate) event_sink: Arc<dyn S3EventSink>,
 }
 
 impl RustackS3 {
@@ -53,7 +59,42 @@ impl RustackS3 {
             storage: Arc::new(storage),
             cors_index: Arc::new(CorsIndex::new()),
             config: Arc::new(config),
+            event_sink: Arc::new(NoopS3EventSink),
         }
+    }
+
+    /// Install an application-owned S3 event notification sink.
+    pub fn set_event_sink(&mut self, sink: Arc<dyn S3EventSink>) {
+        self.event_sink = sink;
+    }
+
+    /// Dispatch bucket notifications if configured for `bucket_name`.
+    pub(crate) fn emit_object_event(
+        &self,
+        bucket_name: &str,
+        event_name: &'static str,
+        key: &str,
+        size: u64,
+        etag: Option<String>,
+        version_id: Option<String>,
+    ) {
+        let Ok(bucket) = self.state.get_bucket(bucket_name) else {
+            return;
+        };
+        let Some(cfg) = bucket.notification_configuration.read().clone() else {
+            return;
+        };
+        let event = S3NotificationEvent {
+            event_name,
+            bucket: bucket_name.to_owned(),
+            key: key.to_owned(),
+            size,
+            etag,
+            version_id,
+            region: self.config.default_region.clone(),
+            event_time: rustack_core::clock::global().now_utc().to_rfc3339(),
+        };
+        dispatch_notifications(self.event_sink.as_ref(), &cfg, &event);
     }
 
     /// Returns a reference to the service state.

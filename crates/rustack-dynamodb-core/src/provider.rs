@@ -680,7 +680,7 @@ impl RustackDynamoDB {
         let Ok(_operation) = self.begin_operation() else {
             return 0;
         };
-        let now = chrono::Utc::now().timestamp();
+        let now = rustack_core::clock::global().now_secs();
         let tables = self.state.snapshot_tables();
         let mut reaped = 0usize;
 
@@ -757,7 +757,7 @@ impl RustackDynamoDB {
         let Some(ttl_attr) = table.active_ttl_attribute() else {
             return false;
         };
-        is_item_expired(item, &ttl_attr, chrono::Utc::now().timestamp())
+        is_item_expired(item, &ttl_attr, rustack_core::clock::global().now_secs())
     }
 
     fn sync_ttl_index(
@@ -2090,7 +2090,7 @@ impl RustackDynamoDB {
 
         if self.config.ttl_mode == TtlMode::Eager {
             if let Some(ttl_attr) = table.active_ttl_attribute() {
-                let now = chrono::Utc::now().timestamp();
+                let now = rustack_core::clock::global().now_secs();
                 items.retain(|item| !is_item_expired(item, &ttl_attr, now));
             }
         }
@@ -2307,7 +2307,7 @@ impl RustackDynamoDB {
 
         if self.config.ttl_mode == TtlMode::Eager {
             if let Some(ttl_attr) = table.active_ttl_attribute() {
-                let now = chrono::Utc::now().timestamp();
+                let now = rustack_core::clock::global().now_secs();
                 items.retain(|item| !is_item_expired(item, &ttl_attr, now));
             }
         }
@@ -6683,6 +6683,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_should_return_unprocessed_items_and_keys_on_partial_batch_fault() {
         use rustack_core::faults::{FaultAction, FaultRuleSpec};
         use rustack_dynamodb_model::types::{KeySchemaElement, PutRequest};
@@ -6715,6 +6716,8 @@ mod tests {
                 after: 0,
                 count: Some(1),
                 probability: None,
+                start_after_ms: None,
+                duration_ms: None,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 2,
                 },
@@ -6760,6 +6763,8 @@ mod tests {
                 after: 0,
                 count: Some(1),
                 probability: None,
+                start_after_ms: None,
+                duration_ms: None,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 1,
                 },

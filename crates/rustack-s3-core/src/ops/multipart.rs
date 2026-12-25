@@ -613,6 +613,15 @@ impl RustackS3 {
             Some(version_id)
         };
 
+        self.emit_object_event(
+            &bucket_name,
+            "s3:ObjectCreated:CompleteMultipartUpload",
+            &key,
+            write_result.size,
+            Some(write_result.etag.clone()),
+            real_version_id.clone(),
+        );
+
         Ok(CompleteMultipartUploadOutput {
             bucket: Some(bucket_name.clone()),
             bucket_key_enabled: None,

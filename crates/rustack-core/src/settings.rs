@@ -89,8 +89,19 @@ const KEYS: &[&str] = &[
     "RUSTACK_SNAPSHOT_DIR",
     "RUSTACK_SNAPSHOT_PERF_FILE",
     "RUSTACK_ENABLE_FAULTS",
+    "RUSTACK_CHAOS_SEED",
     "RUSTACK_TTL_MODE",
     "RUSTACK_TTL_REAP_INTERVAL_MS",
+    "RUSTACK_PROFILE",
+    "RUSTACK_ADMIN_LISTEN",
+    "RUSTACK_ADMIN_TOKEN",
+    "RUSTACK_RECORDER_ENABLED",
+    "RUSTACK_RECORDER_CAPACITY",
+    "RUSTACK_PHYSICS",
+    "RUSTACK_IAM_MODE",
+    "RUSTACK_TLS_CERT",
+    "RUSTACK_TLS_KEY",
+    "RUSTACK_TLS_SELF_SIGNED",
     "EVENTS_HOST",
     "EVENTS_PORT",
     "LOGS_HOST",
@@ -117,6 +128,62 @@ const KEYS: &[&str] = &[
 ];
 
 static SETTINGS: OnceLock<ValidatedSettings> = OnceLock::new();
+
+/// Runtime scaling profile controlling default connection/request admission budgets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeProfile {
+    /// Compact local development defaults (256 connections, 128 in-flight requests).
+    #[default]
+    Dev,
+    /// High-concurrency benchmark defaults (4096 connections, 2048 requests, 60s keep-alive).
+    Benchmark,
+    /// Long-running soak defaults (2048 connections, 1024 requests, 30s keep-alive).
+    Soak,
+}
+
+impl RuntimeProfile {
+    /// Parse a profile name from CLI/env (`dev`, `benchmark`, `soak`).
+    #[must_use]
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dev" => Some(Self::Dev),
+            "benchmark" | "bench" => Some(Self::Benchmark),
+            "soak" => Some(Self::Soak),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase name of this profile.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Benchmark => "benchmark",
+            Self::Soak => "soak",
+        }
+    }
+
+    /// Apply this profile's admission defaults on top of a [`RuntimeBudgets`].
+    #[must_use]
+    pub fn apply_to(self, mut budgets: RuntimeBudgets) -> RuntimeBudgets {
+        match self {
+            Self::Dev => {}
+            Self::Benchmark => {
+                budgets.connections = budgets.connections.max(4096);
+                budgets.requests = budgets.requests.max(2048);
+                budgets.header_seconds = budgets.header_seconds.max(60);
+                budgets.body_idle_seconds = budgets.body_idle_seconds.max(30);
+            }
+            Self::Soak => {
+                budgets.connections = budgets.connections.max(2048);
+                budgets.requests = budgets.requests.max(1024);
+                budgets.header_seconds = budgets.header_seconds.max(30);
+                budgets.body_idle_seconds = budgets.body_idle_seconds.max(15);
+            }
+        }
+        budgets
+    }
+}
 
 /// Positive, bounded runtime resource limits. YAML names are camelCase.
 #[derive(Debug, Clone, Deserialize, typed_builder::TypedBuilder)]
@@ -915,6 +982,8 @@ fn validate_value(key: &str, value: &mut String) -> Result<(), SettingsError> {
                 | "SES_REQUIRE_VERIFIED_IDENTITY"
                 | "RUSTACK_ENABLE_FAULTS"
                 | "DYNAMODB_DISABLE_STREAMS"
+                | "RUSTACK_RECORDER_ENABLED"
+                | "RUSTACK_TLS_SELF_SIGNED"
         );
     if boolean {
         *value = match value.to_ascii_lowercase().as_str() {
@@ -922,15 +991,16 @@ fn validate_value(key: &str, value: &mut String) -> Result<(), SettingsError> {
             "false" | "no" | "off" | "0" => "false".to_owned(),
             _ => return Err(invalid(key, "expected boolean")),
         };
-    } else if key == "RUSTACK_TTL_MODE" {
-        let lower = value.to_ascii_lowercase();
-        if !matches!(
-            lower.as_str(),
-            "aws_delayed" | "aws-delayed" | "delayed" | "eager"
-        ) {
-            return Err(invalid(key, "expected aws_delayed or eager"));
-        }
-        *value = lower;
+    } else if matches!(
+        key,
+        "RUSTACK_TTL_MODE"
+            | "RUSTACK_PROFILE"
+            | "RUSTACK_PHYSICS"
+            | "RUSTACK_IAM_MODE"
+            | "RUSTACK_CHAOS_SEED"
+            | "RUSTACK_RECORDER_CAPACITY"
+    ) {
+        validate_simulation_setting(key, value)?;
     } else if key == "LAMBDA_EXECUTOR" {
         if !matches!(
             value.as_str(),
@@ -981,6 +1051,69 @@ fn validate_value(key: &str, value: &mut String) -> Result<(), SettingsError> {
         {
             return Err(invalid(key, "invalid hostname or address"));
         }
+    }
+    Ok(())
+}
+
+fn validate_simulation_setting(key: &str, value: &mut String) -> Result<(), SettingsError> {
+    match key {
+        "RUSTACK_TTL_MODE" => {
+            let lower = value.to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "aws_delayed" | "aws-delayed" | "delayed" | "eager"
+            ) {
+                return Err(invalid(key, "expected aws_delayed or eager"));
+            }
+            *value = lower;
+        }
+        "RUSTACK_PROFILE" => {
+            let lower = value.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "dev" | "benchmark" | "soak") {
+                return Err(invalid(key, "expected dev, benchmark, or soak"));
+            }
+            *value = lower;
+        }
+        "RUSTACK_PHYSICS" => {
+            let lower = value.to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "instant"
+                    | "aws_realistic"
+                    | "aws-realistic"
+                    | "realistic"
+                    | "aws_stressed"
+                    | "aws-stressed"
+                    | "stressed"
+            ) {
+                return Err(invalid(
+                    key,
+                    "expected instant, aws_realistic, or aws_stressed",
+                ));
+            }
+            *value = lower;
+        }
+        "RUSTACK_IAM_MODE" => {
+            let lower = value.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "off" | "audit" | "enforce" | "strict") {
+                return Err(invalid(key, "expected off, audit, or enforce"));
+            }
+            *value = lower;
+        }
+        "RUSTACK_CHAOS_SEED" => {
+            value
+                .parse::<u64>()
+                .map_err(|_| invalid(key, "expected unsigned 64-bit integer seed"))?;
+        }
+        "RUSTACK_RECORDER_CAPACITY" => {
+            let cap = value
+                .parse::<usize>()
+                .map_err(|_| invalid(key, "expected positive recorder capacity"))?;
+            if !(16..=100_000).contains(&cap) {
+                return Err(invalid(key, "recorder capacity must be within 16..=100000"));
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
