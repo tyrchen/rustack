@@ -79,6 +79,9 @@ pub enum ServiceId {
     /// Amazon Bedrock Runtime (`bedrock-runtime`).
     #[serde(rename = "bedrock-runtime")]
     BedrockRuntime,
+    /// Amazon API Gateway REST API v1 (`apigateway`).
+    #[serde(rename = "apigateway")]
+    ApiGateway,
 }
 
 /// Wire protocol family spoken by an AWS service.
@@ -147,7 +150,7 @@ pub struct ServiceDescriptor {
 }
 
 impl ServiceId {
-    /// Exhaustive list of all 25 Rustack services in canonical registration order.
+    /// Exhaustive list of all 26 Rustack services in canonical registration order.
     pub const ALL: &'static [Self] = &[
         Self::S3,
         Self::DynamoDb,
@@ -174,6 +177,7 @@ impl ServiceId {
         Self::Fis,
         Self::Scheduler,
         Self::BedrockRuntime,
+        Self::ApiGateway,
     ];
 
     /// Return the static [`ServiceDescriptor`] for this service.
@@ -634,6 +638,24 @@ impl ServiceId {
                     health_checked: true,
                 },
             },
+            Self::ApiGateway => ServiceDescriptor {
+                id: self,
+                wire_name: "apigateway",
+                sigv4_name: "apigateway",
+                protocol: WireProtocol::RestJson,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
         }
     }
 
@@ -675,7 +697,8 @@ impl FromStr for ServiceId {
             "kinesis" => Ok(Self::Kinesis),
             "secretsmanager" | "secrets-manager" => Ok(Self::SecretsManager),
             "ses" | "email" => Ok(Self::Ses),
-            "apigatewayv2" | "apigateway" => Ok(Self::ApiGatewayV2),
+            "apigatewayv2" => Ok(Self::ApiGatewayV2),
+            "apigateway" | "apigateway-v1" => Ok(Self::ApiGateway),
             "apigatewayv2-execution" | "execute-api" => Ok(Self::ApiGatewayV2Execution),
             "cloudwatch" | "monitoring" => Ok(Self::CloudWatch),
             "iam" => Ok(Self::Iam),
@@ -721,7 +744,7 @@ mod tests {
             assert!(desc.lifecycle.chaos_aware);
             assert!(desc.lifecycle.iam_enforced);
         }
-        assert_eq!(ServiceId::ALL.len(), 25);
+        assert_eq!(ServiceId::ALL.len(), 26);
     }
 
     #[test]

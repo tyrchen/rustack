@@ -227,6 +227,45 @@ fn check_object_lock_for_delete(
     Ok(())
 }
 
+/// Resolve a 1-indexed `partNumber` query parameter into its exact `(start, end)`
+/// inclusive byte range within the stored object.
+fn resolve_part_byte_range(
+    part_number: i32,
+    part_sizes: &[u64],
+    total_size: u64,
+) -> Result<(u64, u64), S3Error> {
+    if part_number < 1 {
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidArgument,
+            format!("partNumber must be >= 1, got {part_number}"),
+        ));
+    }
+    let idx = usize::try_from(part_number - 1)
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "invalid partNumber"))?;
+    if part_sizes.is_empty() {
+        // Non-multipart single-part object: only partNumber=1 is valid.
+        if part_number != 1 {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidRange,
+                format!("The requested partnumber {part_number} is not satisfiable"),
+            ));
+        }
+        if total_size == 0 {
+            return Ok((0, 0));
+        }
+        return Ok((0, total_size - 1));
+    }
+    let Some(&part_len) = part_sizes.get(idx) else {
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidRange,
+            format!("The requested partnumber {part_number} is not satisfiable"),
+        ));
+    };
+    let start: u64 = part_sizes.iter().take(idx).copied().sum();
+    let end = start.saturating_add(part_len.saturating_sub(1));
+    Ok((start, end))
+}
+
 /// Evaluate bucket Lifecycle rules against `SimClock` for object reads.
 ///
 /// - If an enabled rule's `Expiration` (`days` or `date`) has elapsed, returns `NoSuchKey`.
@@ -416,6 +455,7 @@ impl RustackS3 {
             checksum: Some(checksum.clone()),
             parts_count: None,
             part_etags: Vec::new(),
+            part_sizes: Vec::new(),
         };
 
         // Check preconditions and publish the prepared body and metadata under one lock.
@@ -507,6 +547,7 @@ impl RustackS3 {
         let if_none_match_param = input.if_none_match;
         let if_modified_since_param = input.if_modified_since;
         let range_param = input.range;
+        let part_number_param = input.part_number;
         let checksum_mode = input.checksum_mode;
 
         // S3 response header overrides (from query parameters in presigned URLs).
@@ -528,6 +569,7 @@ impl RustackS3 {
             obj_storage_class,
             obj_meta,
             obj_parts_count,
+            obj_part_sizes,
             obj_checksum,
             version_for_storage,
         ) = {
@@ -564,13 +606,20 @@ impl RustackS3 {
                 effective_storage_class,
                 obj.metadata.clone(),
                 obj.parts_count,
+                obj.part_sizes.clone(),
                 obj.checksum.clone(),
                 obj.version_id.clone(),
             )
         };
 
-        // Parse range header if provided.
-        let range = if let Some(ref range_value) = range_param {
+        // Parse partNumber or Range header if provided.
+        let range = if let Some(part_num) = part_number_param {
+            Some(resolve_part_byte_range(
+                part_num,
+                &obj_part_sizes,
+                obj_size,
+            )?)
+        } else if let Some(ref range_value) = range_param {
             let (start, end) =
                 parse_range_header(range_value, obj_size).map_err(S3ServiceError::into_s3_error)?;
             Some((start, end))
@@ -756,8 +805,14 @@ impl RustackS3 {
             input.if_modified_since,
         )?;
 
-        // Parse range header if provided.
-        let range = if let Some(ref range_value) = input.range {
+        // Parse partNumber or Range header if provided.
+        let range = if let Some(part_num) = input.part_number {
+            Some(resolve_part_byte_range(
+                part_num,
+                &obj.part_sizes,
+                obj.size,
+            )?)
+        } else if let Some(ref range_value) = input.range {
             let (start, end) =
                 parse_range_header(range_value, obj.size).map_err(S3ServiceError::into_s3_error)?;
             Some((start, end))
@@ -1134,6 +1189,7 @@ impl RustackS3 {
             checksum: src_checksum,
             parts_count: None,
             part_etags: Vec::new(),
+            part_sizes: Vec::new(),
         };
 
         // Re-acquire the bucket ref to store the object.

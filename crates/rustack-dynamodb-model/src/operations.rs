@@ -18,6 +18,18 @@ pub enum DynamoDBOperation {
     DescribeContinuousBackups,
     /// Update continuous backup settings.
     UpdateContinuousBackups,
+    /// Create an on-demand table backup.
+    CreateBackup,
+    /// Describe an existing backup.
+    DescribeBackup,
+    /// List table backups.
+    ListBackups,
+    /// Delete an existing backup.
+    DeleteBackup,
+    /// Restore a new table from a backup.
+    RestoreTableFromBackup,
+    /// Restore a new table from point-in-time recovery.
+    RestoreTableToPointInTime,
     /// List all tables.
     ListTables,
 
@@ -87,6 +99,12 @@ impl DynamoDBOperation {
             Self::DescribeTable => "DescribeTable",
             Self::DescribeContinuousBackups => "DescribeContinuousBackups",
             Self::UpdateContinuousBackups => "UpdateContinuousBackups",
+            Self::CreateBackup => "CreateBackup",
+            Self::DescribeBackup => "DescribeBackup",
+            Self::ListBackups => "ListBackups",
+            Self::DeleteBackup => "DeleteBackup",
+            Self::RestoreTableFromBackup => "RestoreTableFromBackup",
+            Self::RestoreTableToPointInTime => "RestoreTableToPointInTime",
             Self::ListTables => "ListTables",
             Self::PutItem => "PutItem",
             Self::GetItem => "GetItem",
@@ -120,6 +138,12 @@ impl DynamoDBOperation {
             "DescribeTable" => Some(Self::DescribeTable),
             "DescribeContinuousBackups" => Some(Self::DescribeContinuousBackups),
             "UpdateContinuousBackups" => Some(Self::UpdateContinuousBackups),
+            "CreateBackup" => Some(Self::CreateBackup),
+            "DescribeBackup" => Some(Self::DescribeBackup),
+            "ListBackups" => Some(Self::ListBackups),
+            "DeleteBackup" => Some(Self::DeleteBackup),
+            "RestoreTableFromBackup" => Some(Self::RestoreTableFromBackup),
+            "RestoreTableToPointInTime" => Some(Self::RestoreTableToPointInTime),
             "ListTables" => Some(Self::ListTables),
             "PutItem" => Some(Self::PutItem),
             "GetItem" => Some(Self::GetItem),

@@ -31,6 +31,7 @@
 //! | `RUST_LOG` | *(unset)* | Fine-grained tracing filter (overrides `LOG_LEVEL`) |
 //! | `RUSTACK_SNAPSHOT_DIR` | `.rustack/snapshots` | Snapshot storage root |
 
+mod apigateway_v1;
 mod bedrock;
 mod cli_tools;
 mod cognito;
@@ -1023,7 +1024,8 @@ const fn is_service_compiled_in(id: rustack_core::ServiceId) -> bool {
         ServiceId::CognitoIdp
         | ServiceId::Fis
         | ServiceId::Scheduler
-        | ServiceId::BedrockRuntime => true,
+        | ServiceId::BedrockRuntime
+        | ServiceId::ApiGateway => true,
     }
 }
 
@@ -1645,6 +1647,24 @@ fn build_services_with_runtime(
         )));
     }
 
+    // ----- Amazon API Gateway REST API v1 (register before S3 catch-all) -----
+    #[cfg_attr(not(feature = "lambda"), allow(unused_variables))]
+    let apigw_v1_provider: Option<Arc<apigateway_v1::RustackApiGatewayV1>> =
+        if is_enabled("apigateway") {
+            let provider = Arc::new(apigateway_v1::RustackApiGatewayV1::new());
+            workers.register_resettable(
+                rustack_core::ServiceId::ApiGateway,
+                Arc::clone(&provider),
+                apigateway_v1::RustackApiGatewayV1::reset,
+            );
+            services.push(Box::new(apigateway_v1::ApiGatewayV1ServiceRouter::new(
+                Arc::clone(&provider),
+            )));
+            Some(provider)
+        } else {
+            None
+        };
+
     // ----- Amazon Bedrock Runtime (deterministic GenAI mock + chaos runtime) -----
     if is_enabled("bedrock-runtime") {
         let bedrock_provider = Arc::new(bedrock::RustackBedrock::new());
@@ -1915,6 +1935,9 @@ fn build_services_with_runtime(
         #[cfg(feature = "s3")]
         if let Some(ref sink) = s3_event_sink {
             let _ = sink.lambda.set(Arc::clone(&lambda_provider));
+        }
+        if let Some(ref apigw_v1) = apigw_v1_provider {
+            apigw_v1.attach_lambda(Arc::clone(&lambda_provider));
         }
         providers.register_lambda(Arc::clone(&lambda_provider));
         workers.register_resettable(

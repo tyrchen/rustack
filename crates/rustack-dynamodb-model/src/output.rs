@@ -372,3 +372,121 @@ pub struct Endpoint {
     /// The cache period in minutes.
     pub cache_period_in_minutes: i64,
 }
+
+// ---------------------------------------------------------------------------
+// Backup & Point-in-Time Recovery outputs
+// ---------------------------------------------------------------------------
+
+/// Core metadata of a DynamoDB table backup.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BackupDetails {
+    /// Backup ARN.
+    pub backup_arn: String,
+    /// Backup name.
+    pub backup_name: String,
+    /// Backup size in bytes.
+    pub backup_size_bytes: i64,
+    /// Backup status (`AVAILABLE`, `DELETED`).
+    pub backup_status: String,
+    /// Backup type (`USER`).
+    pub backup_type: String,
+    /// Creation timestamp (epoch seconds).
+    pub backup_creation_date_time: f64,
+}
+
+/// Summary entry returned by `ListBackups`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BackupSummary {
+    /// Source table name.
+    pub table_name: String,
+    /// Source table ARN.
+    pub table_arn: String,
+    /// Backup ARN.
+    pub backup_arn: String,
+    /// Backup name.
+    pub backup_name: String,
+    /// Creation timestamp (epoch seconds).
+    pub backup_creation_date_time: f64,
+    /// Backup status.
+    pub backup_status: String,
+    /// Backup type.
+    pub backup_type: String,
+    /// Backup size in bytes.
+    pub backup_size_bytes: i64,
+}
+
+/// Source table summary inside `DescribeBackup` / `DeleteBackup`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SourceTableDetails {
+    /// Source table name.
+    pub table_name: String,
+    /// Source table ARN.
+    pub table_arn: String,
+    /// Source item count.
+    pub item_count: i64,
+    /// Source table size in bytes.
+    pub table_size_bytes: i64,
+    /// Source key schema.
+    pub key_schema: Vec<crate::types::KeySchemaElement>,
+}
+
+/// Full backup description.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BackupDescription {
+    /// Backup details.
+    pub backup_details: BackupDetails,
+    /// Source table details.
+    pub source_table_details: SourceTableDetails,
+}
+
+/// Output for `CreateBackup`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CreateBackupOutput {
+    /// Created backup metadata.
+    pub backup_details: BackupDetails,
+}
+
+/// Output for `DescribeBackup`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DescribeBackupOutput {
+    /// Backup description.
+    pub backup_description: BackupDescription,
+}
+
+/// Output for `ListBackups`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ListBackupsOutput {
+    /// List of matching backup summaries.
+    pub backup_summaries: Vec<BackupSummary>,
+}
+
+/// Output for `DeleteBackup`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DeleteBackupOutput {
+    /// Deleted backup description.
+    pub backup_description: BackupDescription,
+}
+
+/// Output for `RestoreTableFromBackup`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RestoreTableFromBackupOutput {
+    /// Newly restored table description.
+    pub table_description: TableDescription,
+}
+
+/// Output for `RestoreTableToPointInTime`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RestoreTableToPointInTimeOutput {
+    /// Newly restored table description.
+    pub table_description: TableDescription,
+}

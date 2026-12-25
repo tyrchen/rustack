@@ -590,6 +590,11 @@ impl RustackS3 {
                 _ => ChecksumType::Composite,
             });
 
+        let part_sizes: Vec<u64> = part_numbers
+            .iter()
+            .filter_map(|num| upload.parts.get(num).map(|p| p.size))
+            .collect();
+
         // Build the final object.
         let obj = S3Object {
             key: key.clone(),
@@ -606,6 +611,7 @@ impl RustackS3 {
                 .iter()
                 .filter_map(|p| p.e_tag.clone())
                 .collect(),
+            part_sizes,
         };
 
         let write_result = {

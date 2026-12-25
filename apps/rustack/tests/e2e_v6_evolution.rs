@@ -18,4 +18,5 @@ mod harness;
 
 mod e2e_v6_evolution {
     mod suite_01_v6_p0_chaos3_simclock_gameday;
+    mod suite_02_v6_p1_apigw_s3_ddb_dlq;
 }

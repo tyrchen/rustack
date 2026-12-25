@@ -298,6 +298,9 @@ pub struct S3Object {
     /// Individual part ETags (used for composite ETag generation in multipart uploads).
     #[serde(default)]
     pub part_etags: Vec<String>,
+    /// Individual part byte sizes in upload order for zero-copy `GetObject(partNumber)` slicing.
+    #[serde(default)]
+    pub part_sizes: Vec<u64>,
 }
 
 impl S3Object {
@@ -560,6 +563,7 @@ mod tests {
             checksum: None,
             parts_count: None,
             part_etags: Vec::new(),
+            part_sizes: Vec::new(),
         }
     }
 }
