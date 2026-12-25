@@ -25,6 +25,10 @@ use rustack_s3_model::{
 pub struct RustackHandler(pub RustackS3);
 
 impl S3Handler for RustackHandler {
+    fn cors_index(&self) -> Option<&rustack_s3_core::cors::CorsIndex> {
+        Some(self.0.cors_index())
+    }
+
     fn handle_staged_upload(
         &self,
         mut parts: http::request::Parts,

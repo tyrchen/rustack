@@ -170,7 +170,7 @@ async fn process_request<H: S3Handler>(
 
     // 2. CORS preflight.
     if method == http::Method::OPTIONS {
-        return cors_preflight_response();
+        return handle_cors_preflight(&req, handler.cors_index(), router);
     }
 
     // 3. Route the request (needs the original request for headers).
@@ -391,7 +391,93 @@ fn prometheus_metrics_response() -> http::Response<S3ResponseBody> {
         .expect("static metrics response should be valid")
 }
 
-/// Produce a CORS preflight response.
+/// Evaluate an `OPTIONS` CORS preflight request against the target bucket's
+/// configured CORS rules when present, falling back to a permissive development
+/// preflight response when the bucket has no CORS configuration.
+fn handle_cors_preflight(
+    req: &http::Request<Incoming>,
+    cors_index: Option<&rustack_s3_core::cors::CorsIndex>,
+    router: &S3Router,
+) -> http::Response<S3ResponseBody> {
+    let bucket = router
+        .resolve(req)
+        .ok()
+        .and_then(|ctx| ctx.bucket)
+        .or_else(|| {
+            req.uri()
+                .path()
+                .trim_start_matches('/')
+                .split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+
+    if let (Some(index), Some(bucket_name)) = (cors_index, bucket.as_deref())
+        && index.get_rules(bucket_name).is_some()
+    {
+        let origin = req
+            .headers()
+            .get(http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let req_method = req
+            .headers()
+            .get(http::header::ACCESS_CONTROL_REQUEST_METHOD)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("GET");
+        let req_headers: Vec<String> = req
+            .headers()
+            .get(http::header::ACCESS_CONTROL_REQUEST_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(m) = index.match_preflight(bucket_name, origin, req_method, &req_headers) {
+            let mut builder = http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header("Access-Control-Allow-Origin", m.allowed_origin)
+                .header("Access-Control-Allow-Methods", m.allowed_methods.join(", "))
+                .header(
+                    "Vary",
+                    "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+                );
+            if !m.allowed_headers.is_empty() {
+                builder =
+                    builder.header("Access-Control-Allow-Headers", m.allowed_headers.join(", "));
+            }
+            if !m.expose_headers.is_empty() {
+                builder =
+                    builder.header("Access-Control-Expose-Headers", m.expose_headers.join(", "));
+            }
+            if let Some(max_age) = m.max_age_seconds {
+                builder = builder.header("Access-Control-Max-Age", max_age.to_string());
+            }
+            return builder
+                .body(S3ResponseBody::empty())
+                .expect("bucket CORS preflight response should be valid");
+        }
+        return http::Response::builder()
+            .status(http::StatusCode::FORBIDDEN)
+            .header("Content-Type", "application/xml")
+            .header("x-rustack-cors-denied", "1")
+            .body(S3ResponseBody::from_string(
+                "<Error><Code>AccessForbidden</Code><Message>CORSResponse: This CORS request is \
+                 not allowed.</Message></Error>",
+            ))
+            .expect("bucket CORS forbidden response should be valid");
+    }
+
+    cors_preflight_response()
+}
+
+/// Produce a default permissive CORS preflight response when no bucket rules exist.
 fn cors_preflight_response() -> http::Response<S3ResponseBody> {
     http::Response::builder()
         .status(http::StatusCode::OK)
@@ -432,17 +518,21 @@ fn add_common_headers(
         http::header::HeaderValue::from_static("RustackS3"),
     );
 
-    // CORS headers for all responses
-    headers.insert(
-        "Access-Control-Allow-Origin",
-        http::header::HeaderValue::from_static("*"),
-    );
-    headers.insert(
-        "Access-Control-Expose-Headers",
-        http::header::HeaderValue::from_static(
-            "x-amz-request-id, x-amz-id-2, x-amz-version-id, ETag, x-amz-delete-marker",
-        ),
-    );
+    // Preserve bucket-specific CORS headers (or explicit CORS rejection) set earlier;
+    // otherwise apply permissive development defaults.
+    let cors_denied = headers.remove("x-rustack-cors-denied").is_some();
+    if !cors_denied {
+        headers
+            .entry("Access-Control-Allow-Origin")
+            .or_insert_with(|| http::header::HeaderValue::from_static("*"));
+        headers
+            .entry("Access-Control-Expose-Headers")
+            .or_insert_with(|| {
+                http::header::HeaderValue::from_static(
+                    "x-amz-request-id, x-amz-id-2, x-amz-version-id, ETag, x-amz-delete-marker",
+                )
+            });
+    }
 
     response
 }

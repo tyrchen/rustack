@@ -1125,11 +1125,13 @@ impl RustackSecretsManager {
             )
         })?;
 
+        let secret_string = self.unseal_string(version.secret_string.clone())?;
+
         Ok(SecretValueEntry {
             arn: Some(record.arn.clone()),
             name: Some(record.name.clone()),
             version_id: Some(version.version_id.clone()),
-            secret_string: version.secret_string.clone(),
+            secret_string,
             secret_binary: version
                 .secret_binary
                 .as_ref()

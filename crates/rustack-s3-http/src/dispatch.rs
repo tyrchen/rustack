@@ -43,6 +43,12 @@ pub trait S3Handler: Send + Sync + 'static {
         Box::pin(async move { Err(S3Error::not_implemented(ctx.operation.as_str())) })
     }
 
+    /// Return the bucket CORS index if supported by this handler, enabling
+    /// per-bucket CORS preflight and response header evaluation.
+    fn cors_index(&self) -> Option<&rustack_s3_core::cors::CorsIndex> {
+        None
+    }
+
     /// Handle an S3 operation and produce an HTTP response.
     ///
     /// The implementor receives the identified operation, raw HTTP parts, and body,

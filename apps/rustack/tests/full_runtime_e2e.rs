@@ -3,7 +3,7 @@
 //! Spawns real isolated `rustack` server binaries on ephemeral ports and
 //! exercises all core AWS services, cross-service event meshes, deterministic
 //! `SimClock` & chaos controls, cryptographic auth/KMS boundaries, PartiQL,
-//! Step Functions optimized integrations, and CLI tooling (48 orthogonal tests).
+//! Step Functions optimized integrations, and CLI tooling (108 orthogonal tests).
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -23,4 +23,10 @@ mod e2e {
     mod suite_05_workflows;
     mod suite_06_identity_crypto;
     mod suite_07_control_cli;
+    mod suite_08_dynamodb_deep;
+    mod suite_09_s3_cloudfront_deep;
+    mod suite_10_messaging_deep;
+    mod suite_11_compute_workflows_deep;
+    mod suite_12_identity_gateway_crypto_deep;
+    mod suite_13_chaos_physics_control_deep;
 }

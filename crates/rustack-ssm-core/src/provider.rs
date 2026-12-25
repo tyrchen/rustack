@@ -106,6 +106,29 @@ impl RustackSsm {
         Ok(())
     }
 
+    fn maybe_decrypt_history(
+        &self,
+        entry: &mut rustack_ssm_model::types::ParameterHistory,
+        with_decryption: bool,
+    ) -> Result<(), SsmError> {
+        if !with_decryption
+            || entry.parameter_type.as_deref() != Some("SecureString")
+            || self.kms_crypto.is_none()
+        {
+            return Ok(());
+        }
+        if let (Some(crypto), Some(val)) = (self.kms_crypto.as_ref(), entry.value.as_deref()) {
+            let plain = crypto.decrypt(val).map_err(|reason| {
+                SsmError::with_message(
+                    SsmErrorCode::InternalServerError,
+                    format!("KMS decryption failed: {reason}"),
+                )
+            })?;
+            entry.value = Some(plain);
+        }
+        Ok(())
+    }
+
     /// Export SSM Parameter Store state for runtime snapshots.
     #[must_use]
     pub fn export_snapshot(&self) -> ParameterStoreSnapshot {
@@ -268,7 +291,7 @@ impl RustackSsm {
 
         let recursive = input.recursive.unwrap_or(false);
 
-        let (parameters, next_token) = self.store.get_parameters_by_path(
+        let (mut parameters, next_token) = self.store.get_parameters_by_path(
             &input.path,
             recursive,
             &input.parameter_filters,
@@ -277,6 +300,10 @@ impl RustackSsm {
             &self.config.default_region,
             &self.config.default_account_id,
         )?;
+        let decrypt = input.with_decryption.unwrap_or(false);
+        for param in &mut parameters {
+            self.maybe_decrypt_param(param, decrypt)?;
+        }
 
         Ok(GetParametersByPathOutput {
             parameters,
@@ -351,11 +378,15 @@ impl RustackSsm {
             .unwrap_or(DEFAULT_DESCRIBE_MAX_RESULTS)
             .clamp(1, MAX_DESCRIBE_MAX_RESULTS) as usize;
 
-        let (parameters, next_token) = self.store.get_parameter_history(
+        let (mut parameters, next_token) = self.store.get_parameter_history(
             &input.name,
             max_results,
             input.next_token.as_deref(),
         )?;
+        let decrypt = input.with_decryption.unwrap_or(false);
+        for entry in &mut parameters {
+            self.maybe_decrypt_history(entry, decrypt)?;
+        }
 
         Ok(GetParameterHistoryOutput {
             parameters,

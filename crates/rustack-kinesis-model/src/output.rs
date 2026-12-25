@@ -49,7 +49,7 @@ pub struct GetRecordsOutput {
     pub millis_behind_latest: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_shard_iterator: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub records: Vec<Record>,
 }
 
