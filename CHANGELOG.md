@@ -2,6 +2,52 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.13.0](https://github.com/tyrchen/rustack/compare/v0.12.2...v0.13.0) - 2026-12-24
+
+### Features
+
+- **DynamoDB Streams auto-wiring & bounded ring buffer**: Automatically link
+  `dynamodbstreams` whenever `dynamodb` is enabled (opt-out via
+  `DYNAMODB_DISABLE_STREAMS=true`), add O(1) ARN lookup, bounded per-shard
+  trimming (100k records / 24h) returning `TrimmedDataAccessException`,
+  `UpdateTable` stream toggles, and TTL `userIdentity` propagation (#114).
+- **DynamoDB TTL reaper, empty-partition GC & admin endpoints**: Reclaim empty
+  partitions on item delete, run a per-table `TtlIndex` background reaper
+  (supporting `ttl = 1` tombstones and `RUSTACK_TTL_MODE=aws_delayed|eager`),
+  and expose `GET /_rustack/admin/stats` and `POST /_rustack/admin/reset` (#114).
+- **DynamoDB exact `ReturnConsumedCapacity` & real sparse GSI/LSI**: Compute
+  accurate RCU/WCU across all 10 data-plane operations (including index deltas
+  and 2x transaction cost); maintain dedicated sparse in-memory GSI and LSI
+  indexes with `KEYS_ONLY`/`INCLUDE`/`ALL` projections, `Scan(IndexName)`,
+  `Select=ALL_PROJECTED_ATTRIBUTES`, GSI `ConsistentRead=true` rejection, live
+  `item_count`/`index_size_bytes`, and `UpdateTable` GSI create/update/delete (#114).
+- **Opt-in chaos fault injection (`/_rustack/faults`)**: Zero-overhead control
+  plane enabled via `--enable-faults` or `RUSTACK_ENABLE_FAULTS=true`, supporting
+  AWS DynamoDB JSON & S3 XML errors (`TransactionConflict`, `SlowDown`, etc.),
+  `Delay`, `TruncateBody`, and DynamoDB `PartialBatch` (`UnprocessedItems` /
+  `UnprocessedKeys`) (#114).
+- **S3 conditional multipart completion & copy preconditions**: Enforce
+  `If-Match`/`If-None-Match` atomically on `CompleteMultipartUpload` and
+  `CopySourceIf*` + destination write preconditions on `CopyObject` (#114).
+
+### Performance
+
+- **DynamoDB concurrency & zero-alloc hot paths**: Upgrade `operation_gate` to
+  `RwLock` with 512-stripe sorted `KeyLockStripes`, inline pure read/query/describe
+  fast-paths, stack-allocated `NormalizedNumber`, cached `StoredItem.size_bytes`,
+  streaming `O(log N + K)` `Query`/`Scan`, and single-parse expressions (#114).
+- **S3 memory-first adaptive buffering & single-pass checksums**: Add global
+  `S3MemoryBudget` (512 MiB default, `S3_MEMORY_BUDGET_BYTES`) with lazy disk
+  spill (> 512 KiB) and async unlink, compute only required checksums on
+  `PutObject`, `O(log N + K)` `BTreeMap::range` delimiter jumping for
+  `ListObjects`, and single-lock `DeleteObjects` — delivering 3.15x S3 PUT,
+  2.42x S3 GET, 30.2x batch delete, and 157x GSI query speedups (#114).
+
+### Fixes
+
+- Return HTTP `206 Partial Content` for S3 `GetObject` and `HeadObject` `Range`
+  responses and enforce RFC 9110 read preconditions on both GET and HEAD (#114).
+
 ## [0.12.2](https://github.com/tyrchen/rustack/compare/v0.12.1...v0.12.2) - 2026-11-20
 
 ### Fixes

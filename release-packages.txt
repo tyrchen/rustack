@@ -11,8 +11,10 @@ rustack-cloudwatch-http
 rustack-core
 rustack-dynamodb-core
 rustack-dynamodb-http
+rustack-dynamodb-model
 rustack-dynamodbstreams-core
 rustack-dynamodbstreams-http
+rustack-dynamodbstreams-model
 rustack-events-core
 rustack-events-http
 rustack-iam-core

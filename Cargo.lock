@@ -3223,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-cli"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-cloudfront-dataplane"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "bytes",
  "dashmap",
@@ -3444,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-core"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodb-core"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3513,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodb-model"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3525,7 +3525,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodbstreams-core"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4048,7 +4048,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-s3-core"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4085,7 +4085,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-s3-http"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "bytes",
  "chrono",
