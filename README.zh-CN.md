@@ -8,7 +8,7 @@
 [![crates.io](https://img.shields.io/crates/v/rustack-cli?color=orange)](https://crates.io/crates/rustack-cli)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![AWS 服务](https://img.shields.io/badge/AWS%20Services-33%20全生命周期闭环-0071E3)](https://tyrchen.github.io/rustack/services.html?lang=zh)
-[![黑盒 E2E](https://img.shields.io/badge/Black--Box%20E2E-1%2C609%20全部通过-1B7A4E)](https://tyrchen.github.io/rustack/?lang=zh)
+[![黑盒 E2E](https://img.shields.io/badge/Black--Box%20E2E-1%2C616%20全部通过-1B7A4E)](https://tyrchen.github.io/rustack/?lang=zh)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](rust-toolchain.toml)
 
 **一个纯 Rust 单二进制的 AWS 本地数字孪生、高并发压测与混沌工程 5.0 平台——在 `http://127.0.0.1:4566` 背后原生托管 33 个全生命周期闭环 AWS 服务，全仓 `#![forbid(unsafe_code)]`，内置全统一确定性 `SimClock` 时间旅行、微秒级内存热快照、AWS 热分区物理节流引擎、FinOps 成本归因以及带实时 X-Ray 依赖拓扑图的全宽嵌入式 Chaos Studio 5.0 Web 工作台。**
@@ -21,9 +21,9 @@ Rustack 让团队无需支付云端测试费用、无需忍受笨重的 Docker �
 
 | 核心支柱 | 覆盖能力 | 工程与测试保障 | 详细文档 |
 | :--- | :--- | :--- | :--- |
-| **33 项 AWS 服务（9 维全生命周期闭环）** | **存储与数据库**：S3（条件删除 `If-Match`/`x-amz-if-match-size`/`DeleteObjects`、分段 `partNumber` 精确切片、跨桶实时复制 Replication、S3 Select SQL EventStream、Object Lock、Lifecycle、预签名 URL）、DynamoDB（稀疏 GSI/LSI、事务、PartiQL `ExecuteStatement`/`BatchExecuteStatement`/`ExecuteTransaction`、备份/恢复/PITR、S3 导出导入）、DynamoDB Streams · **消息与数据管道**：SQS（FIFO、DLQ、`StartMessageMoveTask` 重驱）、SNS、EventBridge、EventBridge Scheduler、EventBridge Pipes、Kinesis、Data Firehose（GZIP 刷盘 S3）、SES · **计算、边缘与 GenAI**：Lambda（Native/Docker + 热重载开发桥 + Function URL + `InvokeWithResponseStream` + Alias 权重灰度路由）、Step Functions（ASL + `RedriveExecution` + `TestState`）、API Gateway v1 & v2（HTTP/WebSocket + JWT + API Key 配额限流）、CloudFront、Route 53（Hosted Zones、健康检查、`TestDNSAnswer` 联动区域黑洞自动切流）、Bedrock Runtime（Converse/Stream、工具调用、Agent 混沌、`ApplyGuardrail`）、Bedrock Agent Runtime（本地 KB `Retrieve`、`RetrieveAndGenerate` 引用、`InvokeAgent` EventStream 与 RAG 混沌） · **安全、身份与运维**：IAM（`--iam-mode enforce`）、STS、KMS（RFC 5480 EC/RSA）、Cognito 用户池（RS256 JWKS + 热轮转）、Cognito Identity Pools（JWT 换临时 STS 凭证）、SSM、Secrets Manager（双阶段轮转）、CloudWatch 指标与告警、CloudWatch Logs、AWS X-Ray（融合网关实时 `ServiceGraph`）、AWS FIS、AWS AppConfig（渐进灰度 + 告警联动自动回滚） | 全部 33 个规范服务均通过自动化 **9 维全生命周期闭环** 契约校验（`GET /_rustack/lifecycle` 返回 `closed: true`, `closureGaps: []`）与 **1,609 项正交黑盒运行时 E2E 测试** | [33 服务矩阵 ↗](https://tyrchen.github.io/rustack/services.html?lang=zh) |
+| **33 项 AWS 服务（9 维全生命周期闭环）** | **存储与数据库**：S3（条件删除 `If-Match`/`x-amz-if-match-size`/`DeleteObjects`、分段 `partNumber` 精确切片、跨桶实时复制 Replication、S3 Select SQL EventStream、Object Lock、Lifecycle、预签名 URL）、DynamoDB（稀疏 GSI/LSI、事务、PartiQL `ExecuteStatement`/`BatchExecuteStatement`/`ExecuteTransaction`、备份/恢复/PITR、S3 导出导入）、DynamoDB Streams · **消息与数据管道**：SQS（FIFO、DLQ、`StartMessageMoveTask` 重驱）、SNS、EventBridge、EventBridge Scheduler、EventBridge Pipes、Kinesis、Data Firehose（GZIP 刷盘 S3）、SES · **计算、边缘与 GenAI**：Lambda（Native/Docker + 热重载开发桥 + Function URL + `InvokeWithResponseStream` + Alias 权重灰度路由）、Step Functions（ASL + `RedriveExecution` + `TestState`）、API Gateway v1 & v2（HTTP/WebSocket + JWT + API Key 配额限流）、CloudFront、Route 53（Hosted Zones、健康检查、`TestDNSAnswer` 联动区域黑洞自动切流）、Bedrock Runtime（Converse/Stream、工具调用、Agent 混沌、`ApplyGuardrail`）、Bedrock Agent Runtime（本地 KB `Retrieve`、`RetrieveAndGenerate` 引用、`InvokeAgent` EventStream 与 RAG 混沌） · **安全、身份与运维**：IAM（`--iam-mode enforce`）、STS、KMS（RFC 5480 EC/RSA）、Cognito 用户池（RS256 JWKS + 热轮转）、Cognito Identity Pools（JWT 换临时 STS 凭证）、SSM、Secrets Manager（双阶段轮转）、CloudWatch 指标与告警、CloudWatch Logs、AWS X-Ray（融合网关实时 `ServiceGraph`）、AWS FIS、AWS AppConfig（渐进灰度 + 告警联动自动回滚） | 全部 33 个规范服务均通过自动化 **9 维全生命周期闭环** 契约校验（`GET /_rustack/lifecycle` 返回 `closed: true`, `closureGaps: []`，31/31 全状态服务支持 `reset()`）、S3/DynamoDB/SQS 状态属性模型检验（`proptest`）与 **1,616 项正交黑盒运行时 E2E 测试** | [33 服务矩阵 ↗](https://tyrchen.github.io/rustack/services.html?lang=zh) |
 | **Chaos 5.0 混沌引擎与自动探索器 2.0** | **并发竞态、凭证轮转与动态故障**：`BarrierRace`（微秒级确定性并发碰撞栅栏，稳定暴露 TOCTOU/丢更新/超卖）、`CredentialExpiry`（真实 `ExpiredTokenException`/`ExpiredToken`）、Cognito JWKS 热轮转与 Secrets Manager 双阶段轮转混沌、`MetastableOverload`（亚稳态并发过载迟滞坍塌）、`StaleConnectionReset`（Keep-Alive 连接池毒化）、`RegionReadOnly` / `RegionBlackout`（原生联动 Route 53 自动故障转移）、`FaultWaveform`（`RampUp`/`Sawtooth`/`Spike`）、`DependencyOutage`、`PostExecution`、`StaleRead`、`ClockSkew`、`PoisonPill`、`SqsLeaseExpiryRace`、`PartialBatch`、L4 `AcceptReset`/`TcpReset`/`Blackhole`/`BandwidthThrottle` · **确定性切点探索器 2.0**：`rustack chaos explore` 组合热快照 + `SimClock` + 异步语义切点 + **Delta-Debugging 自动收缩（Shrinking）**，导出最小 `.rustack-repro` 复现包 · **AWS FIS 与 GameDay CLI**：原生 `/experimentTemplates` + `/experiments` 接口及 `rustack gameday run` 韧性评分卡 CI 门禁 | **空闲零开销**（单次 `Relaxed` 原子读快路径放行）；10ms 内稳定触发并发竞态并自动收缩最小反例 | [Chaos 5.0 指南 ↗](https://tyrchen.github.io/rustack/chaos.html?lang=zh) |
-| **物理引擎、`SimClock`、热快照与 FinOps** | **全仓统一 `SimClock`**：一键冻结、倒带或跨越数小时/数天，同步驱动 DynamoDB TTL、S3 Lifecycle/Object Lock、SQS 可见性与 FIFO 去重、SNS FIFO 去重、KMS 待删除过期、STS/Cognito JWT 过期、Scheduler 定时触发、Firehose 刷盘与 AppConfig 灰度推进 · **AWS 物理节流引擎**：DynamoDB 单分区 WCU/RCU 令牌桶（`GET /_rustack/physics/hot-partitions`）、S3 前缀限流与对数正态长尾延迟（`instant` / `aws_realistic` / `aws_stressed`） · **热快照与状态 Diff**：微秒级内存快照保存/恢复/差异比对（`/_rustack/snapshots/hot/{a}/diff/{b}`） · **FinOps 与 Chaos Studio 5.0**：30 天预测账单（USD）归因、What-If 成本优化与带实时 SVG X-Ray 服务依赖拓扑图的全宽内置工作台 `/_rustack/ui` | 单个 `rustack` 二进制集成开环抗协调遗漏压测与基线对比门禁 `rustack bench --rate <RPS> --compare-baseline`、`doctor`、`env`、`replay` 与 `deploy` | [CLI 与 API 参考 ↗](https://tyrchen.github.io/rustack/api.html?lang=zh) |
+| **11 服务热快照、6 服务命名空间、`--strict-aws` 与 FinOps** | **全仓统一 `SimClock`**：一键冻结、倒带或跨越数小时/数天，同步驱动 33 项服务时间语义 · **AWS 物理节流引擎与 `--strict-aws` 严格对齐**：单分区 WCU/RCU 令牌桶、S3 前缀限流、对数正态长尾延迟；开启 `--strict-aws` 自动启用生产硬限制（如 SQS 整批 256 KiB 上限、DynamoDB 16 MiB 批写与严格 S3 DNS 桶名）并默认开启 `--iam-mode enforce` + `aws_realistic` 物理延迟 · **11 服务热快照与 6 服务多租户命名空间**：微秒级原子快照/回滚覆盖 DynamoDB、Streams、S3、SSM、SQS、IAM、Lambda、Secrets Manager、Route 53、Bedrock Agent 与 Cognito Identity；`X-Rustack-Namespace` 零拷贝隔离覆盖 S3、DynamoDB、Streams、SSM、Secrets Manager 与 SQS · **FinOps 与 Chaos Studio 5.0**：30 天预测账单（USD）归因与全宽内置工作台 `/_rustack/ui` | 单个 `rustack` 二进制集成 `rustack bench --rate <RPS> --compare-baseline`、`rustack terraform-override`、`doctor`、`env`、`replay`、`deploy` 与零样板 Rust 测试启动器 `rustack_cli::harness::RustackTestServer` | [CLI 与 API 参考 ↗](https://tyrchen.github.io/rustack/api.html?lang=zh) |
 
 ---
 
@@ -37,9 +37,6 @@ cargo install rustack-cli
 
 # 从源码安装（Rust 2024 edition）
 cargo install --git https://github.com/tyrchen/rustack rustack-cli
-
-# 或使用 Docker 运行
-docker run --rm -p 127.0.0.1:4566:4566 ghcr.io/tyrchen/rustack:latest
 ```
 
 ### 2. 启动并一键对接任意 AWS SDK / CLI
@@ -75,8 +72,11 @@ rustack chaos explore \
   --faults post_exec_500,pre_exec_503 \
   --output-repro ./bug-repro.json
 
-# 运行开环恒定到达率（防 Coordinated Omission）高并发压测
-rustack bench --workload ddb-batch --concurrency 32 --duration 15 --rate 10000
+# 一键生成覆盖全部 33 项服务的 Terraform override.tf
+rustack terraform-override --output override.tf
+
+# 开启生产严格模式（严格 AWS 硬限制 + IAM enforce + 真实物理延迟）
+rustack --strict-aws --enable-faults
 ```
 
 ---
@@ -101,7 +101,7 @@ rustack/
 │                    # CLI 子命令（bench / chaos / gameday / replay / deploy / doctor）、
 │                    # Bedrock 2.0 + Agent Runtime / X-Ray / Route 53 / Cognito Identity /
 │                    # FIS / Scheduler / APIGW v1 / Firehose / Pipes / AppConfig
-│                    # 以及 10 组共 1,609 项黑盒运行时 E2E 测试
+│                    # 以及 11 组共 1,616 项黑盒运行时 E2E 测试
 ├── crates/          # 核心引擎（`rustack-core`, `rustack-auth`）及各服务独立 model/http/core crate
 │                    # （S3, DynamoDB, Streams, SQS, SNS, Events, Lambda, Step Functions,
 │                    #   KMS, IAM, STS, SSM, Secrets Manager, CloudWatch, Logs, Kinesis, SES,

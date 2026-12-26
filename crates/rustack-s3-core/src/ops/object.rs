@@ -2379,12 +2379,13 @@ mod tests {
                                     ..Default::default()
                                 })
                                 .await;
-                            if model.contains_key(&key) {
+                            if let std::collections::btree_map::Entry::Vacant(e) = model.entry(key)
+                            {
+                                let etag = res.unwrap().e_tag.expect("etag present");
+                                e.insert((body, etag));
+                            } else {
                                 let err = res.unwrap_err();
                                 assert_eq!(err.code, S3ErrorCode::PreconditionFailed);
-                            } else {
-                                let etag = res.unwrap().e_tag.expect("etag present");
-                                model.insert(key, (body, etag));
                             }
                         }
                         S3ModelOp::Get(k) => {
@@ -2423,8 +2424,7 @@ mod tests {
                             let key = format!("k{k}");
                             let expected_etag = model
                                 .get(&key)
-                                .map(|(_, e)| e.clone())
-                                .unwrap_or_else(|| "\"missing\"".to_owned());
+                                .map_or_else(|| "\"missing\"".to_owned(), |(_, e)| e.clone());
                             let res = s3
                                 .handle_delete_object(DeleteObjectInput {
                                     bucket: "prop-bucket".to_owned(),

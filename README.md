@@ -8,7 +8,7 @@
 [![crates.io](https://img.shields.io/crates/v/rustack-cli?color=orange)](https://crates.io/crates/rustack-cli)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![AWS Services](https://img.shields.io/badge/AWS%20Services-33%20Closed%20Lifecycle-0071E3)](https://tyrchen.github.io/rustack/services.html)
-[![Runtime E2E](https://img.shields.io/badge/Black--Box%20E2E-1%2C609%20Passing-1B7A4E)](https://tyrchen.github.io/rustack/)
+[![Runtime E2E](https://img.shields.io/badge/Black--Box%20E2E-1%2C616%20Passing-1B7A4E)](https://tyrchen.github.io/rustack/)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](rust-toolchain.toml)
 
 **A single-binary, pure-Rust AWS digital twin, high-concurrency benchmark engine, and Chaos Engineering 5.0 platform — hosting 33 canonical AWS services behind `http://127.0.0.1:4566` with `#![forbid(unsafe_code)]`, deterministic `SimClock` time-travel, microsecond hot snapshots, AWS physics throttling, FinOps cost attribution, and an embedded Chaos Studio 5.0 Web UI with a live X-Ray Service Dependency Graph.**
@@ -21,9 +21,9 @@ Rustack lets you test real AWS SDK, CLI, and IaC applications at native speed wi
 
 | Pillar | What's Included | Highlights | Docs |
 | :--- | :--- | :--- | :--- |
-| **33 AWS Services (9-Dimension Closure)** | **Storage & Data**: S3 (Conditional Deletes `If-Match`/`x-amz-if-match-size`/`DeleteObjects`, Multipart `partNumber` slicing, CRR Bucket Replication, S3 Select SQL EventStream, Object Lock, Lifecycle, Presigned URLs), DynamoDB (Sparse GSI/LSI, Transactions, PartiQL `ExecuteStatement`/`BatchExecuteStatement`/`ExecuteTransaction`, Backup/Restore/PITR, S3 `ExportTableToPointInTime`/`ImportTable`), DynamoDB Streams · **Messaging & Pipelines**: SQS (FIFO, DLQ, `StartMessageMoveTask`), SNS, EventBridge, EventBridge Scheduler, EventBridge Pipes, Kinesis, Data Firehose (GZIP -> S3), SES · **Compute, Edge & GenAI**: Lambda (Native/Docker + Hot-Reload Dev Bridge + Function URLs + `InvokeWithResponseStream` + Alias Weighted Canary Routing), Step Functions (ASL + `RedriveExecution` + `TestState`), API Gateway v1 & v2 (HTTP/WebSocket + JWT + API Key Quotas), CloudFront, Route 53 (Hosted Zones, Health Checks, `TestDNSAnswer` with live `RegionBlackout` failover), Bedrock Runtime (Converse/Stream, Tool Calling, Agent Chaos, `ApplyGuardrail`), Bedrock Agent Runtime (local KB `Retrieve`, `RetrieveAndGenerate` citations, `InvokeAgent` EventStream & RAG Chaos) · **Security, Identity & Ops**: IAM (`--iam-mode enforce`), STS, KMS (RFC 5480 EC/RSA), Cognito User Pools (RS256 JWKS + live key rotation), Cognito Identity Pools (JWT -> temporary STS credentials), SSM, Secrets Manager (dual-stage rotation), CloudWatch Metrics/Alarms, CloudWatch Logs, AWS X-Ray (fused live `ServiceGraph`), AWS FIS, AWS AppConfig (Progressive Rollout + Alarm Auto-Rollback) | Every single service passes an automated **9-dimension full lifecycle closure** contract (`GET /_rustack/lifecycle` -> `closed: true`, `closureGaps: []`) and **1,609 orthogonal black-box runtime E2E tests** | [33 Services Matrix ↗](https://tyrchen.github.io/rustack/services.html) |
+| **33 AWS Services (9-Dimension Closure)** | **Storage & Data**: S3 (Conditional Deletes `If-Match`/`x-amz-if-match-size`/`DeleteObjects`, Multipart `partNumber` slicing, CRR Bucket Replication, S3 Select SQL EventStream, Object Lock, Lifecycle, Presigned URLs), DynamoDB (Sparse GSI/LSI, Transactions, PartiQL `ExecuteStatement`/`BatchExecuteStatement`/`ExecuteTransaction`, Backup/Restore/PITR, S3 `ExportTableToPointInTime`/`ImportTable`), DynamoDB Streams · **Messaging & Pipelines**: SQS (FIFO, DLQ, `StartMessageMoveTask`), SNS, EventBridge, EventBridge Scheduler, EventBridge Pipes, Kinesis, Data Firehose (GZIP -> S3), SES · **Compute, Edge & GenAI**: Lambda (Native/Docker + Hot-Reload Dev Bridge + Function URLs + `InvokeWithResponseStream` + Alias Weighted Canary Routing), Step Functions (ASL + `RedriveExecution` + `TestState`), API Gateway v1 & v2 (HTTP/WebSocket + JWT + API Key Quotas), CloudFront, Route 53 (Hosted Zones, Health Checks, `TestDNSAnswer` with live `RegionBlackout` failover), Bedrock Runtime (Converse/Stream, Tool Calling, Agent Chaos, `ApplyGuardrail`), Bedrock Agent Runtime (local KB `Retrieve`, `RetrieveAndGenerate` citations, `InvokeAgent` EventStream & RAG Chaos) · **Security, Identity & Ops**: IAM (`--iam-mode enforce`), STS, KMS (RFC 5480 EC/RSA), Cognito User Pools (RS256 JWKS + live key rotation), Cognito Identity Pools (JWT -> temporary STS credentials), SSM, Secrets Manager (dual-stage rotation), CloudWatch Metrics/Alarms, CloudWatch Logs, AWS X-Ray (fused live `ServiceGraph`), AWS FIS, AWS AppConfig (Progressive Rollout + Alarm Auto-Rollback) | Every single service passes an automated **9-dimension full lifecycle closure** contract (`GET /_rustack/lifecycle` -> `closed: true`, `closureGaps: []`, `31/31` stateful services resettable), stateful `proptest` reference-model checking across S3/DynamoDB/SQS, and **1,616 orthogonal black-box runtime E2E tests** | [33 Services Matrix ↗](https://tyrchen.github.io/rustack/services.html) |
 | **Chaos Engineering 5.0 & Auto-Explorer 2.0** | **Concurrency, Auth & Dynamic Faults**: `BarrierRace` (deterministic microsecond concurrency collision barrier for TOCTOU/lost-update/oversell races), `CredentialExpiry` (`ExpiredTokenException`/`ExpiredToken`), Cognito JWKS hot-rotation & Secrets Manager dual-stage rotation chaos, `MetastableOverload` (hysteresis concurrency collapse), `StaleConnectionReset` (Keep-Alive pool poisoning), `RegionReadOnly` / `RegionBlackout` (coupled to Route 53 DNS failover), `FaultWaveform` (`RampUp` / `Sawtooth` / `Spike`), `DependencyOutage`, `PostExecution`, `StaleRead`, `ClockSkew`, `PoisonPill`, `SqsLeaseExpiryRace`, `PartialBatch`, L4 `AcceptReset` / `TcpReset` / `Blackhole` / `BandwidthThrottle` · **Deterministic Cutpoint Explorer 2.0**: `rustack chaos explore` combines Hot Snapshots + `SimClock` + semantic cutpoints + **Delta-Debugging Shrinking** (`--combo-size`, `--shrink`) to minimize failing fault sets into `.rustack-repro` bundles · **AWS FIS & GameDay CLI**: Native `/experimentTemplates` + `/experiments` API and `rustack gameday run` with Resilience Scorecard CI gates | **Zero overhead when idle** (single `Relaxed` atomic fast-path load); reproduces concurrency races in <10ms and discovers non-idempotent bugs automatically | [Chaos 5.0 Guide ↗](https://tyrchen.github.io/rustack/chaos.html) |
-| **Physics, `SimClock`, Snapshots & FinOps** | **Unified `SimClock`**: Freeze, rewind, or jump hours/days deterministically across DynamoDB TTL, S3 Lifecycle/Object Lock, SQS visibility/FIFO dedup, SNS FIFO dedup, KMS `PendingDeletion`, STS/Cognito JWT expiry, EventBridge Scheduler, Firehose flush intervals, and AppConfig rollouts · **AWS Physics Engine**: Per-partition DynamoDB WCU/RCU token buckets (`GET /_rustack/physics/hot-partitions`), S3 prefix limits, and Log-Normal tail latency (`instant`, `aws_realistic`, `aws_stressed`) · **Hot Snapshots & State Diff**: Microsecond in-memory take/restore/diff (`/_rustack/snapshots/hot/{a}/diff/{b}`) · **FinOps & Chaos Studio 5.0**: Live projected 30-day USD bill attribution, What-If optimizer, and full-width embedded Web Inspector with live SVG X-Ray Service Dependency Graph at `/_rustack/ui` | Single `rustack` binary with built-in open-loop `rustack bench --rate <RPS> --compare-baseline`, `rustack doctor`, `rustack env`, `rustack replay`, and `rustack deploy` | [CLI & API Reference ↗](https://tyrchen.github.io/rustack/api.html) |
+| **Hot Snapshots (11 Services), Namespaces (6 Services), `--strict-aws` & FinOps** | **Unified `SimClock`**: Freeze, rewind, or jump hours/days deterministically across all 33 services · **AWS Physics Engine & `--strict-aws`**: Per-partition DynamoDB WCU/RCU token buckets (`GET /_rustack/physics/hot-partitions`), S3 prefix limits, Log-Normal tail latency, plus `--strict-aws` production alignment (enforces AWS hard limits like SQS 256 KiB batch total & strict S3 DNS bucket rules, defaulting `--iam-mode enforce` + `aws_realistic` physics) · **11-Service Hot Snapshots & 6-Service `X-Rustack-Namespace`**: Microsecond in-memory atomic take/restore/diff across DynamoDB, Streams, S3, SSM, SQS, IAM, Lambda, Secrets Manager, Route 53, Bedrock Agent, and Cognito Identity; zero-overhead tenant isolation across S3, DynamoDB, Streams, SSM, Secrets Manager, and SQS · **FinOps & Chaos Studio 5.0**: Live projected 30-day USD bill attribution, What-If optimizer, and full-width embedded Web Inspector with live SVG X-Ray Service Dependency Graph at `/_rustack/ui` | Single `rustack` binary with built-in `rustack bench --rate <RPS> --compare-baseline`, `rustack terraform-override`, `rustack doctor`, `rustack env`, `rustack replay`, `rustack deploy`, and `rustack_cli::harness::RustackTestServer` | [CLI & API Reference ↗](https://tyrchen.github.io/rustack/api.html) |
 
 ---
 
@@ -37,9 +37,6 @@ cargo install rustack-cli
 
 # From source (Rust 2024 edition)
 cargo install --git https://github.com/tyrchen/rustack rustack-cli
-
-# Or run via Docker
-docker run --rm -p 127.0.0.1:4566:4566 ghcr.io/tyrchen/rustack:latest
 ```
 
 ### 2. Boot & Point Any AWS SDK / CLI at Rustack
@@ -75,8 +72,11 @@ rustack chaos explore \
   --faults post_exec_500,pre_exec_503 \
   --output-repro ./bug-repro.json
 
-# Run open-loop anti-Coordinated-Omission benchmarks
-rustack bench --workload ddb-batch --concurrency 32 --duration 15 --rate 10000
+# Generate a drop-in Terraform override.tf for all 33 services
+rustack terraform-override --output override.tf
+
+# Run with strict AWS production limits + IAM enforce + realistic physics
+rustack --strict-aws --enable-faults
 ```
 
 ---
@@ -101,7 +101,7 @@ rustack/
 │                    # CLI subcommands (bench, chaos, gameday, replay, deploy, doctor),
 │                    # Bedrock 2.0 + Agent Runtime, X-Ray, Route 53, Cognito Identity Pools,
 │                    # FIS, Scheduler, APIGW v1, Firehose, Pipes, AppConfig,
-│                    # and 1,609 black-box runtime E2E tests across 10 suites
+│                    # and 1,616 black-box runtime E2E tests across 11 suites
 ├── crates/          # Core runtime (`rustack-core`, `rustack-auth`) plus dedicated model/http/core
 │                    # crates for S3, DynamoDB, Streams, SQS, SNS, Events, Lambda, Step Functions,
 │                    # KMS, IAM, STS, SSM, Secrets Manager, CloudWatch, Logs, Kinesis, SES,

@@ -8435,11 +8435,11 @@ mod tests {
                             condition_expression: Some("attribute_not_exists(pk)".to_owned()),
                             ..Default::default()
                         });
-                        if model.contains_key(&pk) {
-                            assert!(res.is_err());
-                        } else {
+                        if let std::collections::btree_map::Entry::Vacant(e) = model.entry(pk) {
                             res.unwrap();
-                            model.insert(pk, val);
+                            e.insert(val);
+                        } else {
+                            assert!(res.is_err());
                         }
                     }
                     DdbModelOp::Get(k) => {

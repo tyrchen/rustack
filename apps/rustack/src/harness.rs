@@ -227,18 +227,16 @@ impl RustackTestServer {
         Ok(())
     }
 
-    /// Capture an in-memory named hot snapshot via `POST /_rustack/snapshots/hot`.
+    /// Capture an in-memory named hot snapshot via `POST /_rustack/snapshots/hot/{name}/take`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or returns a non-200 status.
+    /// Returns an error if the request fails or returns a non-2xx status.
     pub async fn take_hot_snapshot(&self, name: &str) -> Result<Value> {
-        let payload = serde_json::json!({ "name": name }).to_string();
-        let (status, body) = self
-            .raw_http("POST", "/_rustack/snapshots/hot", Some(&payload))
-            .await?;
+        let path = format!("/_rustack/snapshots/hot/{name}/take");
+        let (status, body) = self.raw_http("POST", &path, None).await?;
         anyhow::ensure!(
-            status == 200,
+            (200..300).contains(&status),
             "take_hot_snapshot failed with HTTP {status}: {body}"
         );
         serde_json::from_str(&body).context("parse hot snapshot response JSON")
