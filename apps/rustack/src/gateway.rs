@@ -76,10 +76,139 @@ struct Capability {
     execution: &'static str,
 }
 
+/// Precomputed L1-cache-resident O(1) service dispatch index eliminating
+/// 33-router linear scans on hot AWS JSON, SigV4 Query, and S3 data-plane requests.
+///
+/// Every fast-path hit is verified with a single `services[idx].matches(req)` check
+/// and falls back seamlessly to standard ordered linear matching if declined.
+#[derive(Debug, Default, Clone, Copy)]
+struct RouteDispatchTable {
+    dynamodb: Option<usize>,
+    dynamodbstreams: Option<usize>,
+    sqs: Option<usize>,
+    ssm: Option<usize>,
+    stepfunctions: Option<usize>,
+    events: Option<usize>,
+    logs: Option<usize>,
+    kms: Option<usize>,
+    kinesis: Option<usize>,
+    secretsmanager: Option<usize>,
+    cloudwatch: Option<usize>,
+    cognito_idp: Option<usize>,
+    cognito_identity: Option<usize>,
+    firehose: Option<usize>,
+    iam: Option<usize>,
+    sts: Option<usize>,
+    sns: Option<usize>,
+    ses: Option<usize>,
+    s3: Option<usize>,
+}
+
+impl RouteDispatchTable {
+    fn from_services(services: &[Box<dyn ServiceRouter>]) -> Self {
+        let mut table = Self::default();
+        for (idx, svc) in services.iter().enumerate() {
+            match svc.name() {
+                "dynamodb" => table.dynamodb = Some(idx),
+                "dynamodbstreams" => table.dynamodbstreams = Some(idx),
+                "sqs" => table.sqs = Some(idx),
+                "ssm" => table.ssm = Some(idx),
+                "stepfunctions" => table.stepfunctions = Some(idx),
+                "events" => table.events = Some(idx),
+                "logs" => table.logs = Some(idx),
+                "kms" => table.kms = Some(idx),
+                "kinesis" => table.kinesis = Some(idx),
+                "secretsmanager" => table.secretsmanager = Some(idx),
+                "cloudwatch" => table.cloudwatch = Some(idx),
+                "cognito-idp" => table.cognito_idp = Some(idx),
+                "cognito-identity" => table.cognito_identity = Some(idx),
+                "firehose" => table.firehose = Some(idx),
+                "iam" => table.iam = Some(idx),
+                "sts" => table.sts = Some(idx),
+                "sns" => table.sns = Some(idx),
+                "ses" => table.ses = Some(idx),
+                "s3" => table.s3 = Some(idx),
+                _ => {}
+            }
+        }
+        table
+    }
+
+    #[inline]
+    fn fast_candidate(&self, req: &http::Request<Incoming>) -> Option<usize> {
+        self.fast_candidate_parts(req.headers(), req.uri().path())
+    }
+
+    #[inline]
+    fn fast_candidate_parts(&self, headers: &http::HeaderMap, path: &str) -> Option<usize> {
+        if let Some(target) = headers.get("x-amz-target").and_then(|v| v.to_str().ok()) {
+            let prefix = target.split_once('.').map_or(target, |(p, _)| p);
+            return match prefix {
+                p if p.starts_with("DynamoDB_") => self.dynamodb,
+                p if p.starts_with("DynamoDBStreams_") => self.dynamodbstreams,
+                "AmazonSQS" => self.sqs,
+                "AmazonSSM" => self.ssm,
+                "AWSStepFunctions" => self.stepfunctions,
+                "AWSEvents" => self.events,
+                "Logs_20140328" => self.logs,
+                "TrentService" => self.kms,
+                "Kinesis_20131202" => self.kinesis,
+                "secretsmanager" => self.secretsmanager,
+                "GraniteServiceVersion20100801" => self.cloudwatch,
+                "AWSCognitoIdentityProviderService" => self.cognito_idp,
+                "AWSCognitoIdentityService" => self.cognito_identity,
+                "Firehose_20150804" => self.firehose,
+                _ => None,
+            };
+        }
+        if let Some(auth) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+            && let Some(rest) = auth.split("Credential=").nth(1)
+            && let Some(svc) = rest.split('/').nth(3)
+        {
+            return match svc {
+                "iam" => self.iam,
+                "sts" => self.sts,
+                "sns" => self.sns,
+                "ses" | "email" => self.ses,
+                "monitoring" => self.cloudwatch,
+                "s3" => {
+                    if path.starts_with("/_aws/")
+                        || path.starts_with("/2020-05-31/")
+                        || path.starts_with("/2013-04-01/")
+                        || path.starts_with("/lambda-url/")
+                        || path.starts_with("/restapis/")
+                    {
+                        None
+                    } else {
+                        self.s3
+                    }
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
+    #[inline]
+    fn resolve(
+        &self,
+        services: &[Box<dyn ServiceRouter>],
+        req: &http::Request<Incoming>,
+    ) -> Option<usize> {
+        if let Some(idx) = self.fast_candidate(req)
+            && services.get(idx).is_some_and(|svc| svc.matches(req))
+        {
+            return Some(idx);
+        }
+        services.iter().position(|service| service.matches(req))
+    }
+}
+
 /// Routable services with shared process-level in-flight admission and simulation control plane.
 #[derive(Clone)]
 pub(crate) struct GatewayService {
     services: Arc<Vec<Box<dyn ServiceRouter>>>,
+    dispatch: RouteDispatchTable,
     admission: Arc<Semaphore>,
     budgets: RuntimeBudgets,
     state: Arc<RuntimeStatus>,
@@ -91,6 +220,7 @@ pub(crate) struct GatewayService {
 
 impl GatewayService {
     pub(crate) fn new(services: Vec<Box<dyn ServiceRouter>>) -> Self {
+        let dispatch = RouteDispatchTable::from_services(&services);
         let budgets = rustack_core::settings::budgets();
         let workers = Arc::new(RuntimeWorkers::default());
         let control = Arc::new(ControlPlane {
@@ -108,6 +238,7 @@ impl GatewayService {
         });
         Self {
             services: Arc::new(services),
+            dispatch,
             admission: Arc::new(Semaphore::new(budgets.requests)),
             budgets,
             state: Arc::new(RuntimeStatus {
@@ -407,10 +538,7 @@ impl Service<http::Request<Incoming>> for GatewayService {
         };
 
         let started = Instant::now();
-        let selected_idx = self
-            .services
-            .iter()
-            .position(|service| service.matches(&req));
+        let selected_idx = self.dispatch.resolve(&self.services, &req);
         let selected = selected_idx.map(|idx| &self.services[idx]);
         let selected_name = selected.map(|service| service.name());
         if selected_name == Some("s3") {
@@ -1868,6 +1996,61 @@ mod tests {
         let _ = body.collect().await?;
         assert_eq!(admission.available_permits(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn test_should_resolve_o1_dispatch_candidates_for_targets_and_sigv4() {
+        let table = RouteDispatchTable {
+            dynamodb: Some(0),
+            sqs: Some(1),
+            stepfunctions: Some(2),
+            iam: Some(3),
+            s3: Some(32),
+            ..RouteDispatchTable::default()
+        };
+
+        let mut h = http::HeaderMap::new();
+        h.insert(
+            "x-amz-target",
+            "DynamoDB_20120810.BatchWriteItem".parse().unwrap(),
+        );
+        assert_eq!(table.fast_candidate_parts(&h, "/"), Some(0));
+
+        h.insert("x-amz-target", "AmazonSQS.SendMessage".parse().unwrap());
+        assert_eq!(table.fast_candidate_parts(&h, "/"), Some(1));
+
+        h.insert(
+            "x-amz-target",
+            "AWSStepFunctions.StartExecution".parse().unwrap(),
+        );
+        assert_eq!(table.fast_candidate_parts(&h, "/"), Some(2));
+
+        let mut sig_s3 = http::HeaderMap::new();
+        sig_s3.insert(
+            AUTHORIZATION,
+            "AWS4-HMAC-SHA256 Credential=test/20261226/us-east-1/s3/aws4_request, \
+             SignedHeaders=host, Signature=ab"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            table.fast_candidate_parts(&sig_s3, "/my-bucket/key"),
+            Some(32)
+        );
+        assert_eq!(
+            table.fast_candidate_parts(&sig_s3, "/_aws/cloudfront/d1/"),
+            None
+        );
+
+        let mut sig_iam = http::HeaderMap::new();
+        sig_iam.insert(
+            AUTHORIZATION,
+            "AWS4-HMAC-SHA256 Credential=test/20261226/us-east-1/iam/aws4_request, \
+             SignedHeaders=host, Signature=ab"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(table.fast_candidate_parts(&sig_iam, "/"), Some(3));
     }
 }
 
