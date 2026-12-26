@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.18.0](https://github.com/tyrchen/rustack/compare/v0.17.0...v0.18.0) - 2026-12-25
+
+### Features
+
+- **Rustack V7 Architecture Evolution — Chaos 4.0 & Auto-Explorer, Firehose/Pipes/AppConfig, Deep S3/DDB/Lambda, Bilingual Docs & GitHub Pages (#127)**:
+  - **Chaos Engineering 4.0 & `rustack chaos explore`**: Added `FaultAction::MetastableOverload` (hysteresis concurrency collapse with nonlinear queueing latency and 503 load-shedding until concurrency recovers below `recoveryThreshold`), `FaultAction::StaleConnectionReset` (per-connection Keep-Alive pool poisoning), `FaultAction::RegionReadOnly` & `FaultAction::RegionBlackout` (regional failover drills), and `rustack chaos explore` (deterministic cutpoint explorer combining Hot Snapshots + `RequestRecorder` + single-hit `PostExecution`/`PreExecution` injection to catch non-idempotent bugs and export minimal `.rustack-repro` bundles).
+  - **3 New Canonical Services (26 -> 29 Full Lifecycle Closed)**:
+    - **Amazon Data Firehose (`ServiceId::Firehose`, `firehose`)**: AWS JSON 1.1 (`Firehose_20150804.*`), `SimClock` buffering, pure-Rust RFC 1952 `GZIP` compression, and automatic flush to real local S3 buckets.
+    - **Amazon EventBridge Pipes (`ServiceId::Pipes`, `pipes`)**: REST-JSON (`/v1/pipes/{Name}`), SQS source -> JSON `FilterCriteria` -> optional Lambda enrichment (partial batch failure preservation) -> SQS/SNS/EventBridge/Firehose targets.
+    - **AWS AppConfig (`ServiceId::AppConfig`, `appconfig` + `appconfigdata`)**: Control plane + `/sessions` & `/configuration` data plane, `SimClock` progressive rollouts, and automatic CloudWatch Alarm rollback (`ROLLED_BACK`).
+  - **Deep S3, DynamoDB & Lambda Capabilities**:
+    - **S3**: `PutBucketReplication`/`GetBucketReplication`/`DeleteBucketReplication` with live cross-bucket object replication and `x-amz-replication-status` (`COMPLETED`/`REPLICA`), plus `SelectObjectContent` pure-Rust SQL filtering over JSON/CSV encoded in standard AWS EventStream CRC32 binary frames.
+    - **DynamoDB**: PartiQL `ExecuteTransaction` with full index-consistent atomic rollback on failure, plus `ExportTableToPointInTime`/`DescribeExport`/`ListExports`/`ImportTable`/`DescribeImport` bridged directly to local S3 buckets.
+    - **Lambda**: `InvokeWithResponseStream` (`POST /2021-11-15/functions/{name}/response-streaming-invocations`) returning standard AWS EventStream `PayloadChunk` + `InvokeComplete` frames, plus deterministic low-discrepancy weighted canary routing for `RoutingConfig.AdditionalVersionWeights`.
+  - **Chaos Studio 4.0, Bilingual README & Tensa-Style GitHub Pages**: Upgraded embedded full-width `/_rustack/ui` to Chaos Studio 4.0 with Chaos 4.0 actions and Firehose/Pipes/AppConfig telemetry; refreshed `README.md`, added `README.zh-CN.md`, and launched a 4-page bilingual light/dark GitHub Pages site (`docs/`) with `.github/workflows/pages.yml`.
+  - **29-Service Full Lifecycle Closure & 1,599 E2E Tests**: All 29 canonical `ServiceId`s verified healthy and 100% lifecycle-closed (`closed: true`, `closureGaps: []`) across 1,599 black-box runtime E2E tests.
+
 ## [0.17.0](https://github.com/tyrchen/rustack/compare/v0.16.0...v0.17.0) - 2026-12-25
 
 ### Features
