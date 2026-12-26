@@ -70,6 +70,13 @@ struct HealthCheckRecord {
     manual_unhealthy: bool,
 }
 
+/// In-memory hot snapshot of Route 53 hosted zones and health checks.
+#[derive(Debug, Clone)]
+pub(crate) struct Route53Snapshot {
+    zones: Vec<(String, HostedZoneRecord)>,
+    health_checks: Vec<(String, HealthCheckRecord)>,
+}
+
 /// Pure-Rust Amazon Route 53 provider with live `RegionBlackout` failover coupling.
 #[derive(Debug)]
 pub(crate) struct RustackRoute53 {
@@ -91,6 +98,35 @@ impl RustackRoute53 {
     pub(crate) fn reset(&self) {
         self.zones.clear();
         self.health_checks.clear();
+    }
+
+    /// Export an in-memory hot snapshot of all hosted zones and health checks.
+    #[must_use]
+    pub(crate) fn export_snapshot(&self) -> Route53Snapshot {
+        Route53Snapshot {
+            zones: self
+                .zones
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            health_checks: self
+                .health_checks
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    /// Restore all hosted zones and health checks from a hot snapshot.
+    pub(crate) fn import_snapshot(&self, snapshot: Route53Snapshot) {
+        self.zones.clear();
+        self.health_checks.clear();
+        for (k, v) in snapshot.zones {
+            self.zones.insert(k, v);
+        }
+        for (k, v) in snapshot.health_checks {
+            self.health_checks.insert(k, v);
+        }
     }
 
     /// Override a health check's live health state (used by Chaos Studio & admin drills).

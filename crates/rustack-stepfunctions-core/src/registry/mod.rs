@@ -81,6 +81,8 @@ pub enum RegistryCommand {
     Tag(StateMachineArn, Tags),
     /// Atomically remove keys; values in the validated Tags map are ignored.
     Untag(StateMachineArn, Tags),
+    /// Stop active executions and wipe all state machines, executions, and name claims.
+    Reset,
 }
 impl fmt::Debug for RegistryCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -572,7 +574,7 @@ impl RegistryCommand {
             Self::Execution(arn) | Self::Stop(arn, _) | Self::Redrive(arn) => {
                 arn.machine().check(scope)
             }
-            Self::Machines => Ok(()),
+            Self::Machines | Self::Reset => Ok(()),
         }
     }
 }

@@ -48,6 +48,14 @@ struct IdentityRecord {
     subject: Option<String>,
 }
 
+/// In-memory hot snapshot of Cognito Identity Pools and federated identities.
+#[derive(Debug, Clone)]
+pub(crate) struct CognitoIdentitySnapshot {
+    pools: Vec<(String, IdentityPoolRecord)>,
+    identities: Vec<(String, IdentityRecord)>,
+    subject_to_identity: Vec<((String, String), String)>,
+}
+
 /// Pure-Rust Amazon Cognito Identity Pools provider.
 #[derive(Debug)]
 pub(crate) struct RustackCognitoIdentity {
@@ -74,6 +82,44 @@ impl RustackCognitoIdentity {
         self.pools.clear();
         self.identities.clear();
         self.subject_to_identity.clear();
+    }
+
+    /// Export an in-memory hot snapshot of all identity pools and identities.
+    #[must_use]
+    pub(crate) fn export_snapshot(&self) -> CognitoIdentitySnapshot {
+        CognitoIdentitySnapshot {
+            pools: self
+                .pools
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            identities: self
+                .identities
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            subject_to_identity: self
+                .subject_to_identity
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    /// Restore identity pools and identities from a hot snapshot.
+    pub(crate) fn import_snapshot(&self, snapshot: CognitoIdentitySnapshot) {
+        self.pools.clear();
+        self.identities.clear();
+        self.subject_to_identity.clear();
+        for (k, v) in snapshot.pools {
+            self.pools.insert(k, v);
+        }
+        for (k, v) in snapshot.identities {
+            self.identities.insert(k, v);
+        }
+        for (k, v) in snapshot.subject_to_identity {
+            self.subject_to_identity.insert(k, v);
+        }
     }
 
     /// Telemetry summary for `/_rustack/admin/stats`.

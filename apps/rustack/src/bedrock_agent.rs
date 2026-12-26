@@ -80,6 +80,12 @@ struct KnowledgeBaseState {
     chaos: KbChaosConfig,
 }
 
+/// In-memory hot snapshot of Bedrock Agent Knowledge Bases.
+#[derive(Debug, Clone)]
+pub(crate) struct BedrockAgentSnapshot {
+    kbs: Vec<(String, KnowledgeBaseState)>,
+}
+
 /// Pure-Rust Amazon Bedrock Agent Runtime provider.
 #[derive(Debug, Default)]
 pub(crate) struct RustackBedrockAgent {
@@ -98,6 +104,26 @@ impl RustackBedrockAgent {
         self.kbs.clear();
         self.retrievals_total.store(0, Ordering::Relaxed);
         self.agent_invocations_total.store(0, Ordering::Relaxed);
+    }
+
+    /// Export an in-memory hot snapshot of all knowledge bases.
+    #[must_use]
+    pub(crate) fn export_snapshot(&self) -> BedrockAgentSnapshot {
+        BedrockAgentSnapshot {
+            kbs: self
+                .kbs
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    /// Restore all knowledge bases from a hot snapshot.
+    pub(crate) fn import_snapshot(&self, snapshot: BedrockAgentSnapshot) {
+        self.kbs.clear();
+        for (k, v) in snapshot.kbs {
+            self.kbs.insert(k, v);
+        }
     }
 
     /// Seed or update documents and RAG chaos config for a Knowledge Base.

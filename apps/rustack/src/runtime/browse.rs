@@ -213,17 +213,30 @@ impl RuntimeWorkers {
         serde_json::json!({ "queueCount": 0, "queues": [] })
     }
 
-    /// Delete all DynamoDB tables and S3 buckets belonging to a validated isolated
-    /// `X-Rustack-Namespace`, returning `(deleted_tables, deleted_buckets)`.
+    /// Delete all DynamoDB tables, S3 buckets, SSM parameters, Secrets Manager
+    /// secrets, and SQS queues belonging to a validated isolated `X-Rustack-Namespace`,
+    /// returning `(deleted_tables, deleted_buckets)`.
     #[cfg_attr(
-        not(any(feature = "dynamodb", feature = "s3")),
+        not(any(
+            feature = "dynamodb",
+            feature = "s3",
+            feature = "ssm",
+            feature = "secretsmanager",
+            feature = "sqs"
+        )),
         allow(clippy::unused_self)
     )]
     pub(crate) fn cleanup_namespace(&self, ns: &str) -> (usize, usize) {
         let Ok(validated) = NamespaceName::parse(ns) else {
             return (0, 0);
         };
-        #[cfg(not(any(feature = "dynamodb", feature = "s3")))]
+        #[cfg(not(any(
+            feature = "dynamodb",
+            feature = "s3",
+            feature = "ssm",
+            feature = "secretsmanager",
+            feature = "sqs"
+        )))]
         let _ = validated;
         #[cfg(feature = "dynamodb")]
         let deleted_tables = self.dynamodb.as_ref().map_or(0, |d| {
@@ -239,6 +252,19 @@ impl RuntimeWorkers {
             .map_or(0, |s| s.delete_buckets_with_prefix(&validated.s3_prefix()));
         #[cfg(not(feature = "s3"))]
         let deleted_buckets = 0usize;
+
+        #[cfg(feature = "ssm")]
+        if let Some(ssm) = &self.ssm {
+            let _ = ssm.delete_namespace_prefix(&validated.ssm_prefix());
+        }
+        #[cfg(feature = "secretsmanager")]
+        if let Some(sm) = &self.secretsmanager {
+            let _ = sm.delete_namespace_prefix(&validated.secret_prefix());
+        }
+        #[cfg(feature = "sqs")]
+        if let Some(sqs) = &self.sqs {
+            let _ = sqs.delete_namespace_prefix(&validated.sqs_prefix());
+        }
 
         (deleted_tables, deleted_buckets)
     }

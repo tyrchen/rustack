@@ -2284,6 +2284,11 @@ fn build_services_with_runtime(
         }
         providers.register_workflows(workflow.archive);
         workers.workflows = Some(workflow.status);
+        workers.register_resettable(
+            rustack_core::ServiceId::StepFunctions,
+            Arc::clone(&workflow.api),
+            rustack_cli::stepfunctions_api::StepFunctionsApi::reset_state,
+        );
         let http = StepFunctionsHttpService::new(workflow.api, config);
         services.insert(0, Box::new(service::StepFunctionsServiceRouter::new(http)));
         Some(workflow.owner)

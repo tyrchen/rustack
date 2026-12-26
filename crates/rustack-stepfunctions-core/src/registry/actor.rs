@@ -399,6 +399,7 @@ impl State {
     fn next_uuid(&mut self) -> Result<String, RegistryError> {
         self.io.ready.pop_front().ok_or(RegistryError::Unavailable)
     }
+    #[allow(clippy::too_many_lines)]
     fn command(&mut self, command: &RegistryCommand) -> Result<RegistryResult, RegistryError> {
         match command {
             RegistryCommand::Create(name, definition, role, tags) => {
@@ -492,6 +493,19 @@ impl State {
                     _permit: permit,
                 });
                 Ok(RegistryResult::Tags(current.tags.value.clone()))
+            }
+            RegistryCommand::Reset => {
+                let reason = crate::TaskFailure(crate::ExecutionFailure::fields(
+                    Some("Rustack.AdminReset".to_owned()),
+                    Some("Execution stopped by admin reset".to_owned()),
+                ));
+                for entry in self.executions.records.values() {
+                    entry.record.handle.request_stop(reason.clone());
+                }
+                self.executions.records.clear();
+                self.executions.claims.clear();
+                self.resources.machines.clear();
+                Ok(RegistryResult::Deleted)
             }
         }
     }

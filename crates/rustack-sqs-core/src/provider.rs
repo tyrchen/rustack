@@ -149,6 +149,23 @@ impl RustackSqs {
         self.move_tasks.clear();
     }
 
+    /// Delete all SQS queues whose name begins with `prefix` (namespace cleanup).
+    #[must_use]
+    pub fn delete_namespace_prefix(&self, prefix: &str) -> usize {
+        let keys: Vec<String> = self
+            .queues
+            .iter()
+            .filter(|e| e.key().starts_with(prefix))
+            .map(|e| e.key().clone())
+            .collect();
+        let count = keys.len();
+        for key in keys {
+            self.queues.remove(&key);
+            self.queue_policies.remove(&key);
+        }
+        count
+    }
+
     /// Synchronously look up the raw JSON `Policy` attribute for a queue by name
     /// (used by live IAM resource-policy evaluation).
     #[must_use]
