@@ -80,6 +80,13 @@ pub(crate) struct FirehoseStreamSummary {
 }
 
 /// Pure-Rust Amazon Data Firehose runtime provider.
+/// In-memory hot snapshot of Data Firehose delivery streams.
+#[derive(Debug, Clone)]
+pub(crate) struct FirehoseSnapshot {
+    streams: Vec<(String, DeliveryStream)>,
+    seq: u64,
+}
+
 pub(crate) struct RustackFirehose {
     region: String,
     account_id: String,
@@ -118,6 +125,25 @@ impl RustackFirehose {
     pub(crate) fn reset(&self) {
         self.streams.clear();
         self.seq.store(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn export_snapshot(&self) -> FirehoseSnapshot {
+        FirehoseSnapshot {
+            streams: self
+                .streams
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            seq: self.seq.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn import_snapshot(&self, snapshot: FirehoseSnapshot) {
+        self.streams.clear();
+        for (k, v) in snapshot.streams {
+            self.streams.insert(k, v);
+        }
+        self.seq.store(snapshot.seq, Ordering::Relaxed);
     }
 
     /// Snapshot summary of all delivery streams for Inspector / Chaos Studio.

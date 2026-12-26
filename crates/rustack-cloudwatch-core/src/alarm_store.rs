@@ -5,6 +5,19 @@ use rustack_cloudwatch_model::types::{
     AlarmHistoryItem, CompositeAlarm, Dimension, MetricAlarm, Tag,
 };
 
+/// In-memory snapshot of CloudWatch alarms, history, and tags.
+#[derive(Debug, Clone)]
+pub struct AlarmStoreSnapshot {
+    /// Metric alarms keyed by name.
+    pub metric_alarms: Vec<(String, MetricAlarm)>,
+    /// Composite alarms keyed by name.
+    pub composite_alarms: Vec<(String, CompositeAlarm)>,
+    /// Alarm history keyed by alarm name.
+    pub history: Vec<(String, Vec<AlarmHistoryItem>)>,
+    /// Tags keyed by ARN.
+    pub tags: Vec<(String, Vec<Tag>)>,
+}
+
 /// Alarm store holding all alarm configurations and current state.
 #[derive(Debug)]
 pub struct AlarmStore {
@@ -36,6 +49,50 @@ impl AlarmStore {
         self.composite_alarms.clear();
         self.history.clear();
         self.tags.clear();
+    }
+
+    /// Export a point-in-time snapshot of all alarms, history, and tags.
+    #[must_use]
+    pub fn export_snapshot(&self) -> AlarmStoreSnapshot {
+        AlarmStoreSnapshot {
+            metric_alarms: self
+                .metric_alarms
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            composite_alarms: self
+                .composite_alarms
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            history: self
+                .history
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            tags: self
+                .tags
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    /// Replace alarms, history, and tags from a snapshot.
+    pub fn import_snapshot(&self, snapshot: AlarmStoreSnapshot) {
+        self.clear();
+        for (k, v) in snapshot.metric_alarms {
+            self.metric_alarms.insert(k, v);
+        }
+        for (k, v) in snapshot.composite_alarms {
+            self.composite_alarms.insert(k, v);
+        }
+        for (k, v) in snapshot.history {
+            self.history.insert(k, v);
+        }
+        for (k, v) in snapshot.tags {
+            self.tags.insert(k, v);
+        }
     }
 
     /// Store a metric alarm (insert or update).

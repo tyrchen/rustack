@@ -68,7 +68,7 @@ fn resolve_page_size(limit: Option<i32>) -> usize {
 // Internal state types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct LogGroupRecord {
     name: String,
     arn: String,
@@ -82,7 +82,7 @@ struct LogGroupRecord {
     stored_bytes: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct LogStreamRecord {
     name: String,
     arn: String,
@@ -94,14 +94,14 @@ struct LogStreamRecord {
     events: Vec<StoredLogEvent>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct StoredLogEvent {
     timestamp: i64,
     message: String,
     ingestion_time: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct MetricFilterRecord {
     name: String,
     filter_pattern: String,
@@ -110,7 +110,7 @@ struct MetricFilterRecord {
     creation_time: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SubscriptionFilterRecord {
     name: String,
     filter_pattern: String,
@@ -121,14 +121,14 @@ struct SubscriptionFilterRecord {
     creation_time: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ResourcePolicyRecord {
     name: String,
     policy_document: String,
     last_updated_time: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct DestinationRecord {
     name: String,
     target_arn: String,
@@ -138,7 +138,7 @@ struct DestinationRecord {
     creation_time: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct QueryDefinitionRecord {
     query_definition_id: String,
     name: String,
@@ -150,6 +150,15 @@ struct QueryDefinitionRecord {
 // ---------------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------------
+
+/// In-memory hot snapshot of CloudWatch Logs groups, streams, events, and policies.
+#[derive(Debug, Clone)]
+pub struct LogsSnapshot {
+    groups: Vec<(String, LogGroupRecord)>,
+    resource_policies: Vec<(String, ResourcePolicyRecord)>,
+    destinations: Vec<(String, DestinationRecord)>,
+    query_definitions: Vec<(String, QueryDefinitionRecord)>,
+}
 
 /// CloudWatch Logs provider with `DashMap`-based in-memory storage.
 #[derive(Debug)]
@@ -180,6 +189,50 @@ impl RustackLogs {
         self.resource_policies.clear();
         self.destinations.clear();
         self.query_definitions.clear();
+    }
+
+    /// Export an in-memory snapshot of all log groups, streams, events, and policies.
+    #[must_use]
+    pub fn export_snapshot(&self) -> LogsSnapshot {
+        LogsSnapshot {
+            groups: self
+                .groups
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            resource_policies: self
+                .resource_policies
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            destinations: self
+                .destinations
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            query_definitions: self
+                .query_definitions
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    /// Restore CloudWatch Logs state from a previously exported snapshot.
+    pub fn import_snapshot(&self, snapshot: LogsSnapshot) {
+        self.reset();
+        for (k, v) in snapshot.groups {
+            self.groups.insert(k, v);
+        }
+        for (k, v) in snapshot.resource_policies {
+            self.resource_policies.insert(k, v);
+        }
+        for (k, v) in snapshot.destinations {
+            self.destinations.insert(k, v);
+        }
+        for (k, v) in snapshot.query_definitions {
+            self.query_definitions.insert(k, v);
+        }
     }
 
     fn log_group_arn(&self, name: &str) -> String {

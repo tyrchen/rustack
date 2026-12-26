@@ -237,6 +237,46 @@ impl StepFunctionsApi {
         let _ = self.registry.submit(RegistryCommand::Reset);
     }
 
+    /// Capture an in-memory hot snapshot of all registered Step Functions state machines.
+    ///
+    /// # Errors
+    /// Returns an error if the registry actor is closed or unavailable.
+    pub async fn export_hot_snapshot(
+        &self,
+    ) -> Result<Vec<rustack_stepfunctions_core::MachineSnapshot>, String> {
+        let mut receipt = self
+            .registry
+            .submit(RegistryCommand::Machines)
+            .map_err(|err| format!("stepfunctions export submit failed: {err}"))?;
+        let result = receipt
+            .wait(Instant::now() + Duration::from_secs(5))
+            .await
+            .map_err(|err| format!("stepfunctions export wait failed: {err}"))?;
+        match result {
+            rustack_stepfunctions_core::RegistryResult::Machines(machines) => Ok(machines),
+            _ => Err("unexpected registry reply for Machines".to_owned()),
+        }
+    }
+
+    /// Restore Step Functions state machines from an in-memory hot snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if the registry actor is closed or unavailable.
+    pub async fn import_hot_snapshot(
+        &self,
+        machines: Vec<rustack_stepfunctions_core::MachineSnapshot>,
+    ) -> Result<(), String> {
+        let mut receipt = self
+            .registry
+            .submit(RegistryCommand::ImportMachines(machines))
+            .map_err(|err| format!("stepfunctions import submit failed: {err}"))?;
+        let _ = receipt
+            .wait(Instant::now() + Duration::from_secs(5))
+            .await
+            .map_err(|err| format!("stepfunctions import wait failed: {err}"))?;
+        Ok(())
+    }
+
     /// Start an execution directly from an internal service bridge (e.g., EventBridge).
     ///
     /// # Errors

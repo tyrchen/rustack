@@ -7,6 +7,15 @@ use dashmap::DashMap;
 
 use crate::topic::TopicRecord;
 
+/// In-memory hot snapshot of SNS topics and reverse subscription index.
+#[derive(Debug, Clone)]
+pub struct TopicStoreSnapshot {
+    /// Topic records keyed by ARN.
+    pub topics: Vec<(String, TopicRecord)>,
+    /// Subscription ARN -> topic ARN reverse index.
+    pub subscription_index: Vec<(String, String)>,
+}
+
 /// Thread-safe topic store using `DashMap` for concurrent access.
 #[derive(Debug)]
 pub struct TopicStore {
@@ -30,6 +39,34 @@ impl TopicStore {
     pub fn clear(&self) {
         self.topics.clear();
         self.subscription_index.clear();
+    }
+
+    /// Export a point-in-time snapshot of all SNS topics and subscriptions.
+    #[must_use]
+    pub fn export_snapshot(&self) -> TopicStoreSnapshot {
+        TopicStoreSnapshot {
+            topics: self
+                .topics
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            subscription_index: self
+                .subscription_index
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    /// Restore SNS topics and subscriptions from a snapshot.
+    pub fn import_snapshot(&self, snapshot: TopicStoreSnapshot) {
+        self.clear();
+        for (k, v) in snapshot.topics {
+            self.topics.insert(k, v);
+        }
+        for (k, v) in snapshot.subscription_index {
+            self.subscription_index.insert(k, v);
+        }
     }
 
     /// Get a read-only reference to a topic.

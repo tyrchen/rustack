@@ -123,6 +123,22 @@ pub(crate) struct AppConfigSummary {
 }
 
 /// Pure-Rust AWS `AppConfig` & `AppConfigData` runtime provider.
+/// In-memory hot snapshot of AWS AppConfig state.
+#[derive(Debug, Clone)]
+pub(crate) struct AppConfigSnapshot {
+    apps: Vec<(String, AppRecord)>,
+    envs: Vec<((String, String), EnvRecord)>,
+    profiles: Vec<((String, String), ProfileRecord)>,
+    versions: Vec<((String, String, u32), HostedVersion)>,
+    version_seqs: Vec<((String, String), u32)>,
+    strategies: Vec<(String, StrategyRecord)>,
+    deployments: Vec<((String, String, u32), DeploymentRecord)>,
+    deployment_seqs: Vec<((String, String), u32)>,
+    active_config: Vec<((String, String, String), u32)>,
+    sessions: Vec<(String, ConfigSession)>,
+    id_seq: u32,
+}
+
 pub(crate) struct RustackAppConfig {
     apps: DashMap<String, AppRecord>,
     envs: DashMap<(String, String), EnvRecord>,
@@ -194,6 +210,97 @@ impl RustackAppConfig {
         self.active_config.clear();
         self.sessions.clear();
         self.id_seq.store(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn export_snapshot(&self) -> AppConfigSnapshot {
+        AppConfigSnapshot {
+            apps: self
+                .apps
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            envs: self
+                .envs
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            profiles: self
+                .profiles
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            versions: self
+                .versions
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            version_seqs: self
+                .version_seqs
+                .iter()
+                .map(|e| (e.key().clone(), *e.value()))
+                .collect(),
+            strategies: self
+                .strategies
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            deployments: self
+                .deployments
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            deployment_seqs: self
+                .deployment_seqs
+                .iter()
+                .map(|e| (e.key().clone(), *e.value()))
+                .collect(),
+            active_config: self
+                .active_config
+                .iter()
+                .map(|e| (e.key().clone(), *e.value()))
+                .collect(),
+            sessions: self
+                .sessions
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            id_seq: self.id_seq.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn import_snapshot(&self, snapshot: AppConfigSnapshot) {
+        self.reset();
+        for (k, v) in snapshot.apps {
+            self.apps.insert(k, v);
+        }
+        for (k, v) in snapshot.envs {
+            self.envs.insert(k, v);
+        }
+        for (k, v) in snapshot.profiles {
+            self.profiles.insert(k, v);
+        }
+        for (k, v) in snapshot.versions {
+            self.versions.insert(k, v);
+        }
+        for (k, v) in snapshot.version_seqs {
+            self.version_seqs.insert(k, v);
+        }
+        for (k, v) in snapshot.strategies {
+            self.strategies.insert(k, v);
+        }
+        for (k, v) in snapshot.deployments {
+            self.deployments.insert(k, v);
+        }
+        for (k, v) in snapshot.deployment_seqs {
+            self.deployment_seqs.insert(k, v);
+        }
+        for (k, v) in snapshot.active_config {
+            self.active_config.insert(k, v);
+        }
+        for (k, v) in snapshot.sessions {
+            self.sessions.insert(k, v);
+        }
+        self.id_seq.store(snapshot.id_seq, Ordering::Relaxed);
     }
 
     /// Return high-level summary for Inspector / Chaos Studio.

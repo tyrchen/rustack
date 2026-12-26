@@ -91,6 +91,13 @@ struct ExperimentState {
 }
 
 /// Stateful pure-Rust AWS Fault Injection Service provider.
+/// In-memory hot snapshot of AWS FIS templates and experiments.
+#[derive(Debug, Clone)]
+pub(crate) struct FisSnapshot {
+    templates: Vec<(String, ExperimentTemplateRecord)>,
+    experiments: Vec<(String, ExperimentRecord)>,
+}
+
 #[derive(Debug)]
 pub(crate) struct RustackFis {
     region: String,
@@ -121,6 +128,31 @@ impl RustackFis {
         }
         self.experiments.clear();
         self.templates.clear();
+    }
+
+    pub(crate) fn export_snapshot(&self) -> FisSnapshot {
+        FisSnapshot {
+            templates: self
+                .templates
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            experiments: self
+                .experiments
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn import_snapshot(&self, snapshot: FisSnapshot) {
+        self.reset();
+        for (k, v) in snapshot.templates {
+            self.templates.insert(k, v);
+        }
+        for (k, v) in snapshot.experiments {
+            self.experiments.insert(k, v);
+        }
     }
 
     fn handle_request(&self, method: &Method, path: &str, body: &Value) -> (StatusCode, Value) {

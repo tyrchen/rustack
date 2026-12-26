@@ -46,6 +46,23 @@ impl EmailStore {
         id
     }
 
+    /// Export all captured emails for hot snapshots.
+    #[must_use]
+    pub fn export_entries(&self) -> Vec<(String, SentEmail)> {
+        self.emails
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect()
+    }
+
+    /// Replace captured emails from a snapshot.
+    pub fn import_entries(&self, entries: Vec<(String, SentEmail)>) {
+        self.emails.clear();
+        for (k, v) in entries {
+            self.emails.insert(k, v);
+        }
+    }
+
     /// Query emails with optional filters.
     #[must_use]
     pub fn query(&self, filter_id: Option<&str>, filter_source: Option<&str>) -> Vec<SentEmail> {

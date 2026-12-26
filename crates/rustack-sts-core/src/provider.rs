@@ -79,6 +79,17 @@ impl RustackSts {
         self.state.reset(&self.config);
     }
 
+    /// Export an in-memory snapshot of STS credentials and sessions.
+    #[must_use]
+    pub fn export_snapshot(&self) -> crate::state::StsSnapshot {
+        self.state.export_snapshot()
+    }
+
+    /// Restore STS credentials and sessions from a snapshot.
+    pub fn import_snapshot(&self, snapshot: crate::state::StsSnapshot) {
+        self.state.import_snapshot(snapshot);
+    }
+
     /// Return a reference to the underlying STS credential & session state.
     #[must_use]
     pub fn state(&self) -> &StsState {

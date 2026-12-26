@@ -37,6 +37,23 @@ impl DashboardStore {
         self.dashboards.clear();
     }
 
+    /// Export all stored dashboards.
+    #[must_use]
+    pub fn export_entries(&self) -> Vec<(String, DashboardRecord)> {
+        self.dashboards
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect()
+    }
+
+    /// Replace stored dashboards from a snapshot.
+    pub fn import_entries(&self, entries: Vec<(String, DashboardRecord)>) {
+        self.clear();
+        for (k, v) in entries {
+            self.dashboards.insert(k, v);
+        }
+    }
+
     /// Store a dashboard (insert or update).
     pub fn put(&self, record: DashboardRecord) {
         self.dashboards

@@ -62,7 +62,7 @@ pub struct StatisticSet {
 }
 
 /// Time-series data for a single metric.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MetricSeries {
     /// Data points keyed by timestamp (epoch ms) for efficient range queries.
     pub data_points: BTreeMap<i64, Vec<DataPoint>>,
@@ -92,6 +92,23 @@ impl MetricStore {
     /// Clear all stored metric series.
     pub fn clear(&self) {
         self.series.clear();
+    }
+
+    /// Export all stored metric series.
+    #[must_use]
+    pub fn export_entries(&self) -> Vec<(MetricKey, MetricSeries)> {
+        self.series
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect()
+    }
+
+    /// Replace stored metric series from a snapshot.
+    pub fn import_entries(&self, entries: Vec<(MetricKey, MetricSeries)>) {
+        self.clear();
+        for (k, v) in entries {
+            self.series.insert(k, v);
+        }
     }
 
     /// Insert a data point into the store.

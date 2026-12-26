@@ -65,6 +65,17 @@ impl RustackKms {
         self.store.clear();
     }
 
+    /// Export an in-memory snapshot of all KMS keys, aliases, and grants.
+    #[must_use]
+    pub fn export_snapshot(&self) -> crate::state::KmsStoreSnapshot {
+        self.store.export_snapshot()
+    }
+
+    /// Restore KMS keys, aliases, and grants from a snapshot.
+    pub fn import_snapshot(&self, snapshot: crate::state::KmsStoreSnapshot) {
+        self.store.import_snapshot(snapshot);
+    }
+
     /// Build a key ARN.
     fn key_arn(&self, key_id: &str) -> String {
         KmsKey::build_arn(

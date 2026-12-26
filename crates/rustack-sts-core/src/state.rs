@@ -24,6 +24,15 @@ pub struct CredentialRecord {
     pub expiration: Option<i64>,
 }
 
+/// In-memory hot snapshot of STS credentials and active sessions.
+#[derive(Debug, Clone)]
+pub struct StsSnapshot {
+    /// Stored credential records keyed by access key ID.
+    pub credentials: Vec<(String, CredentialRecord)>,
+    /// Active sessions keyed by session token.
+    pub sessions: Vec<(String, SessionRecord)>,
+}
+
 /// Top-level STS state.
 ///
 /// Global singleton (STS is a global service). Not scoped by region.
@@ -93,6 +102,35 @@ impl StsState {
                 expiration: None,
             },
         );
+    }
+
+    /// Export a point-in-time snapshot of all STS credentials and sessions.
+    #[must_use]
+    pub fn export_snapshot(&self) -> StsSnapshot {
+        StsSnapshot {
+            credentials: self
+                .credentials
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            sessions: self
+                .sessions
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    /// Restore STS credentials and sessions from a snapshot.
+    pub fn import_snapshot(&self, snapshot: StsSnapshot) {
+        self.sessions.clear();
+        self.credentials.clear();
+        for (k, v) in snapshot.credentials {
+            self.credentials.insert(k, v);
+        }
+        for (k, v) in snapshot.sessions {
+            self.sessions.insert(k, v);
+        }
     }
 
     /// Resolve the caller identity from an access key ID.

@@ -681,6 +681,12 @@ pub(crate) fn build_services_with_runtime(
                 Arc::clone(store),
                 StreamStore::reset,
             );
+            workers.register_hot_snapshot(
+                rustack_core::ServiceId::DynamoDbStreams,
+                Arc::clone(store),
+                StreamStore::export_snapshot,
+                StreamStore::import_snapshot,
+            );
             workers.dynamodb_streams = Some(Arc::clone(store));
         }
         providers.register_dynamodb(Arc::clone(&dynamodb_provider));
@@ -761,6 +767,12 @@ pub(crate) fn build_services_with_runtime(
                 Arc::clone(&provider),
                 crate::services::cognito::RustackCognito::reset,
             );
+            workers.register_hot_snapshot(
+                rustack_core::ServiceId::CognitoIdp,
+                Arc::clone(&provider),
+                crate::services::cognito::RustackCognito::export_snapshot,
+                crate::services::cognito::RustackCognito::import_snapshot,
+            );
             workers.cognito = Some(Arc::clone(&provider));
             services.push(Box::new(
                 crate::services::cognito::CognitoServiceRouter::new(Arc::clone(&provider)),
@@ -812,6 +824,12 @@ pub(crate) fn build_services_with_runtime(
             Arc::clone(&ssm_provider),
             RustackSsm::reset,
         );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Ssm,
+            Arc::clone(&ssm_provider),
+            RustackSsm::export_snapshot,
+            RustackSsm::import_snapshot,
+        );
         workers.ssm = Some(Arc::clone(&ssm_provider));
         let ssm_handler = RustackSsmHandler::new(Arc::clone(&ssm_provider));
         let ssm_http_config = build_ssm_http_config(&ssm_config);
@@ -835,6 +853,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::Iam,
             Arc::clone(&iam_provider),
             RustackIam::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Iam,
+            Arc::clone(&iam_provider),
+            RustackIam::export_snapshot,
+            RustackIam::import_snapshot,
         );
         workers.iam = Some(Arc::clone(&iam_provider));
         let iam_handler = RustackIamHandler::new(Arc::clone(&iam_provider));
@@ -876,6 +900,12 @@ pub(crate) fn build_services_with_runtime(
             Arc::clone(&cw_provider),
             RustackCloudWatch::reset,
         );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::CloudWatch,
+            Arc::clone(&cw_provider),
+            RustackCloudWatch::export_snapshot,
+            RustackCloudWatch::import_snapshot,
+        );
         let cw_handler = RustackCloudWatchHandler::new(cw_provider);
         let cw_http_config = build_cloudwatch_http_config(&cw_config);
         let cw_service = CloudWatchHttpService::new(Arc::new(cw_handler), cw_http_config);
@@ -898,6 +928,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::Ses,
             Arc::clone(&ses_provider),
             RustackSes::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Ses,
+            Arc::clone(&ses_provider),
+            RustackSes::export_snapshot,
+            RustackSes::import_snapshot,
         );
         let ses_handler = Arc::new(RustackSesHandler::new(ses_provider));
         let ses_http_config = build_ses_http_config(&ses_config);
@@ -927,6 +963,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::Sts,
             Arc::clone(&sts_provider),
             RustackSts::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Sts,
+            Arc::clone(&sts_provider),
+            RustackSts::export_snapshot,
+            RustackSts::import_snapshot,
         );
         workers.sts = Some(Arc::clone(&sts_provider));
         let sts_handler = RustackStsHandler::new(sts_provider);
@@ -958,6 +1000,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::Sns,
             Arc::clone(&sns_provider),
             RustackSns::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Sns,
+            Arc::clone(&sns_provider),
+            RustackSns::export_snapshot,
+            RustackSns::import_snapshot,
         );
         workers.sns = Some(Arc::clone(&sns_provider));
         #[cfg(feature = "cloudwatch")]
@@ -1000,6 +1048,12 @@ pub(crate) fn build_services_with_runtime(
             Arc::clone(&events_provider),
             RustackEvents::reset,
         );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Events,
+            Arc::clone(&events_provider),
+            RustackEvents::export_snapshot,
+            RustackEvents::import_snapshot,
+        );
         workers.events_scheduler =
             crate::runtime::EventSchedulerHandle::start(Arc::clone(&events_provider));
         workers.events = Some(Arc::clone(&events_provider));
@@ -1025,6 +1079,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::Fis,
             Arc::clone(&fis_provider),
             crate::services::fis::RustackFis::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Fis,
+            Arc::clone(&fis_provider),
+            crate::services::fis::RustackFis::export_snapshot,
+            crate::services::fis::RustackFis::import_snapshot,
         );
         services.push(Box::new(crate::services::fis::FisServiceRouter::new(
             fis_provider,
@@ -1056,6 +1116,12 @@ pub(crate) fn build_services_with_runtime(
             Arc::clone(&scheduler_provider),
             crate::services::scheduler::RustackScheduler::reset,
         );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Scheduler,
+            Arc::clone(&scheduler_provider),
+            crate::services::scheduler::RustackScheduler::export_snapshot,
+            crate::services::scheduler::RustackScheduler::import_snapshot,
+        );
         workers.scheduler = Some(Arc::clone(&scheduler_provider));
         services.push(Box::new(
             crate::services::scheduler::SchedulerServiceRouter::new(scheduler_provider),
@@ -1071,6 +1137,12 @@ pub(crate) fn build_services_with_runtime(
                 rustack_core::ServiceId::ApiGateway,
                 Arc::clone(&provider),
                 crate::services::apigateway_v1::RustackApiGatewayV1::reset,
+            );
+            workers.register_hot_snapshot(
+                rustack_core::ServiceId::ApiGateway,
+                Arc::clone(&provider),
+                crate::services::apigateway_v1::RustackApiGatewayV1::export_snapshot,
+                crate::services::apigateway_v1::RustackApiGatewayV1::import_snapshot,
             );
             services.push(Box::new(
                 crate::services::apigateway_v1::ApiGatewayV1ServiceRouter::new(Arc::clone(
@@ -1089,6 +1161,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::BedrockRuntime,
             Arc::clone(&bedrock_provider),
             crate::services::bedrock::RustackBedrock::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::BedrockRuntime,
+            Arc::clone(&bedrock_provider),
+            crate::services::bedrock::RustackBedrock::export_snapshot,
+            crate::services::bedrock::RustackBedrock::import_snapshot,
         );
         workers.bedrock = Some(Arc::clone(&bedrock_provider));
         services.push(Box::new(
@@ -1109,6 +1187,12 @@ pub(crate) fn build_services_with_runtime(
                 rustack_core::ServiceId::Firehose,
                 Arc::clone(&provider),
                 crate::services::firehose::RustackFirehose::reset,
+            );
+            workers.register_hot_snapshot(
+                rustack_core::ServiceId::Firehose,
+                Arc::clone(&provider),
+                crate::services::firehose::RustackFirehose::export_snapshot,
+                crate::services::firehose::RustackFirehose::import_snapshot,
             );
             workers.firehose = Some(Arc::clone(&provider));
             services.push(Box::new(
@@ -1146,6 +1230,12 @@ pub(crate) fn build_services_with_runtime(
             Arc::clone(&provider),
             crate::services::pipes::RustackPipes::reset,
         );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Pipes,
+            Arc::clone(&provider),
+            crate::services::pipes::RustackPipes::export_snapshot,
+            crate::services::pipes::RustackPipes::import_snapshot,
+        );
         workers.pipes = Some(Arc::clone(&provider));
         services.push(Box::new(crate::services::pipes::PipesServiceRouter::new(
             Arc::clone(&provider),
@@ -1166,6 +1256,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::AppConfig,
             Arc::clone(&provider),
             crate::services::appconfig::RustackAppConfig::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::AppConfig,
+            Arc::clone(&provider),
+            crate::services::appconfig::RustackAppConfig::export_snapshot,
+            crate::services::appconfig::RustackAppConfig::import_snapshot,
         );
         workers.appconfig = Some(Arc::clone(&provider));
         services.push(Box::new(
@@ -1188,6 +1284,12 @@ pub(crate) fn build_services_with_runtime(
             Arc::clone(&provider),
             crate::services::xray::RustackXRay::reset,
         );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::XRay,
+            Arc::clone(&provider),
+            crate::services::xray::RustackXRay::export_snapshot,
+            crate::services::xray::RustackXRay::import_snapshot,
+        );
         workers.xray = Some(Arc::clone(&provider));
         services.push(Box::new(crate::services::xray::XRayServiceRouter::new(
             provider,
@@ -1203,6 +1305,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::Route53,
             Arc::clone(&provider),
             crate::services::route53::RustackRoute53::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Route53,
+            Arc::clone(&provider),
+            crate::services::route53::RustackRoute53::export_snapshot,
+            crate::services::route53::RustackRoute53::import_snapshot,
         );
         workers.route53 = Some(Arc::clone(&provider));
         services.push(Box::new(
@@ -1224,6 +1332,12 @@ pub(crate) fn build_services_with_runtime(
             Arc::clone(&provider),
             crate::services::cognito_identity::RustackCognitoIdentity::reset,
         );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::CognitoIdentity,
+            Arc::clone(&provider),
+            crate::services::cognito_identity::RustackCognitoIdentity::export_snapshot,
+            crate::services::cognito_identity::RustackCognitoIdentity::import_snapshot,
+        );
         workers.cognito_identity = Some(Arc::clone(&provider));
         services.push(Box::new(
             crate::services::cognito_identity::CognitoIdentityServiceRouter::new(provider),
@@ -1237,6 +1351,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::BedrockAgentRuntime,
             Arc::clone(&provider),
             crate::services::bedrock_agent::RustackBedrockAgent::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::BedrockAgentRuntime,
+            Arc::clone(&provider),
+            crate::services::bedrock_agent::RustackBedrockAgent::export_snapshot,
+            crate::services::bedrock_agent::RustackBedrockAgent::import_snapshot,
         );
         workers.bedrock_agent = Some(Arc::clone(&provider));
         services.push(Box::new(
@@ -1260,6 +1380,12 @@ pub(crate) fn build_services_with_runtime(
             Arc::clone(&logs_provider),
             RustackLogs::reset,
         );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Logs,
+            Arc::clone(&logs_provider),
+            RustackLogs::export_snapshot,
+            RustackLogs::import_snapshot,
+        );
         logs_provider_arc = Some(Arc::clone(&logs_provider));
         let logs_handler = RustackLogsHandler::new(logs_provider);
         let logs_http_config = build_logs_http_config(&logs_config);
@@ -1280,6 +1406,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::Kms,
             Arc::clone(&kms_provider),
             RustackKms::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Kms,
+            Arc::clone(&kms_provider),
+            RustackKms::export_snapshot,
+            RustackKms::import_snapshot,
         );
         let kms_handler = RustackKmsHandler::new(kms_provider);
         let kms_http_config = build_kms_http_config(&kms_config);
@@ -1302,6 +1434,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::Kinesis,
             Arc::clone(&kinesis_provider),
             RustackKinesis::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::Kinesis,
+            Arc::clone(&kinesis_provider),
+            RustackKinesis::export_snapshot,
+            RustackKinesis::import_snapshot,
         );
         kinesis_provider_arc = Some(Arc::clone(&kinesis_provider));
         #[cfg(feature = "events")]
@@ -1347,6 +1485,12 @@ pub(crate) fn build_services_with_runtime(
             Arc::clone(&sm_provider),
             RustackSecretsManager::reset,
         );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::SecretsManager,
+            Arc::clone(&sm_provider),
+            RustackSecretsManager::export_snapshot,
+            RustackSecretsManager::import_snapshot,
+        );
         workers.secretsmanager = Some(Arc::clone(&sm_provider));
         let sm_handler = RustackSecretsManagerHandler::new(sm_provider);
         let sm_http_config = build_secretsmanager_http_config(&sm_config);
@@ -1377,6 +1521,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::ApiGatewayV2,
             Arc::clone(&apigw_provider),
             RustackApiGatewayV2::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::ApiGatewayV2,
+            Arc::clone(&apigw_provider),
+            RustackApiGatewayV2::export_snapshot,
+            RustackApiGatewayV2::import_snapshot,
         );
         let apigw_handler = RustackApiGatewayV2Handler::new(Arc::clone(&apigw_provider));
         let apigw_http_config = build_apigatewayv2_http_config(&apigw_config);
@@ -1595,6 +1745,9 @@ pub(crate) fn build_services_with_runtime(
             Arc::clone(&workflow.api),
             crate::stepfunctions_api::StepFunctionsApi::reset_state,
         );
+        workers.register_async_hot_snapshot(Arc::new(
+            crate::runtime::StepFunctionsHotSnapshotParticipant::new(Arc::clone(&workflow.api)),
+        ));
         let http = StepFunctionsHttpService::new(workflow.api, config);
         services.insert(
             0,
@@ -1620,6 +1773,12 @@ pub(crate) fn build_services_with_runtime(
             rustack_core::ServiceId::CloudFront,
             Arc::clone(&cf_provider),
             RustackCloudFront::reset,
+        );
+        workers.register_hot_snapshot(
+            rustack_core::ServiceId::CloudFront,
+            Arc::clone(&cf_provider),
+            RustackCloudFront::export_snapshot,
+            RustackCloudFront::import_snapshot,
         );
         let cf_http_config = build_cloudfront_http_config(&cf_config);
         let cf_service =

@@ -82,6 +82,26 @@ pub struct StreamState {
     next_shard_index: u32,
 }
 
+/// In-memory hot snapshot of a single Kinesis stream's topology and metadata.
+#[derive(Debug, Clone)]
+pub struct KinesisStreamSnapshot {
+    /// Stream name.
+    pub name: String,
+    /// Active open shard count.
+    pub shard_count: i32,
+    /// Stream tags.
+    pub tags: HashMap<String, String>,
+    /// Resource policy JSON, if any.
+    pub resource_policy: Option<String>,
+}
+
+/// In-memory hot snapshot of all Kinesis streams.
+#[derive(Debug, Clone)]
+pub struct KinesisSnapshot {
+    /// Captured streams.
+    pub streams: Vec<KinesisStreamSnapshot>,
+}
+
 /// The Kinesis service provider.
 #[derive(Debug)]
 pub struct RustackKinesis {
@@ -115,6 +135,46 @@ impl RustackKinesis {
     /// Clear all in-memory Kinesis streams and shard actors.
     pub fn reset(&self) {
         self.streams.clear();
+    }
+
+    /// Export a point-in-time hot snapshot of all Kinesis streams.
+    #[must_use]
+    pub fn export_snapshot(&self) -> KinesisSnapshot {
+        let streams = self
+            .streams
+            .iter()
+            .map(|e| {
+                let s = e.value();
+                KinesisStreamSnapshot {
+                    name: s.name.clone(),
+                    shard_count: usize_to_i32(s.active_shards.len().max(1)),
+                    tags: s.tags.clone(),
+                    resource_policy: s.resource_policy.clone(),
+                }
+            })
+            .collect();
+        KinesisSnapshot { streams }
+    }
+
+    /// Restore Kinesis streams from a previously exported hot snapshot.
+    pub fn import_snapshot(&self, snapshot: KinesisSnapshot) {
+        self.reset();
+        for stream in snapshot.streams {
+            let input = CreateStreamInput {
+                stream_name: stream.name.clone(),
+                shard_count: Some(stream.shard_count),
+                stream_mode_details: None,
+                tags: stream.tags.clone(),
+                max_record_size_in_ki_b: None,
+                warm_throughput_mi_bps: None,
+            };
+            if self.create_stream(input).is_ok()
+                && let Some(mut entry) = self.streams.get_mut(&stream.name)
+            {
+                entry.tags = stream.tags;
+                entry.resource_policy = stream.resource_policy;
+            }
+        }
     }
     /// Create a new Kinesis provider with the given configuration.
     #[must_use]

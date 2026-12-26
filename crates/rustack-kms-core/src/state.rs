@@ -49,6 +49,19 @@ pub struct AliasEntry {
     pub last_updated_date: chrono::DateTime<chrono::Utc>,
 }
 
+/// In-memory hot snapshot of KMS store state.
+#[derive(Debug, Clone)]
+pub struct KmsStoreSnapshot {
+    /// Stored KMS keys.
+    pub keys: Vec<(String, KmsKey)>,
+    /// Stored KMS aliases.
+    pub aliases: Vec<(String, AliasEntry)>,
+    /// Stored KMS grants.
+    pub grants: Vec<(String, GrantEntry)>,
+    /// Reverse index from key ID to grant IDs.
+    pub key_grants: Vec<(String, Vec<String>)>,
+}
+
 /// In-memory KMS state store.
 #[derive(Debug)]
 pub struct KmsStore {
@@ -85,6 +98,50 @@ impl KmsStore {
         self.aliases.clear();
         self.grants.clear();
         self.key_grants.clear();
+    }
+
+    /// Export a point-in-time snapshot of all KMS keys, aliases, and grants.
+    #[must_use]
+    pub fn export_snapshot(&self) -> KmsStoreSnapshot {
+        KmsStoreSnapshot {
+            keys: self
+                .keys
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            aliases: self
+                .aliases
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            grants: self
+                .grants
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            key_grants: self
+                .key_grants
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    /// Replace all KMS store state from a previously exported snapshot.
+    pub fn import_snapshot(&self, snapshot: KmsStoreSnapshot) {
+        self.clear();
+        for (k, v) in snapshot.keys {
+            self.keys.insert(k, v);
+        }
+        for (k, v) in snapshot.aliases {
+            self.aliases.insert(k, v);
+        }
+        for (k, v) in snapshot.grants {
+            self.grants.insert(k, v);
+        }
+        for (k, v) in snapshot.key_grants {
+            self.key_grants.insert(k, v);
+        }
     }
 
     /// Get a key by ID.
