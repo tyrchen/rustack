@@ -80,6 +80,20 @@ pub enum DynamoDBOperation {
     ExecuteStatement,
     /// Execute up to 25 PartiQL statements in a batch.
     BatchExecuteStatement,
+    /// Execute up to 100 PartiQL statements atomically as a transaction.
+    ExecuteTransaction,
+
+    // S3 Export & Import
+    /// Export a table snapshot to an S3 bucket in DynamoDB JSON format.
+    ExportTableToPointInTime,
+    /// Describe an existing table export task.
+    DescribeExport,
+    /// List table export tasks.
+    ListExports,
+    /// Import items from an S3 bucket into a newly created DynamoDB table.
+    ImportTable,
+    /// Describe an existing table import task.
+    DescribeImport,
 
     // Describe
     /// Describe account limits for DynamoDB.
@@ -123,6 +137,12 @@ impl DynamoDBOperation {
             Self::TransactWriteItems => "TransactWriteItems",
             Self::ExecuteStatement => "ExecuteStatement",
             Self::BatchExecuteStatement => "BatchExecuteStatement",
+            Self::ExecuteTransaction => "ExecuteTransaction",
+            Self::ExportTableToPointInTime => "ExportTableToPointInTime",
+            Self::DescribeExport => "DescribeExport",
+            Self::ListExports => "ListExports",
+            Self::ImportTable => "ImportTable",
+            Self::DescribeImport => "DescribeImport",
             Self::DescribeLimits => "DescribeLimits",
             Self::DescribeEndpoints => "DescribeEndpoints",
         }
@@ -162,6 +182,12 @@ impl DynamoDBOperation {
             "TransactWriteItems" => Some(Self::TransactWriteItems),
             "ExecuteStatement" => Some(Self::ExecuteStatement),
             "BatchExecuteStatement" => Some(Self::BatchExecuteStatement),
+            "ExecuteTransaction" => Some(Self::ExecuteTransaction),
+            "ExportTableToPointInTime" => Some(Self::ExportTableToPointInTime),
+            "DescribeExport" => Some(Self::DescribeExport),
+            "ListExports" => Some(Self::ListExports),
+            "ImportTable" => Some(Self::ImportTable),
+            "DescribeImport" => Some(Self::DescribeImport),
             "DescribeLimits" => Some(Self::DescribeLimits),
             "DescribeEndpoints" => Some(Self::DescribeEndpoints),
             _ => None,

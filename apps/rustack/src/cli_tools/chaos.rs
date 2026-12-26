@@ -753,3 +753,290 @@ async fn verify_scorecard_assertions(
     }
     Ok(())
 }
+
+/// Configuration for [`run_chaos_explore`].
+#[derive(Debug)]
+pub(super) struct ChaosExploreOptions {
+    pub(super) workload: String,
+    pub(super) invariant: String,
+    pub(super) endpoint: String,
+    pub(super) admin_token: Option<String>,
+    pub(super) faults: Vec<String>,
+    pub(super) max_steps: usize,
+    pub(super) output_repro: Option<std::path::PathBuf>,
+}
+
+/// Deterministic fault-cutpoint explorer (`rustack chaos explore`).
+///
+/// 1. Captures a baseline hot snapshot (`__explore_base__`).
+/// 2. Enables request recording, executes `--workload`, and verifies `--invariant` passes on the
+///    clean baseline run.
+/// 3. For each recorded AWS call cutpoint `(service, operation, occurrence_index)` and configured
+///    fault mode, restores the baseline snapshot, installs a surgical single-hit fault rule
+///    (`after: occurrence_index, count: 1`), re-runs `--workload`, and checks `--invariant`.
+/// 4. On the first invariant violation, exports a minimal `.rustack-repro` JSON bundle (when
+///    `--output-repro` is provided) and exits with an error.
+#[allow(clippy::too_many_lines)]
+pub(super) async fn run_chaos_explore(opts: &ChaosExploreOptions) -> Result<()> {
+    let mut header_pairs = vec![("content-type", "application/json")];
+    if let Some(tok) = opts.admin_token.as_deref() {
+        header_pairs.push(("x-rustack-admin-token", tok));
+    }
+
+    // 1. Clear faults & take baseline hot snapshot.
+    let _ = http_request(
+        &opts.endpoint,
+        Method::DELETE,
+        "/_rustack/faults",
+        &header_pairs,
+        None,
+    )
+    .await?;
+    let (st, snap_body) = http_request(
+        &opts.endpoint,
+        Method::POST,
+        "/_rustack/snapshots/hot/__explore_base__/take",
+        &header_pairs,
+        Some(Bytes::from_static(b"{}")),
+    )
+    .await?;
+    if !st.is_success() {
+        bail!(
+            "failed to capture baseline snapshot (status {st}): {}",
+            String::from_utf8_lossy(&snap_body)
+        );
+    }
+
+    // 2. Enable request recorder, clear prior entries, run clean workload & verify invariant.
+    let _ = http_request(
+        &opts.endpoint,
+        Method::DELETE,
+        "/_rustack/recorder",
+        &header_pairs,
+        None,
+    )
+    .await;
+    let _ = http_request(
+        &opts.endpoint,
+        Method::POST,
+        "/_rustack/recorder",
+        &header_pairs,
+        Some(Bytes::from_static(b"{\"enabled\":true}")),
+    )
+    .await?;
+
+    let clean_workload = run_shell_cmd(&opts.workload, &opts.endpoint).await?;
+    if !clean_workload.status.success() {
+        bail!(
+            "clean baseline workload failed (exit {:?}): {}",
+            clean_workload.status.code(),
+            String::from_utf8_lossy(&clean_workload.stderr)
+        );
+    }
+    let clean_inv = run_shell_cmd(&opts.invariant, &opts.endpoint).await?;
+    if !clean_inv.status.success() {
+        bail!(
+            "invariant failed even on clean baseline run (exit {:?}): {}",
+            clean_inv.status.code(),
+            String::from_utf8_lossy(&clean_inv.stderr)
+        );
+    }
+
+    // 3. Collect recorded AWS call cutpoints.
+    let (_, rec_raw) = http_request(
+        &opts.endpoint,
+        Method::GET,
+        &format!("/_rustack/recorder?limit={}", opts.max_steps.max(1)),
+        &header_pairs,
+        None,
+    )
+    .await?;
+    let _ = http_request(
+        &opts.endpoint,
+        Method::POST,
+        "/_rustack/recorder",
+        &header_pairs,
+        Some(Bytes::from_static(b"{\"enabled\":false}")),
+    )
+    .await;
+    let rec_json: serde_json::Value = serde_json::from_slice(&rec_raw).unwrap_or_default();
+    let entries = rec_json
+        .get("entries")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut seen_counts: std::collections::HashMap<(String, String), u64> =
+        std::collections::HashMap::new();
+    let mut cutpoints: Vec<(String, String, u64)> = Vec::new();
+    for entry in entries.iter().take(opts.max_steps) {
+        let Some(svc) = entry.get("service").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(op) = entry.get("operation").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let key = (svc.to_owned(), op.to_owned());
+        let occ = *seen_counts.entry(key.clone()).or_insert(0);
+        seen_counts.insert(key, occ + 1);
+        cutpoints.push((svc.to_owned(), op.to_owned(), occ));
+    }
+
+    let fault_modes: Vec<&str> = if opts.faults.is_empty() {
+        vec!["post_exec_500", "pre_exec_503"]
+    } else {
+        opts.faults.iter().map(String::as_str).collect()
+    };
+
+    let mut checked = 0usize;
+    for (step_idx, (svc, op, occ)) in cutpoints.iter().enumerate() {
+        for &mode in &fault_modes {
+            checked += 1;
+            let _ = http_request(
+                &opts.endpoint,
+                Method::DELETE,
+                "/_rustack/faults",
+                &header_pairs,
+                None,
+            )
+            .await?;
+            let (rst, rst_body) = http_request(
+                &opts.endpoint,
+                Method::POST,
+                "/_rustack/snapshots/hot/__explore_base__/restore",
+                &header_pairs,
+                Some(Bytes::from_static(b"{}")),
+            )
+            .await?;
+            if !rst.is_success() {
+                bail!(
+                    "failed to restore baseline snapshot (status {rst}): {}",
+                    String::from_utf8_lossy(&rst_body)
+                );
+            }
+
+            let rule = build_explore_fault_rule(svc, op, *occ, mode);
+            let (fst, fbody) = http_request(
+                &opts.endpoint,
+                Method::POST,
+                "/_rustack/faults",
+                &header_pairs,
+                Some(Bytes::from(serde_json::to_vec(&rule)?)),
+            )
+            .await?;
+            if !fst.is_success() {
+                bail!(
+                    "failed to install explore fault rule (status {fst}): {}",
+                    String::from_utf8_lossy(&fbody)
+                );
+            }
+
+            // Re-run workload under this cutpoint fault (workload itself may return non-zero).
+            let _ = run_shell_cmd(&opts.workload, &opts.endpoint).await?;
+
+            // Clear faults before running the invariant checker so invariant reads cleanly.
+            let _ = http_request(
+                &opts.endpoint,
+                Method::DELETE,
+                "/_rustack/faults",
+                &header_pairs,
+                None,
+            )
+            .await?;
+
+            let inv = run_shell_cmd(&opts.invariant, &opts.endpoint).await?;
+            if !inv.status.success() {
+                let repro = serde_json::json!({
+                    "explorer": "rustack-chaos-explore-v1",
+                    "violatedStep": step_idx + 1,
+                    "service": svc,
+                    "operation": op,
+                    "occurrence": occ,
+                    "faultMode": mode,
+                    "faultRules": [rule],
+                    "invariantExitCode": inv.status.code(),
+                    "invariantStderr": String::from_utf8_lossy(&inv.stderr).trim(),
+                    "checkedCutpoints": checked,
+                });
+                if let Some(ref out_path) = opts.output_repro {
+                    tokio::fs::write(out_path, serde_json::to_vec_pretty(&repro)?)
+                        .await
+                        .with_context(|| format!("write repro bundle to {}", out_path.display()))?;
+                }
+                println!("{}", serde_json::to_string_pretty(&repro)?);
+                bail!(
+                    "chaos explore discovered invariant violation at step {} ({svc}.{op}#{occ}, \
+                     mode={mode})",
+                    step_idx + 1
+                );
+            }
+        }
+    }
+
+    let summary = serde_json::json!({
+        "status": "PASS",
+        "recordedSteps": cutpoints.len(),
+        "checkedCutpoints": checked,
+        "violations": 0,
+    });
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+fn build_explore_fault_rule(
+    service: &str,
+    operation: &str,
+    occurrence: u64,
+    mode: &str,
+) -> serde_json::Value {
+    match mode {
+        "post_exec_500" => serde_json::json!({
+            "service": service,
+            "operation": operation,
+            "after": occurrence,
+            "count": 1,
+            "phase": "postExecution",
+            "probability": 1.0,
+            "action": {
+                "type": "error",
+                "code": "InternalServerError",
+                "statusCode": 500,
+                "message": "chaos explore: committed state but response failed (ambiguous outcome)"
+            }
+        }),
+        "post_exec_reset" => serde_json::json!({
+            "service": service,
+            "operation": operation,
+            "after": occurrence,
+            "count": 1,
+            "phase": "postExecution",
+            "probability": 1.0,
+            "action": { "type": "tcpReset" }
+        }),
+        _ => serde_json::json!({
+            "service": service,
+            "operation": operation,
+            "after": occurrence,
+            "count": 1,
+            "phase": "preExecution",
+            "probability": 1.0,
+            "action": {
+                "type": "error",
+                "code": "ServiceUnavailable",
+                "statusCode": 503,
+                "message": "chaos explore: pre-execution transient failure"
+            }
+        }),
+    }
+}
+
+async fn run_shell_cmd(cmd: &str, endpoint: &str) -> Result<std::process::Output> {
+    tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .env("AWS_ENDPOINT_URL", endpoint)
+        .env("RUSTACK_ENDPOINT", endpoint)
+        .output()
+        .await
+        .with_context(|| format!("spawn shell command `{cmd}`"))
+}

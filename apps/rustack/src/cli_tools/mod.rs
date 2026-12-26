@@ -18,7 +18,7 @@ use std::{
 
 use anyhow::Result;
 use bench::run_bench;
-use chaos::run_chaos_scenario;
+use chaos::{ChaosExploreOptions, run_chaos_explore, run_chaos_scenario};
 use deploy::run_deploy;
 use http::{Method, StatusCode};
 use http_client::http_request;
@@ -55,6 +55,19 @@ pub(crate) enum Subcommand {
         admin_token: Option<String>,
         junit_path: Option<PathBuf>,
         markdown_path: Option<PathBuf>,
+    },
+    /// Deterministic fault-cutpoint explorer (`rustack chaos explore`): snapshots
+    /// baseline state, records a clean workload trace, and exhaustively injects
+    /// post-execution/pre-execution faults at each AWS step to discover invariant
+    /// violations and export minimal `.rustack-repro` bundles.
+    ChaosExplore {
+        workload: String,
+        invariant: String,
+        endpoint: String,
+        admin_token: Option<String>,
+        faults: Vec<String>,
+        max_steps: usize,
+        output_repro: Option<PathBuf>,
     },
     /// Replay a recorded JSONL request trace (with `X-Amz-Target` and body)
     /// against a target Rustack endpoint.
@@ -109,6 +122,26 @@ pub(crate) async fn run_subcommand(cmd: Subcommand) -> Result<()> {
                 junit_path.as_deref(),
                 markdown_path.as_deref(),
             )
+            .await
+        }
+        Subcommand::ChaosExplore {
+            workload,
+            invariant,
+            endpoint,
+            admin_token,
+            faults,
+            max_steps,
+            output_repro,
+        } => {
+            run_chaos_explore(&ChaosExploreOptions {
+                workload,
+                invariant,
+                endpoint,
+                admin_token,
+                faults,
+                max_steps,
+                output_repro,
+            })
             .await
         }
         Subcommand::Replay {

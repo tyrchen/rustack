@@ -1,0 +1,117 @@
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://tyrchen.github.io/rustack/?lang=zh">文档总览</a> · <a href="https://tyrchen.github.io/rustack/services.html?lang=zh">29 项 AWS 服务</a> · <a href="https://tyrchen.github.io/rustack/chaos.html?lang=zh">Chaos 4.0 与自动探索</a> · <a href="https://tyrchen.github.io/rustack/api.html?lang=zh">CLI 与控制面 API</a> · <a href="https://github.com/tyrchen/rustack/releases">Releases</a>
+</p>
+
+# Rustack
+
+[![Release](https://img.shields.io/github/v/release/tyrchen/rustack?color=D97757&label=release)](https://github.com/tyrchen/rustack/releases)
+[![crates.io](https://img.shields.io/crates/v/rustack-cli?color=orange)](https://crates.io/crates/rustack-cli)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![AWS 服务](https://img.shields.io/badge/AWS%20Services-29%20全生命周期闭环-0071E3)](https://tyrchen.github.io/rustack/services.html?lang=zh)
+[![黑盒 E2E](https://img.shields.io/badge/Black--Box%20E2E-1%2C599%20全部通过-1B7A4E)](https://tyrchen.github.io/rustack/?lang=zh)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](rust-toolchain.toml)
+
+**一个纯 Rust 单二进制的 AWS 本地数字孪生、高并发压测与混沌工程 4.0 平台——在 `http://127.0.0.1:4566` 背后原生托管 29 个全生命周期闭环 AWS 服务，全仓 `#![forbid(unsafe_code)]`，内置全统一确定性 `SimClock` 时间旅行、微秒级内存热快照、AWS 热分区物理节流引擎、FinOps 成本归因以及全宽嵌入式 Chaos Studio 4.0 Web 工作台。**
+
+Rustack 让团队无需支付云端测试费用、无需忍受笨重的 Docker 容器或不稳定沙箱，就能以原生 Rust 极限速度对真实 AWS SDK / CLI / IaC 应用开展高保真全栈测试，并在上线前自动挖掘非幂等重复扣款、重试风暴雪崩、陈旧读竞态与级联依赖故障。
+
+---
+
+## 核心能力矩阵
+
+| 核心支柱 | 覆盖能力 | 工程与测试保障 | 详细文档 |
+| :--- | :--- | :--- | :--- |
+| **29 项 AWS 服务（9 维全生命周期闭环）** | **存储与数据库**：S3（分段 `partNumber` 精确切片、跨桶实时复制 Replication、S3 Select SQL EventStream、Object Lock、Lifecycle、预签名 URL）、DynamoDB（稀疏 GSI/LSI、事务、PartiQL `ExecuteStatement`/`BatchExecuteStatement`/`ExecuteTransaction`、备份/恢复/PITR、S3 导出导入 `ExportTableToPointInTime`/`ImportTable`）、DynamoDB Streams · **消息与数据管道**：SQS（FIFO、DLQ、`StartMessageMoveTask` 重驱）、SNS、EventBridge、EventBridge Scheduler、EventBridge Pipes、Kinesis、Data Firehose（GZIP 刷盘 S3）、SES · **计算、网关与 GenAI**：Lambda（Native/Docker + 热重载开发桥 + Function URL + `InvokeWithResponseStream` 流式响应 + Alias 权重灰度路由）、Step Functions、API Gateway v1 & v2（HTTP/WebSocket + JWT + API Key 配额限流）、CloudFront、Amazon Bedrock Runtime（Converse/Stream、工具调用、Agent 混沌、`ApplyGuardrail`） · **安全、配置与运维**：IAM（`--iam-mode enforce`）、STS、KMS（RFC 5480 EC/RSA）、Cognito 用户池（RS256 JWKS）、SSM、Secrets Manager、CloudWatch 指标与告警、CloudWatch Logs、AWS FIS、AWS AppConfig（渐进灰度 + 告警联动自动回滚） | 全部 29 个规范服务均通过自动化 **9 维全生命周期闭环** 契约校验（`GET /_rustack/lifecycle` 返回 `closed: true`, `closureGaps: []`）与 **1,599 项正交黑盒运行时 E2E 测试** | [29 服务矩阵 ↗](https://tyrchen.github.io/rustack/services.html?lang=zh) |
+| **Chaos 4.0 混沌引擎与自动故障探索器** | **动态雪崩与协议故障**：`MetastableOverload`（亚稳态并发过载迟滞坍塌与重试风暴泄洪）、`StaleConnectionReset`（Keep-Alive 连接池陈旧连接毒化）、`RegionReadOnly` / `RegionBlackout`（多 Region 只读降级与黑洞）、`FaultWaveform`（`RampUp`/`Sawtooth`/`Spike` 时变波形）、`DependencyOutage`（KMS -> SSM/SecretsManager、Cognito -> JWT 级联失效）、`PostExecution` 写成功响应失败、`StaleRead` 真实历史版本陈旧读、`ClockSkew`、`PoisonPill` 毒丸、`SqsLeaseExpiryRace` 租约竞态、`PartialBatch`、L4 `AcceptReset`/`TcpReset`/`Blackhole`/`BandwidthThrottle` · **确定性切点探索器**：`rustack chaos explore` 组合热快照 + `SimClock` + 定向切点注入，自动遍历每个 AWS 调用步骤验证业务不变量并一键导出最小 `.rustack-repro` 复现包 · **AWS FIS 与 GameDay CLI**：原生 `/experimentTemplates` + `/experiments` 接口及 `rustack gameday run` 韧性评分卡 CI 门禁 | **空闲零开销**（单次 `Relaxed` 原子读快路径放行）；秒级自动发现非幂等双倍扣款与状态机一致性 Bug | [Chaos 4.0 指南 ↗](https://tyrchen.github.io/rustack/chaos.html?lang=zh) |
+| **物理引擎、`SimClock`、热快照与 FinOps** | **全仓统一 `SimClock`**：一键冻结、倒带或跨越数小时/数天，同步驱动 DynamoDB TTL、S3 Lifecycle/Object Lock、SQS 可见性与 FIFO 去重、SNS FIFO 去重、KMS 待删除过期、STS/Cognito JWT 过期、Scheduler 定时触发、Firehose 刷盘与 AppConfig 灰度推进 · **AWS 物理节流引擎**：DynamoDB 单分区 WCU/RCU 令牌桶（`GET /_rustack/physics/hot-partitions`）、S3 前缀限流与对数正态长尾延迟（`instant` / `aws_realistic` / `aws_stressed`） · **热快照与状态 Diff**：微秒级内存快照保存/恢复/差异比对（`/_rustack/snapshots/hot/{a}/diff/{b}`） · **FinOps 与 Chaos Studio 4.0**：30 天预测账单（USD）归因、What-If 成本优化与全宽内置 Web 工作台 `/_rustack/ui` | 单个 `rustack` 二进制集成开环抗协调遗漏压测 `rustack bench --rate <RPS>`、`doctor`、`env`、`replay` 与 `deploy` | [CLI 与 API 参考 ↗](https://tyrchen.github.io/rustack/api.html?lang=zh) |
+
+---
+
+## 快速开始
+
+### 1. 安装
+
+```bash
+# 从 crates.io 安装
+cargo install rustack-cli
+
+# 从源码安装（Rust 2024 edition）
+cargo install --git https://github.com/tyrchen/rustack rustack-cli
+
+# 或使用 Docker 运行
+docker run --rm -p 127.0.0.1:4566:4566 ghcr.io/tyrchen/rustack:latest
+```
+
+### 2. 启动并一键对接任意 AWS SDK / CLI
+
+```bash
+# 以基准压测配置启动全部 29 项服务并开启混沌控制面
+rustack --profile benchmark --enable-faults
+
+# 一行配置终端环境变量
+eval "$(rustack env)"
+
+# 直接使用原生 AWS CLI 或任意语言 AWS SDK（Rust / Go / Python / TypeScript / Java）
+aws s3 mb s3://orders
+aws dynamodb create-table --table-name ledger \
+  --key-schema AttributeName=pk,KeyType=HASH \
+  --attribute-definitions AttributeName=pk,AttributeType=S \
+  --billing-mode PAY_PER_REQUEST
+
+# 在浏览器打开全宽 Chaos Studio 4.0 与数据浏览器
+open http://127.0.0.1:4566/_rustack/ui
+```
+
+### 3. 混沌演练、自动 Bug 挖掘与开环压测
+
+```bash
+# 运行内置黄金混沌演练并校验韧性评分卡（Resilience Scorecard）门禁
+rustack gameday run --preset kms-blast-radius
+
+# 自动遍历业务流程中的每一个 AWS 调用切点，发现破坏不变量的隐藏 Bug 并导出复现包
+rustack chaos explore \
+  --workload "./scripts/checkout_flow.sh" \
+  --invariant "./scripts/verify_ledger_balance.sh" \
+  --faults post_exec_500,pre_exec_503 \
+  --output-repro ./bug-repro.json
+
+# 运行开环恒定到达率（防 Coordinated Omission）高并发压测
+rustack bench --workload ddb-batch --concurrency 32 --duration 15 --rate 10000
+```
+
+---
+
+## 文档导航
+
+| 主题 | 仓库文档 | 在线交互式文档站 |
+| :--- | :--- | :--- |
+| **项目总览与核心架构** | [docs/index.md](docs/index.md) | [tyrchen.github.io/rustack/?lang=zh](https://tyrchen.github.io/rustack/?lang=zh) |
+| **29 项 AWS 服务完整矩阵** | [docs/workflows-guide.md](docs/workflows-guide.md) | [tyrchen.github.io/rustack/services.html?lang=zh](https://tyrchen.github.io/rustack/services.html?lang=zh) |
+| **Chaos 4.0、FIS 与自动切点探索** | [docs/runtime-hardening.md](docs/runtime-hardening.md) | [tyrchen.github.io/rustack/chaos.html?lang=zh](https://tyrchen.github.io/rustack/chaos.html?lang=zh) |
+| **CLI、控制面 API 与 FinOps** | [docs/smoke-tests.md](docs/smoke-tests.md) · [docs/pulumi.md](docs/pulumi.md) | [tyrchen.github.io/rustack/api.html?lang=zh](https://tyrchen.github.io/rustack/api.html?lang=zh) |
+| **版本发布与历史变更** | [docs/releasing.md](docs/releasing.md) · [CHANGELOG.md](CHANGELOG.md) | [GitHub Releases](https://github.com/tyrchen/rustack/releases) |
+
+---
+
+## 工作区结构
+
+```text
+rustack/
+├── apps/rustack/    # 单一 `rustack` 二进制：网关、控制面、Chaos Studio 4.0 Web UI、
+│                    # CLI 子命令（bench / chaos / gameday / replay / deploy / doctor）、
+│                    # Bedrock 2.0 / FIS / Scheduler / APIGW v1 / Firehose / Pipes / AppConfig
+│                    # 以及 9 组共 1,599 项黑盒运行时 E2E 测试
+├── crates/          # 核心引擎（`rustack-core`, `rustack-auth`）及各服务独立 model/http/core crate
+│                    # （S3, DynamoDB, Streams, SQS, SNS, Events, Lambda, Step Functions,
+│                    #   KMS, IAM, STS, SSM, Secrets Manager, CloudWatch, Logs, Kinesis, SES,
+│                    #   API Gateway v2, CloudFront）
+└── docs/            # 中英双语 GitHub Pages 在线文档站与工程指南
+```
+
+---
+
+## 许可证
+
+MIT + NO CLAUDE (`MITNC-1.0`) — 详见 [LICENSE](LICENSE)。
+
+Copyright © 2025–2026 Tyr Chen

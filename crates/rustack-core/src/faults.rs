@@ -6,8 +6,8 @@
 //! allocating.
 
 use std::sync::{
-    RwLock,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc, RwLock,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -141,6 +141,60 @@ pub enum FaultAction {
     /// Async SQS lease-expiry chaos: force immediate visibility release (`VisibilityTimeout=0`)
     /// so a second concurrent consumer receives the same in-flight message.
     SqsLeaseExpiryRace,
+    /// Metastable overload / retry-storm chaos (AWS Builders' Library): once concurrent
+    /// in-flight requests reach `concurrency_threshold`, the rule latches into a collapsed
+    /// state injecting nonlinear queueing latency and `shed_probability` 503 load-shedding
+    /// until concurrency drops to `recovery_threshold` or below.
+    #[serde(rename_all = "camelCase")]
+    MetastableOverload {
+        /// In-flight concurrency threshold that triggers overload collapse.
+        concurrency_threshold: u32,
+        /// Lower hysteresis concurrency threshold required to recover from collapse.
+        #[serde(default)]
+        recovery_threshold: u32,
+        /// Base queuing delay in milliseconds added per excess in-flight request while collapsed.
+        #[serde(default)]
+        base_delay_ms: u64,
+        /// Probability (`0.0..=1.0`) of load-shedding with an error while collapsed.
+        #[serde(default = "default_shed_probability")]
+        shed_probability: f64,
+        /// Optional AWS error code (defaults to `ServiceUnavailable`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// Optional HTTP status code (defaults to `503`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_code: Option<u16>,
+    },
+    /// Keep-Alive connection-pool poisoning: silently reset the TCP connection when the
+    /// same persistent HTTP connection handles its `after_requests`-th reused request.
+    #[serde(rename_all = "camelCase")]
+    StaleConnectionReset {
+        /// 1-based request sequence number on the same TCP connection to reset (>= 1).
+        after_requests: u64,
+    },
+    /// Regional failover chaos: reject all mutating (write) requests targeting `region`
+    /// while continuing to serve read requests.
+    #[serde(rename_all = "camelCase")]
+    RegionReadOnly {
+        /// Target AWS region (e.g., `"us-east-1"`, or `"*"`).
+        region: String,
+        /// Optional AWS error code (defaults to `ReadOnlyRegionException`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    /// Regional blackout chaos: reject both read and write requests targeting `region`.
+    #[serde(rename_all = "camelCase")]
+    RegionBlackout {
+        /// Target AWS region (e.g., `"us-east-1"`, or `"*"`).
+        region: String,
+        /// Optional AWS error code (defaults to `RegionUnavailableException`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+}
+
+const fn default_shed_probability() -> f64 {
+    0.5
 }
 
 /// Time-varying incident probability waveform evaluated deterministically
@@ -357,6 +411,7 @@ struct InstalledRule {
     installed_at_ms: i64,
     matched: AtomicU64,
     hits: AtomicU64,
+    collapsed: AtomicBool,
 }
 
 impl InstalledRule {
@@ -420,6 +475,18 @@ impl InstalledRule {
     }
 }
 
+/// RAII guard tracking one active in-flight request for [`FaultAction::MetastableOverload`].
+#[derive(Debug)]
+pub struct InFlightGuard {
+    counter: Arc<AtomicU64>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Shared fault injection registry with a zero-cost fast path when idle.
 #[derive(Debug)]
 pub struct FaultRegistry {
@@ -428,6 +495,8 @@ pub struct FaultRegistry {
     post_exec_count: AtomicUsize,
     stale_read_count: AtomicUsize,
     dependency_count: AtomicUsize,
+    metastable_count: AtomicUsize,
+    in_flight: Arc<AtomicU64>,
     rules: RwLock<Vec<InstalledRule>>,
     prng_state: AtomicU64,
     total_requests: AtomicU64,
@@ -454,6 +523,8 @@ impl FaultRegistry {
             post_exec_count: AtomicUsize::new(0),
             stale_read_count: AtomicUsize::new(0),
             dependency_count: AtomicUsize::new(0),
+            metastable_count: AtomicUsize::new(0),
+            in_flight: Arc::new(AtomicU64::new(0)),
             rules: RwLock::new(Vec::new()),
             prng_state: AtomicU64::new(seed | 1),
             total_requests: AtomicU64::new(0),
@@ -535,6 +606,7 @@ impl FaultRegistry {
             installed_at_ms,
             matched: AtomicU64::new(0),
             hits: AtomicU64::new(0),
+            collapsed: AtomicBool::new(false),
         });
         self.sync_rule_counters(&rules);
         Ok(view)
@@ -612,6 +684,38 @@ impl FaultRegistry {
             .filter(|r| matches!(r.spec.action, FaultAction::DependencyOutage { .. }))
             .count();
         self.dependency_count.store(deps, Ordering::Release);
+        let metastable = rules
+            .iter()
+            .filter(|r| matches!(r.spec.action, FaultAction::MetastableOverload { .. }))
+            .count();
+        self.metastable_count.store(metastable, Ordering::Release);
+    }
+
+    /// Returns `true` when at least one `FaultAction::MetastableOverload` rule is active.
+    #[must_use]
+    #[inline]
+    pub fn has_metastable_rules(&self) -> bool {
+        self.enabled && self.metastable_count.load(Ordering::Relaxed) > 0
+    }
+
+    /// Enter an in-flight request scope when metastable overload rules are active.
+    /// Zero-cost (`None`) when no metastable rules are installed.
+    #[must_use]
+    #[inline]
+    pub fn enter_in_flight(&self) -> Option<InFlightGuard> {
+        if !self.has_metastable_rules() {
+            return None;
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        Some(InFlightGuard {
+            counter: Arc::clone(&self.in_flight),
+        })
+    }
+
+    /// Current tracked in-flight request count (populated when metastable rules are active).
+    #[must_use]
+    pub fn current_in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::Acquire)
     }
 
     /// Returns `true` when at least one `FaultAction::DependencyOutage` rule is active.
@@ -768,8 +872,176 @@ impl FaultRegistry {
                         | FaultAction::DependencyOutage { .. }
                         | FaultAction::PoisonPill { .. }
                         | FaultAction::SqsLeaseExpiryRace
+                        | FaultAction::MetastableOverload { .. }
+                        | FaultAction::StaleConnectionReset { .. }
+                        | FaultAction::RegionReadOnly { .. }
+                        | FaultAction::RegionBlackout { .. }
                 )
         })
+    }
+
+    /// Evaluate regional failover rules (`RegionBlackout` and `RegionReadOnly`).
+    #[must_use]
+    pub fn evaluate_region_fault(
+        &self,
+        ctx: &FaultContext<'_>,
+        is_write: bool,
+    ) -> Option<FaultAction> {
+        if !self.has_active_rules() {
+            return None;
+        }
+        let req_region = ctx.region.unwrap_or("us-east-1");
+        let now_ms = crate::clock::global().now_millis();
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for rule in rules.iter() {
+            if rule.spec.phase != FaultPhase::PreExecution || !rule.is_within_window(now_ms) {
+                continue;
+            }
+            if rule.spec.service != "*" && !rule.spec.service.eq_ignore_ascii_case(ctx.service) {
+                continue;
+            }
+            match &rule.spec.action {
+                FaultAction::RegionBlackout { region, code }
+                    if (region == "*" || region.eq_ignore_ascii_case(req_region))
+                        && self.try_trigger_rule(rule) =>
+                {
+                    return Some(FaultAction::Error {
+                        code: code
+                            .clone()
+                            .unwrap_or_else(|| "RegionUnavailableException".to_owned()),
+                        message: Some(format!(
+                            "Simulated region blackout in '{req_region}' (all read/write traffic \
+                             rejected)"
+                        )),
+                        status_code: Some(503),
+                        cancellation_reason: None,
+                    });
+                }
+                FaultAction::RegionReadOnly { region, code }
+                    if is_write
+                        && (region == "*" || region.eq_ignore_ascii_case(req_region))
+                        && self.try_trigger_rule(rule) =>
+                {
+                    return Some(FaultAction::Error {
+                        code: code
+                            .clone()
+                            .unwrap_or_else(|| "ReadOnlyRegionException".to_owned()),
+                        message: Some(format!(
+                            "Simulated read-only failover degradation in '{req_region}' (writes \
+                             rejected, reads allowed)"
+                        )),
+                        status_code: Some(503),
+                        cancellation_reason: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Evaluate Keep-Alive connection-pool poisoning (`StaleConnectionReset`) on a
+    /// persistent TCP connection's 1-based request sequence number `conn_req_seq`.
+    #[must_use]
+    pub fn evaluate_stale_connection_reset(
+        &self,
+        ctx: &FaultContext<'_>,
+        conn_req_seq: u64,
+    ) -> bool {
+        if !self.has_active_rules() {
+            return false;
+        }
+        let now_ms = crate::clock::global().now_millis();
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for rule in rules.iter() {
+            let FaultAction::StaleConnectionReset { after_requests } = rule.spec.action else {
+                continue;
+            };
+            if conn_req_seq < after_requests.max(1)
+                || !rule.matches(ctx)
+                || !rule.is_within_window(now_ms)
+            {
+                continue;
+            }
+            if self.try_trigger_rule(rule) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluate `FaultAction::MetastableOverload` hysteresis collapse state machine.
+    #[must_use]
+    pub fn evaluate_metastable(&self, ctx: &FaultContext<'_>) -> Option<FaultAction> {
+        if !self.has_metastable_rules() {
+            return None;
+        }
+        let in_flight = self.in_flight.load(Ordering::Acquire);
+        let now_ms = crate::clock::global().now_millis();
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for rule in rules.iter() {
+            let FaultAction::MetastableOverload {
+                concurrency_threshold,
+                recovery_threshold,
+                base_delay_ms,
+                shed_probability,
+                ref code,
+                status_code,
+            } = rule.spec.action
+            else {
+                continue;
+            };
+            if !rule.matches(ctx) || !rule.is_within_window(now_ms) {
+                continue;
+            }
+            let trigger_at = u64::from(concurrency_threshold.max(1));
+            let recover_at = u64::from(recovery_threshold).min(trigger_at.saturating_sub(1));
+            let was_collapsed = rule.collapsed.load(Ordering::Acquire);
+            let is_collapsed = if in_flight >= trigger_at {
+                rule.collapsed.store(true, Ordering::Release);
+                true
+            } else if was_collapsed && in_flight <= recover_at {
+                rule.collapsed.store(false, Ordering::Release);
+                false
+            } else {
+                was_collapsed
+            };
+            if !is_collapsed {
+                continue;
+            }
+            rule.matched.fetch_add(1, Ordering::Relaxed);
+            rule.hits.fetch_add(1, Ordering::Relaxed);
+            let shed_p = shed_probability.clamp(0.0, 1.0);
+            if shed_p >= 1.0 || (shed_p > 0.0 && self.next_unit_f64() < shed_p) {
+                return Some(FaultAction::Error {
+                    code: code
+                        .clone()
+                        .unwrap_or_else(|| "ServiceUnavailable".to_owned()),
+                    message: Some(format!(
+                        "Simulated metastable overload collapse (in_flight={in_flight}, \
+                         threshold={trigger_at}, recovery<={recover_at})"
+                    )),
+                    status_code: Some(status_code.unwrap_or(503)),
+                    cancellation_reason: None,
+                });
+            }
+            if base_delay_ms > 0 {
+                let excess = in_flight.saturating_sub(recover_at).max(1);
+                return Some(FaultAction::Delay {
+                    delay_ms: base_delay_ms.saturating_mul(excess),
+                });
+            }
+        }
+        None
     }
 
     /// Evaluate `FaultPhase::PostExecution` rules after the AWS service provider
@@ -953,6 +1225,10 @@ impl FaultRegistry {
                         | FaultAction::DependencyOutage { .. }
                         | FaultAction::PoisonPill { .. }
                         | FaultAction::SqsLeaseExpiryRace
+                        | FaultAction::MetastableOverload { .. }
+                        | FaultAction::StaleConnectionReset { .. }
+                        | FaultAction::RegionReadOnly { .. }
+                        | FaultAction::RegionBlackout { .. }
                 )
         })
     }

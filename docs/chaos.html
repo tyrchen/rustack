@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Chaos Engineering 4.0 &amp; Explorer — Rustack</title>
+    <meta name="description" content="Chaos Engineering 4.0 in Rustack: MetastableOverload, StaleConnectionReset, Region failover, Waveforms, PostExecution, AWS FIS, and deterministic chaos explore." />
+    <script>
+      try {
+        const p = new URLSearchParams(location.search);
+        if (p.get("theme") === "dark" || (!p.get("theme") && localStorage.getItem("rustack_pages_theme") === "dark")) {
+          document.documentElement.classList.add("dark");
+        }
+      } catch {}
+    </script>
+    <link rel="stylesheet" href="assets/site.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap nav">
+        <div class="brand-group">
+          <a class="brand" href="index.html">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <rect width="32" height="32" rx="8" fill="#D97757" />
+              <path d="M9 11h9a4 4 0 0 1 0 8H9V11Zm7 8 6 5" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Rustack</span>
+          </a>
+          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.18.0</a>
+        </div>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="services.html" data-i18n="nav_services">29 Services</a>
+          <a href="chaos.html" class="nav-active" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+          <a href="api.html" data-i18n="nav_api">CLI &amp; API</a>
+          <a href="https://github.com/tyrchen/rustack/releases" target="_blank" rel="noreferrer" data-i18n="nav_rel">Releases</a>
+          <a href="https://github.com/tyrchen/rustack" target="_blank" rel="noreferrer">GitHub</a>
+        </nav>
+        <div class="nav-actions">
+          <button class="pill-btn" id="langBtn" type="button">中文</button>
+          <button class="pill-btn" id="themeBtn" type="button">Dark</button>
+        </div>
+      </div>
+      <nav class="mobile-nav" aria-label="Mobile navigation">
+        <a href="index.html" data-i18n="nav_overview">Overview</a>
+        <a href="services.html" data-i18n="nav_services">29 Services</a>
+        <a href="chaos.html" class="nav-active" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+        <a href="api.html" data-i18n="nav_api">CLI &amp; API</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero-stage">
+        <div class="wrap">
+          <div class="hero-inner">
+            <div class="hero-kicker"><span class="kicker-dot"></span><span data-i18n="c_kicker">Chaos Engineering 4.0 · Deterministic Fault Exploration</span></div>
+            <h1 data-i18n="c_title">Every real AWS failure mode.<br /><span class="hero-accent">Reproducible down to the exact call.</span></h1>
+            <p class="hero-lead" data-i18n="c_lead">
+              From hysteresis metastable overload collapse and Keep-Alive pool poisoning to automated cutpoint exploration (<code>rustack chaos explore</code>) and native AWS FIS experiments — with 0% overhead when idle.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="stage stage-alt">
+        <div class="wrap">
+          <div class="stage-head">
+            <div class="stage-kicker" data-i18n="ex_kicker">Automated Bug Discovery</div>
+            <h2 data-i18n="ex_title"><code>rustack chaos explore</code></h2>
+            <p data-i18n="ex_desc">Combines microsecond Hot Snapshots, <code>RequestRecorder</code>, and surgical single-hit <code>PostExecution</code> / <code>PreExecution</code> faults to automatically expose double-debits, orphan records, and broken idempotency.</p>
+          </div>
+          <div class="grid-2">
+            <div class="card">
+              <span class="badge badge-accent" data-i18n="ex_how">HOW IT WORKS</span>
+              <h3 data-i18n="ex_h3">Systematic cutpoint search in 4 steps</h3>
+              <ul>
+                <li data-i18n="ex_li1"><strong>1. Baseline Snapshot</strong>: Captures an in-memory hot snapshot (<code>__explore_base__</code>) before running your workload.</li>
+                <li data-i18n="ex_li2"><strong>2. Clean Trace</strong>: Records every AWS call <code>(service, operation, occurrence)</code> and verifies your <code>--invariant</code> passes cleanly.</li>
+                <li data-i18n="ex_li3"><strong>3. Exhaustive Cutpoint Loop</strong>: For each step <em>k</em>, restores the snapshot in microseconds, injects a surgical 1-shot fault (e.g. <code>PostExecution 500</code> — state committed, response failed), re-runs your workload, and checks the invariant.</li>
+                <li data-i18n="ex_li4"><strong>4. Minimal Repro Bundle</strong>: On the first violation, writes a deterministic JSON bundle via <code>--output-repro</code> and exits non-zero for CI gating.</li>
+              </ul>
+            </div>
+            <div class="code-card">
+              <div class="code-head">
+                <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Catch a non-idempotent double-debit automatically</span></span>
+                <button class="copy-btn" type="button" data-copy="code-explore" data-i18n="copy">Copy</button>
+              </div>
+              <pre><code id="code-explore">rustack chaos explore \
+  --endpoint http://127.0.0.1:4566 \
+  --workload "./scripts/debit_account.sh" \
+  --invariant "./scripts/assert_balance_equals_90.sh" \
+  --faults post_exec_500,post_exec_reset,pre_exec_503 \
+  --max-steps 32 \
+  --output-repro ./double-debit-repro.json
+
+# Output on violation:
+# {
+#   "violatedStep": 1,
+#   "service": "dynamodb",
+#   "operation": "UpdateItem",
+#   "faultMode": "post_exec_500",
+#   "invariantStderr": "double-debit detected: expected 90, got 80"
+# }</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="stage">
+        <div class="wrap">
+          <div class="stage-head">
+            <div class="stage-kicker" data-i18n="fm_kicker">Fault Taxonomy</div>
+            <h2 data-i18n="fm_title">20+ wire-faithful chaos primitives.</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="th_cat">Category</th>
+                  <th data-i18n="th_act">Fault Action / Capability</th>
+                  <th data-i18n="th_eff">Production Failure Mode Modeled</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><span class="badge badge-accent">Chaos 4.0</span></td><td><code>metastableOverload</code></td><td>Hysteresis concurrency collapse: once in-flight requests hit <code>concurrencyThreshold</code>, latches into 503 load-shedding + queueing delay until load falls to <code>recoveryThreshold</code> (tests retry storms &amp; circuit breakers)</td></tr>
+                <tr><td><span class="badge badge-accent">Chaos 4.0</span></td><td><code>staleConnectionReset</code></td><td>Poisons HTTP/1.1 Keep-Alive connection pools by silently resetting the TCP connection on its <code>afterRequests</code>-th reused request</td></tr>
+                <tr><td><span class="badge badge-accent">Chaos 4.0</span></td><td><code>regionReadOnly</code> / <code>regionBlackout</code></td><td>Regional failover drills: reject writes while keeping reads alive in a degraded region, or black-hole an entire AWS region</td></tr>
+                <tr><td><span class="badge badge-purple">Chaos 3.0</span></td><td><code>waveform</code> (<code>rampUp</code> / <code>sawtooth</code> / <code>spike</code>)</td><td><code>SimClock</code>-driven time-varying probability curves to test circuit-breaker trip &amp; recovery thresholds deterministically</td></tr>
+                <tr><td><span class="badge badge-purple">Chaos 3.0</span></td><td><code>dependencyOutage</code></td><td>Cascading blast radius: KMS outage breaks SSM <code>SecureString</code> &amp; Secrets Manager; <code>cognito-idp</code> outage breaks JWT verification</td></tr>
+                <tr><td><span class="badge badge-purple">Chaos 3.0</span></td><td><code>poisonPill</code> / <code>sqsLeaseExpiryRace</code></td><td>Corrupts async SQS payloads to verify DLQ routing, or forces <code>VisibilityTimeout=0</code> so concurrent consumers race on the same message</td></tr>
+                <tr><td><span class="badge badge-blue">Semantic</span></td><td><code>phase: postExecution</code></td><td>Commits real DynamoDB/S3/SQS state first, then injects 500 / TCP reset / blackhole — tests ambiguous write idempotency</td></tr>
+                <tr><td><span class="badge badge-blue">Semantic</span></td><td><code>staleRead</code> / <code>clockSkew</code> / <code>sqsReorder</code> / <code>partialBatch</code></td><td>Serves real historical DynamoDB revisions on <code>ConsistentRead=false</code>, triggers SigV4 <code>RequestTimeTooSkewed</code>, reorders standard SQS, or returns <code>UnprocessedItems</code></td></tr>
+                <tr><td><span class="badge badge-amber">L4 &amp; Stream</span></td><td><code>acceptReset</code> / <code>tcpReset</code> / <code>requestBodyReset</code> / <code>blackhole</code> / <code>bandwidthThrottle</code> / <code>truncateBody</code> / <code>corruptBody</code></td><td>TCP accept drops, mid-stream resets, silent timeouts, byte-rate slow streams, truncated/bit-flipped response payloads</td></tr>
+                <tr><td><span class="badge badge-green">GenAI &amp; Async</span></td><td>Bedrock Agent Chaos / <code>lambdaColdStart</code> / <code>lambdaThrottle429</code> / <code>eventBridgeDrop</code></td><td>Malformed tool-call JSON, context-window overflow, <code>max_tokens</code> truncation, mid-stream drops, Lambda cold starts &amp; 429 throttles</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap foot-row">
+        <div>Rustack · MITNC-1.0 · Copyright © 2025–2026 Tyr Chen</div>
+        <div class="foot-links">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="services.html" data-i18n="nav_services">29 Services</a>
+          <a href="api.html" data-i18n="nav_api">CLI &amp; API</a>
+          <a href="https://github.com/tyrchen/rustack" target="_blank" rel="noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="assets/site.js"></script>
+    <script>
+      initRustackSite({
+        nav_overview: "总览",
+        nav_services: "29 项服务",
+        nav_chaos: "Chaos 4.0 与探索",
+        nav_api: "CLI 与 API",
+        nav_rel: "版本发布",
+        c_kicker: "Chaos Engineering 4.0 · 确定性故障切点探索",
+        c_title: "复现每一种真实 AWS 故障。<br /><span class=\"hero-accent\">精确到某一次调用，100% 可复现。</span>",
+        c_lead: "从亚稳态并发雪崩与 Keep-Alive 连接池毒化，到自动化故障切点探索器（<code>rustack chaos explore</code>）与原生 AWS FIS 实验——无规则时空闲开销为 0%。",
+        ex_kicker: "自动化 Bug 挖掘",
+        ex_title: "<code>rustack chaos explore</code>",
+        ex_desc: "将微秒级热快照、<code>RequestRecorder</code> 与单次精准 <code>PostExecution</code>/<code>PreExecution</code> 注入合为一体，自动发现重复扣款、孤儿数据与非幂等写 Bug。",
+        ex_how: "工作原理",
+        ex_h3: "4 步完成全切点确定性搜索",
+        ex_li1: "<strong>1. 拍摄基线热快照</strong>：运行前捕获内存热快照（<code>__explore_base__</code>）。",
+        ex_li2: "<strong>2. 录制干净轨迹</strong>：记录所有 AWS 调用 <code>(service, operation, occurrence)</code> 并确认干净运行满足 <code>--invariant</code>。",
+        ex_li3: "<strong>3. 逐切点回滚注入</strong>：对第 <em>k</em> 步微秒级恢复快照、注入单次故障（如 <code>PostExecution 500</code> 写已提交但响应失败）、重跑业务并验证不变量。",
+        ex_li4: "<strong>4. 自动导出最小复现包</strong>：首个违例立刻通过 <code>--output-repro</code> 输出最小 JSON 复现包并以非零码退出（可直接作 CI 门禁）。",
+        copy: "复制",
+        fm_kicker: "故障原语全景",
+        fm_title: "20+ 种高保真混沌注入原语。",
+        th_cat: "分类",
+        th_act: "故障动作 / 能力",
+        th_eff: "真实模拟的 AWS 生产失效模式"
+      });
+    </script>
+  </body>
+</html>

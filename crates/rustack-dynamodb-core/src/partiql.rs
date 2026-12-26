@@ -197,6 +197,137 @@ pub fn batch_execute_statement(
     Ok(BatchExecuteStatementOutput { responses })
 }
 
+/// One statement inside `DynamoDB_20120810.ExecuteTransaction`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ParameterizedStatement {
+    /// PartiQL statement (`SELECT`, `INSERT`, `UPDATE`, `DELETE`).
+    pub statement: String,
+    /// Positional `?` parameters.
+    #[serde(default)]
+    pub parameters: Vec<AttributeValue>,
+}
+
+/// Wire input for `DynamoDB_20120810.ExecuteTransaction`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ExecuteTransactionInput {
+    /// Ordered list of 1..=100 PartiQL statements to execute atomically.
+    pub transact_statements: Vec<ParameterizedStatement>,
+    /// Optional idempotency token.
+    #[serde(default)]
+    pub client_request_token: Option<String>,
+}
+
+/// Per-statement response inside `ExecuteTransactionOutput`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ItemResponse {
+    /// Returned item (populated for `SELECT` statements).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<HashMap<String, AttributeValue>>,
+}
+
+/// Wire output for `DynamoDB_20120810.ExecuteTransaction`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ExecuteTransactionOutput {
+    /// One response per input statement.
+    pub responses: Vec<ItemResponse>,
+}
+
+/// Execute up to 100 PartiQL statements atomically.
+///
+/// Captures a lightweight in-memory snapshot of every referenced table's items
+/// prior to mutation; if any statement fails, all mutations across all tables
+/// are rolled back atomically and `TransactionCanceledException` is returned.
+pub fn execute_transaction(
+    provider: &RustackDynamoDB,
+    input: ExecuteTransactionInput,
+) -> Result<ExecuteTransactionOutput, DynamoDBError> {
+    if input.transact_statements.is_empty() || input.transact_statements.len() > 100 {
+        return Err(DynamoDBError::validation(
+            "ExecuteTransaction requires between 1 and 100 TransactStatements",
+        ));
+    }
+
+    // Snapshot every referenced table so any mid-transaction failure rolls back cleanly.
+    let mut snapshots: HashMap<String, Vec<HashMap<String, AttributeValue>>> = HashMap::new();
+    for stmt in &input.transact_statements {
+        if let Some(table_name) = extract_table_hint(&stmt.statement)
+            && !snapshots.contains_key(&table_name)
+            && let Some(table) = provider.state.get_table(&table_name)
+        {
+            let (items, _) = table.storage.scan(None, None, None, None);
+            snapshots.insert(table_name, items);
+        }
+    }
+
+    let mut responses = Vec::with_capacity(input.transact_statements.len());
+    for (idx, req) in input.transact_statements.into_iter().enumerate() {
+        match execute_statement(
+            provider,
+            ExecuteStatementInput {
+                statement: req.statement,
+                parameters: req.parameters,
+                consistent_read: Some(true),
+                limit: None,
+                next_token: None,
+            },
+        ) {
+            Ok(out) => responses.push(ItemResponse {
+                item: out.items.into_iter().next(),
+            }),
+            Err(err) => {
+                // Roll back all mutated tables to their pre-transaction items via provider ops
+                // so secondary indexes (GSI/LSI) stay completely consistent.
+                for (table_name, original_items) in snapshots {
+                    if let Some(table) = provider.state.get_table(&table_name) {
+                        let key_attrs: Vec<String> = {
+                            let mut ks = vec![table.key_schema.partition_key.name.clone()];
+                            if let Some(ref sk) = table.key_schema.sort_key {
+                                ks.push(sk.name.clone());
+                            }
+                            ks
+                        };
+                        let (current, _) = table.storage.scan(None, None, None, None);
+                        for item in current {
+                            let mut key = HashMap::new();
+                            for k in &key_attrs {
+                                if let Some(v) = item.get(k) {
+                                    key.insert(k.clone(), v.clone());
+                                }
+                            }
+                            let _ = provider.handle_delete_item(DeleteItemInput {
+                                table_name: table_name.clone(),
+                                key,
+                                ..Default::default()
+                            });
+                        }
+                        for item in original_items {
+                            let _ = provider.handle_put_item(PutItemInput {
+                                table_name: table_name.clone(),
+                                item,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                return Err(DynamoDBError::with_message(
+                    rustack_dynamodb_model::error::DynamoDBErrorCode::TransactionCanceledException,
+                    format!(
+                        "Transaction cancelled at statement {idx}: {} ({})",
+                        err.message,
+                        err.code.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(ExecuteTransactionOutput { responses })
+}
+
 fn extract_table_hint(stmt: &str) -> Option<String> {
     let upper = stmt.to_ascii_uppercase();
     for kw in [" FROM ", " INTO ", "UPDATE "] {

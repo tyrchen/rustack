@@ -165,6 +165,61 @@ fn parse_arn(arn: &str) -> Result<(String, Option<String>), LambdaServiceError> 
     Ok((name, qualifier))
 }
 
+/// Resolve a qualifier to a specific `VersionRecord` with optional weighted
+/// canary routing (`AdditionalVersionWeights`) when the qualifier is an alias.
+///
+/// `draw` must be in `[0.0, 1.0)`. When `alias.routing_config` has additional
+/// version weights (e.g., `{"2": 0.25}`), draws `< sum_of_weights` select the
+/// corresponding weighted version deterministically; otherwise the alias's
+/// primary `function_version` is returned.
+///
+/// # Errors
+///
+/// Returns `VersionNotFound` or `AliasNotFound` if the qualifier cannot
+/// be resolved to an existing version.
+pub fn resolve_version_weighted<'a>(
+    function: &'a FunctionRecord,
+    qualifier: Option<&str>,
+    draw: f64,
+) -> Result<&'a VersionRecord, LambdaServiceError> {
+    if let Some(q) = qualifier {
+        Qualifier::parse(q)?;
+    }
+    if let Some(q) = qualifier
+        && q != "$LATEST"
+        && q.parse::<u64>().is_err()
+        && let Some(alias) = function.aliases.get(q)
+        && let Some(weights) = alias.routing_config.as_ref()
+        && !weights.is_empty()
+    {
+        let mut sorted: Vec<(&String, f64)> = weights
+            .iter()
+            .filter(|(_, w)| **w > 0.0 && w.is_finite())
+            .map(|(k, w)| (k, *w))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        let mut acc = 0.0;
+        let normalized = draw.clamp(0.0, 0.999_999);
+        for (ver_str, weight) in sorted {
+            acc += weight;
+            if normalized < acc {
+                if ver_str == "$LATEST" {
+                    return Ok(&function.latest);
+                }
+                if let Ok(version_num) = ver_str.parse::<u64>() {
+                    return function.versions.get(&version_num).ok_or_else(|| {
+                        LambdaServiceError::VersionNotFound {
+                            function_name: function.name.clone(),
+                            version: ver_str.clone(),
+                        }
+                    });
+                }
+            }
+        }
+    }
+    resolve_version(function, qualifier)
+}
+
 /// Resolve a qualifier to a specific `VersionRecord`.
 ///
 /// Qualifiers can be:

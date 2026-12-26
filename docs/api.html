@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CLI &amp; Control-Plane API — Rustack</title>
+    <meta name="description" content="Complete Rustack CLI subcommands and /_rustack/* simulation, chaos, SimClock, physics, snapshot, FinOps, and lifecycle HTTP endpoints." />
+    <script>
+      try {
+        const p = new URLSearchParams(location.search);
+        if (p.get("theme") === "dark" || (!p.get("theme") && localStorage.getItem("rustack_pages_theme") === "dark")) {
+          document.documentElement.classList.add("dark");
+        }
+      } catch {}
+    </script>
+    <link rel="stylesheet" href="assets/site.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap nav">
+        <div class="brand-group">
+          <a class="brand" href="index.html">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <rect width="32" height="32" rx="8" fill="#D97757" />
+              <path d="M9 11h9a4 4 0 0 1 0 8H9V11Zm7 8 6 5" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Rustack</span>
+          </a>
+          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.18.0</a>
+        </div>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="services.html" data-i18n="nav_services">29 Services</a>
+          <a href="chaos.html" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+          <a href="api.html" class="nav-active" data-i18n="nav_api">CLI &amp; API</a>
+          <a href="https://github.com/tyrchen/rustack/releases" target="_blank" rel="noreferrer" data-i18n="nav_rel">Releases</a>
+          <a href="https://github.com/tyrchen/rustack" target="_blank" rel="noreferrer">GitHub</a>
+        </nav>
+        <div class="nav-actions">
+          <button class="pill-btn" id="langBtn" type="button">中文</button>
+          <button class="pill-btn" id="themeBtn" type="button">Dark</button>
+        </div>
+      </div>
+      <nav class="mobile-nav" aria-label="Mobile navigation">
+        <a href="index.html" data-i18n="nav_overview">Overview</a>
+        <a href="services.html" data-i18n="nav_services">29 Services</a>
+        <a href="chaos.html" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+        <a href="api.html" class="nav-active" data-i18n="nav_api">CLI &amp; API</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero-stage">
+        <div class="wrap">
+          <div class="hero-inner">
+            <div class="hero-kicker"><span class="kicker-dot"></span><span data-i18n="a_kicker">CLI &amp; Control-Plane API Reference</span></div>
+            <h1 data-i18n="a_title">One binary.<br /><span class="hero-accent">Full control over time, physics &amp; failure.</span></h1>
+            <p class="hero-lead" data-i18n="a_lead">
+              Drive Rustack from the terminal or CI pipelines via built-in subcommands and structured JSON endpoints under <code>/_rustack/*</code> (with optional admin / read-only token separation).
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="stage stage-alt">
+        <div class="wrap">
+          <div class="stage-head">
+            <div class="stage-kicker" data-i18n="cli_k">CLI Subcommands</div>
+            <h2 data-i18n="cli_t">Built-in operator &amp; CI commands.</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="th_cmd">Command</th>
+                  <th data-i18n="th_desc">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><code>rustack [--profile benchmark|dev] [--enable-faults] [--iam-mode off|audit|enforce] [--physics instant|aws_realistic|aws_stressed] [--snapshot &lt;name&gt;] [--tls-self-signed]</code></td><td>Start the multi-service AWS gateway on <code>127.0.0.1:4566</code> (or <code>GATEWAY_LISTEN</code>).</td></tr>
+                <tr><td><code>rustack env [--endpoint URL] [--region us-east-1] [--tls]</code></td><td>Emit shell <code>export</code> lines to point AWS CLI and SDKs at Rustack.</td></tr>
+                <tr><td><code>rustack doctor</code></td><td>Inspect CPU cores, port 4566, Docker socket, and benchmark tuning hints.</td></tr>
+                <tr><td><code>rustack bench --workload ddb-batch --concurrency 32 --duration 15 [--rate 10000]</code></td><td>Run closed-loop or open-loop (anti-Coordinated-Omission) AWS load benchmarks.</td></tr>
+                <tr><td><code>rustack chaos run &lt;scenario.yaml&gt; | --preset &lt;name&gt; [--junit out.xml] [--markdown out.md]</code></td><td>Execute declarative chaos drills or golden presets (<code>hot-partition</code>, <code>az-brownout</code>, <code>kms-blast-radius</code>, <code>ramp-up-circuit-breaker</code>, <code>sqs-duplicate-storm</code>) and assert Resilience Scorecard &amp; business invariants. Also aliased as <code>rustack gameday run</code>.</td></tr>
+                <tr><td><code>rustack chaos explore --workload &lt;cmd&gt; --invariant &lt;cmd&gt; [--faults post_exec_500,pre_exec_503] [--output-repro repro.json]</code></td><td>Deterministic fault-cutpoint explorer: snapshots state, records AWS steps, injects surgical cutpoint faults, and exports minimal repro bundles on invariant violation.</td></tr>
+                <tr><td><code>rustack deploy &lt;stack.yaml&gt; [--snapshot baseline]</code></td><td>Provision declarative AWS resources directly against Rustack and optionally capture a named snapshot.</td></tr>
+                <tr><td><code>rustack replay &lt;trace.jsonl&gt; [--speed 1.0]</code></td><td>Replay recorded AWS JSONL traffic traces for regression testing.</td></tr>
+                <tr><td><code>rustack tls trust [--dir .rustack/tls]</code></td><td>Generate a local self-signed TLS cert + key with OS/SDK trust setup instructions.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="stage">
+        <div class="wrap">
+          <div class="stage-head">
+            <div class="stage-kicker" data-i18n="cp_k">HTTP Control Plane</div>
+            <h2 data-i18n="cp_t"><code>/_rustack/*</code> Simulation &amp; Introspection Endpoints</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="th_ep">Endpoint</th>
+                  <th data-i18n="th_role">Purpose</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><code>GET /_rustack/ui</code></td><td>Embedded full-width <strong>Chaos Studio 4.0</strong> Web Workbench (zero external CDN dependencies).</td></tr>
+                <tr><td><code>GET /_rustack/lifecycle</code> · <code>GET /_localstack/health</code></td><td>Live 9-dimension lifecycle closure report (29/29 services, <code>closed: true</code>) and LocalStack-compatible health map.</td></tr>
+                <tr><td><code>POST/GET/DELETE /_rustack/faults</code></td><td>Install, list, or clear Chaos 4.0 fault rules (requires <code>--enable-faults</code>).</td></tr>
+                <tr><td><code>GET /_rustack/chaos/scorecard</code> · <code>POST .../reset</code></td><td>Quantitative Resilience Scorecard (<code>resilienceScore</code>, <code>grade</code>, <code>retryAmplificationRatio</code>, recommendations).</td></tr>
+                <tr><td><code>GET /_rustack/clock</code> · <code>POST /_rustack/clock/{advance|freeze|resume|reset}</code></td><td>Deterministic virtual time-travel across all 29 services (with optional <code>reapTtl: true</code>).</td></tr>
+                <tr><td><code>GET/PUT /_rustack/physics</code> · <code>GET /_rustack/physics/hot-partitions</code></td><td>Configure AWS Physics profiles / custom per-partition WCU/RCU budgets and inspect live hot-partition throttles.</td></tr>
+                <tr><td><code>POST /_rustack/snapshots/hot/{name}/{take|restore}</code> · <code>GET .../{a}/diff/{b}</code></td><td>Microsecond in-memory hot snapshots and structural state diffing across DynamoDB/S3/SQS.</td></tr>
+                <tr><td><code>GET /_rustack/finops/{report|what-if|diff}</code> · <code>POST .../baseline</code></td><td>Live 30-day projected AWS USD bill attribution, baseline regression diff, and What-If optimizer.</td></tr>
+                <tr><td><code>PUT /_rustack/iam/mode</code> · <code>GET /_rustack/iam/audit</code></td><td>Switch IAM enforcement (<code>off</code>/<code>audit</code>/<code>enforce</code>) and export auto-synthesized Least-Privilege IAM policies.</td></tr>
+                <tr><td><code>POST/GET/DELETE /_rustack/bedrock/rules</code></td><td>Program deterministic Bedrock 2.0 responses, <code>toolUse</code> payloads, and AI Agent chaos rules.</td></tr>
+                <tr><td><code>GET /_rustack/admin/stats</code> · <code>POST /_rustack/admin/reset</code></td><td>Inspect live storage/Firehose/Pipes/AppConfig telemetry or wipe 100% of mutable state across all 29 services.</td></tr>
+                <tr><td><code>GET /_rustack/repro/export</code> · <code>POST /_rustack/repro/load</code></td><td>Export and reload complete deterministic chaos/physics/IAM reproduction bundles.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap foot-row">
+        <div>Rustack · MITNC-1.0 · Copyright © 2025–2026 Tyr Chen</div>
+        <div class="foot-links">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="services.html" data-i18n="nav_services">29 Services</a>
+          <a href="chaos.html" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+          <a href="https://github.com/tyrchen/rustack" target="_blank" rel="noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="assets/site.js"></script>
+    <script>
+      initRustackSite({
+        nav_overview: "总览",
+        nav_services: "29 项服务",
+        nav_chaos: "Chaos 4.0 与探索",
+        nav_api: "CLI 与 API",
+        nav_rel: "版本发布",
+        a_kicker: "CLI 与控制面 API 参考",
+        a_title: "单个二进制。<br /><span class=\"hero-accent\">全面掌控时间、物理节流与故障注入。</span>",
+        a_lead: "通过内置 CLI 子命令和 <code>/_rustack/*</code> 结构化 JSON 控制面（支持管理员 / 只读令牌分离）在终端与 CI 中灵活驱动 Rustack。",
+        cli_k: "CLI 子命令",
+        cli_t: "内置运维、演练与 CI 门禁命令。",
+        th_cmd: "命令",
+        th_desc: "用途说明",
+        cp_k: "HTTP 控制面",
+        cp_t: "<code>/_rustack/*</code> 仿真与可观测端点",
+        th_ep: "端点路径",
+        th_role: "功能说明"
+      });
+    </script>
+  </body>
+</html>

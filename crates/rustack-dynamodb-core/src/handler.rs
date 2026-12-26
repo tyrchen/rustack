@@ -391,6 +391,36 @@ fn dispatch(
             let output = crate::partiql::batch_execute_statement(provider, input)?;
             serialize(&output, &request_id)
         }
+        DynamoDBOperation::ExecuteTransaction => {
+            let input = deserialize(body)?;
+            let output = crate::partiql::execute_transaction(provider, input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::ExportTableToPointInTime => {
+            let input: serde_json::Value = deserialize(body)?;
+            let output = provider.handle_export_table_to_point_in_time(&input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::DescribeExport => {
+            let input: serde_json::Value = deserialize(body)?;
+            let output = provider.handle_describe_export(&input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::ListExports => {
+            let input: serde_json::Value = deserialize(body)?;
+            let output = provider.handle_list_exports(&input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::ImportTable => {
+            let input: serde_json::Value = deserialize(body)?;
+            let output = provider.handle_import_table(&input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::DescribeImport => {
+            let input: serde_json::Value = deserialize(body)?;
+            let output = provider.handle_describe_import(&input)?;
+            serialize(&output, &request_id)
+        }
         DynamoDBOperation::DescribeLimits => {
             let input = deserialize(body)?;
             let output = provider.handle_describe_limits(input)?;

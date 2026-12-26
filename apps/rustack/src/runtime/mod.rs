@@ -99,6 +99,9 @@ pub(crate) struct RuntimeWorkers {
     pub(crate) sts: Option<Arc<rustack_sts_core::provider::RustackSts>>,
     pub(crate) scheduler: Option<Arc<crate::scheduler::RustackScheduler>>,
     pub(crate) bedrock: Option<Arc<crate::bedrock::RustackBedrock>>,
+    pub(crate) firehose: Option<Arc<crate::firehose::RustackFirehose>>,
+    pub(crate) pipes: Option<Arc<crate::pipes::RustackPipes>>,
+    pub(crate) appconfig: Option<Arc<crate::appconfig::RustackAppConfig>>,
     pub(crate) hot_snapshots: tokio::sync::Mutex<BTreeMap<String, HotSnapshotEntry>>,
 }
 
@@ -269,7 +272,8 @@ impl RuntimeWorkers {
             .map(crate::workflows::WorkflowStatus::capabilities)
     }
 
-    /// Trigger an immediate EventBridge & Scheduler evaluation against `now_ms`.
+    /// Trigger an immediate EventBridge, Scheduler, Firehose, Pipes, and AppConfig
+    /// evaluation against `now_ms`.
     pub(crate) async fn fire_due_events_now(&self, now_ms: i64) -> usize {
         let mut fired = 0usize;
         #[cfg(feature = "events")]
@@ -278,6 +282,15 @@ impl RuntimeWorkers {
         }
         if let Some(scheduler) = &self.scheduler {
             fired = fired.saturating_add(scheduler.fire_due_schedules(now_ms).await);
+        }
+        if let Some(pipes) = &self.pipes {
+            fired = fired.saturating_add(pipes.poll_running_pipes().await);
+        }
+        if let Some(firehose) = &self.firehose {
+            fired = fired.saturating_add(firehose.flush_due_streams(now_ms).await);
+        }
+        if let Some(appconfig) = &self.appconfig {
+            fired = fired.saturating_add(appconfig.evaluate_deployments(now_ms));
         }
         fired
     }
@@ -325,6 +338,24 @@ impl RuntimeWorkers {
         #[cfg(feature = "s3")]
         if let Some(s3) = &self.s3 {
             out.insert("s3".to_owned(), serde_json::json!(s3.stats()));
+        }
+        if let Some(firehose) = &self.firehose {
+            out.insert(
+                "firehose".to_owned(),
+                serde_json::json!(firehose.snapshot_streams()),
+            );
+        }
+        if let Some(pipes) = &self.pipes {
+            out.insert(
+                "pipes".to_owned(),
+                serde_json::json!(pipes.snapshot_pipes()),
+            );
+        }
+        if let Some(appconfig) = &self.appconfig {
+            out.insert(
+                "appconfig".to_owned(),
+                serde_json::json!(appconfig.snapshot_summary()),
+            );
         }
         serde_json::Value::Object(out)
     }

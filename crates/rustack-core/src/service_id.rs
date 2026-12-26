@@ -82,6 +82,15 @@ pub enum ServiceId {
     /// Amazon API Gateway REST API v1 (`apigateway`).
     #[serde(rename = "apigateway")]
     ApiGateway,
+    /// Amazon Data Firehose (`firehose`).
+    #[serde(rename = "firehose")]
+    Firehose,
+    /// Amazon `EventBridge` Pipes (`pipes`).
+    #[serde(rename = "pipes")]
+    Pipes,
+    /// AWS `AppConfig` (`appconfig` + `appconfigdata`).
+    #[serde(rename = "appconfig")]
+    AppConfig,
 }
 
 /// Wire protocol family spoken by an AWS service.
@@ -178,6 +187,9 @@ impl ServiceId {
         Self::Scheduler,
         Self::BedrockRuntime,
         Self::ApiGateway,
+        Self::Firehose,
+        Self::Pipes,
+        Self::AppConfig,
     ];
 
     /// Return the static [`ServiceDescriptor`] for this service.
@@ -656,6 +668,60 @@ impl ServiceId {
                     health_checked: true,
                 },
             },
+            Self::Firehose => ServiceDescriptor {
+                id: self,
+                wire_name: "firehose",
+                sigv4_name: "firehose",
+                protocol: WireProtocol::AwsJson11,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
+            Self::Pipes => ServiceDescriptor {
+                id: self,
+                wire_name: "pipes",
+                sigv4_name: "pipes",
+                protocol: WireProtocol::RestJson,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
+            Self::AppConfig => ServiceDescriptor {
+                id: self,
+                wire_name: "appconfig",
+                sigv4_name: "appconfig",
+                protocol: WireProtocol::RestJson,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
         }
     }
 
@@ -709,6 +775,9 @@ impl FromStr for ServiceId {
             "fis" => Ok(Self::Fis),
             "scheduler" | "eventbridge-scheduler" => Ok(Self::Scheduler),
             "bedrock-runtime" | "bedrock" => Ok(Self::BedrockRuntime),
+            "firehose" => Ok(Self::Firehose),
+            "pipes" | "eventbridge-pipes" => Ok(Self::Pipes),
+            "appconfig" | "appconfigdata" => Ok(Self::AppConfig),
             other => Err(RustackError::InvalidServiceId(other.to_owned())),
         }
     }
@@ -744,7 +813,7 @@ mod tests {
             assert!(desc.lifecycle.chaos_aware);
             assert!(desc.lifecycle.iam_enforced);
         }
-        assert_eq!(ServiceId::ALL.len(), 26);
+        assert_eq!(ServiceId::ALL.len(), 29);
     }
 
     #[test]
