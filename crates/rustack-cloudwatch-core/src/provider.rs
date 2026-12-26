@@ -614,6 +614,18 @@ impl RustackCloudWatch {
         Ok(())
     }
 
+    /// Return `true` when the named (or ARN-identified) metric alarm currently has
+    /// `StateValue::Alarm`.
+    #[must_use]
+    pub fn is_alarm_in_alarm_state(&self, alarm_name_or_arn: &str) -> bool {
+        let name = alarm_name_or_arn
+            .rsplit_once(":alarm:")
+            .map_or(alarm_name_or_arn, |(_, tail)| tail);
+        self.alarm_store.list_metric_alarms().into_iter().any(|a| {
+            a.alarm_name.as_deref() == Some(name) && a.state_value == Some(StateValue::Alarm)
+        })
+    }
+
     /// Describe alarms with optional name/prefix/state/type filters.
     #[instrument(skip(self, input))]
     #[allow(clippy::too_many_lines)]

@@ -18,4 +18,5 @@ mod harness;
 
 mod e2e_v7_evolution {
     mod suite_01_v7_p0_chaos4_explore;
+    mod suite_02_v7_p1_firehose_pipes_appconfig;
 }

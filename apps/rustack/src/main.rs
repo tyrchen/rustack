@@ -32,6 +32,7 @@
 //! | `RUSTACK_SNAPSHOT_DIR` | `.rustack/snapshots` | Snapshot storage root |
 
 mod apigateway_v1;
+mod appconfig;
 mod bedrock;
 mod cli_tools;
 mod cognito;
@@ -40,6 +41,7 @@ mod control_plane;
 mod esm_supervisor;
 #[cfg(feature = "events")]
 mod events_bridge;
+mod firehose;
 mod fis;
 mod gateway;
 #[cfg(feature = "s3")]
@@ -54,6 +56,7 @@ mod lambda_docker;
 mod lambda_fn_url;
 #[cfg(all(feature = "lambda", feature = "s3"))]
 mod lambda_s3_bridge;
+mod pipes;
 mod runtime;
 #[cfg(feature = "s3")]
 mod s3_event_bridge;
@@ -1094,7 +1097,10 @@ const fn is_service_compiled_in(id: rustack_core::ServiceId) -> bool {
         | ServiceId::Fis
         | ServiceId::Scheduler
         | ServiceId::BedrockRuntime
-        | ServiceId::ApiGateway => true,
+        | ServiceId::ApiGateway
+        | ServiceId::Firehose
+        | ServiceId::Pipes
+        | ServiceId::AppConfig => true,
     }
 }
 
@@ -1522,6 +1528,8 @@ fn build_services_with_runtime(
             None
         };
     #[cfg(feature = "cloudwatch")]
+    let mut cw_provider_arc: Option<Arc<RustackCloudWatch>> = None;
+    #[cfg(feature = "cloudwatch")]
     if is_enabled("cloudwatch") {
         let cw_config = CloudWatchConfig::from_env();
         info!(
@@ -1537,6 +1545,7 @@ fn build_services_with_runtime(
             }));
         }
         let cw_provider = Arc::new(cw_provider);
+        cw_provider_arc = Some(Arc::clone(&cw_provider));
         workers.register_resettable(
             rustack_core::ServiceId::CloudWatch,
             Arc::clone(&cw_provider),
@@ -1748,6 +1757,78 @@ fn build_services_with_runtime(
         )));
     }
 
+    // ----- Amazon Data Firehose (SimClock-buffered S3 delivery + GZIP) -----
+    let firehose_provider: Option<Arc<firehose::RustackFirehose>> = if is_enabled("firehose") {
+        let region = settings::var("DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+        let account =
+            settings::var("DEFAULT_ACCOUNT_ID").unwrap_or_else(|_| "000000000000".to_owned());
+        let provider = Arc::new(firehose::RustackFirehose::new(region, account));
+        workers.register_resettable(
+            rustack_core::ServiceId::Firehose,
+            Arc::clone(&provider),
+            firehose::RustackFirehose::reset,
+        );
+        workers.firehose = Some(Arc::clone(&provider));
+        services.push(Box::new(firehose::FirehoseServiceRouter::new(Arc::clone(
+            &provider,
+        ))));
+        Some(provider)
+    } else {
+        None
+    };
+
+    // ----- Amazon EventBridge Pipes (SQS -> Filter -> Lambda Enrich -> Target) -----
+    #[cfg_attr(not(feature = "lambda"), allow(unused_variables))]
+    let pipes_provider: Option<Arc<pipes::RustackPipes>> = if is_enabled("pipes") {
+        let region = settings::var("DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+        let account =
+            settings::var("DEFAULT_ACCOUNT_ID").unwrap_or_else(|_| "000000000000".to_owned());
+        let provider = Arc::new(pipes::RustackPipes::new(region, account));
+        #[cfg(feature = "sqs")]
+        if let Some(ref sqs) = sqs_provider_arc {
+            provider.attach_sqs(Arc::clone(sqs));
+        }
+        #[cfg(feature = "sns")]
+        if let Some(ref sns) = workers.sns {
+            provider.attach_sns(Arc::clone(sns));
+        }
+        #[cfg(feature = "events")]
+        if let Some(ref events) = workers.events {
+            provider.attach_events(Arc::clone(events));
+        }
+        if let Some(ref fh) = firehose_provider {
+            provider.attach_firehose(Arc::clone(fh));
+        }
+        workers.register_resettable(
+            rustack_core::ServiceId::Pipes,
+            Arc::clone(&provider),
+            pipes::RustackPipes::reset,
+        );
+        workers.pipes = Some(Arc::clone(&provider));
+        services.push(Box::new(pipes::PipesServiceRouter::new(Arc::clone(
+            &provider,
+        ))));
+        Some(provider)
+    } else {
+        None
+    };
+
+    // ----- AWS AppConfig & AppConfigData (SimClock progressive rollout + CW Alarm rollback) -----
+    if is_enabled("appconfig") {
+        let provider = Arc::new(appconfig::RustackAppConfig::new());
+        #[cfg(feature = "cloudwatch")]
+        if let Some(ref cw) = cw_provider_arc {
+            provider.attach_cloudwatch(Arc::clone(cw));
+        }
+        workers.register_resettable(
+            rustack_core::ServiceId::AppConfig,
+            Arc::clone(&provider),
+            appconfig::RustackAppConfig::reset,
+        );
+        workers.appconfig = Some(Arc::clone(&provider));
+        services.push(Box::new(appconfig::AppConfigServiceRouter::new(provider)));
+    }
+
     // ----- CloudWatch Logs (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "logs")]
     let mut logs_provider_arc: Option<Arc<RustackLogs>> = None;
@@ -1930,6 +2011,9 @@ fn build_services_with_runtime(
     };
     #[cfg(feature = "s3")]
     if let Some(s3_provider) = s3_provider_arc.as_ref() {
+        if let Some(ref fh) = firehose_provider {
+            fh.attach_s3(Arc::clone(s3_provider));
+        }
         providers.register_s3(Arc::clone(s3_provider));
         workers.register_resettable(
             rustack_core::ServiceId::S3,
@@ -2007,6 +2091,9 @@ fn build_services_with_runtime(
         }
         if let Some(ref apigw_v1) = apigw_v1_provider {
             apigw_v1.attach_lambda(Arc::clone(&lambda_provider));
+        }
+        if let Some(ref pipes) = pipes_provider {
+            pipes.attach_lambda(Arc::clone(&lambda_provider));
         }
         providers.register_lambda(Arc::clone(&lambda_provider));
         workers.register_resettable(
