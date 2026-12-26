@@ -91,6 +91,18 @@ pub enum ServiceId {
     /// AWS `AppConfig` (`appconfig` + `appconfigdata`).
     #[serde(rename = "appconfig")]
     AppConfig,
+    /// AWS X-Ray distributed tracing and live service graph (`xray`).
+    #[serde(rename = "xray")]
+    XRay,
+    /// Amazon Route 53 DNS, health checks, and regional failover (`route53`).
+    #[serde(rename = "route53")]
+    Route53,
+    /// Amazon Cognito Identity Pools (`cognito-identity`).
+    #[serde(rename = "cognito-identity")]
+    CognitoIdentity,
+    /// Amazon Bedrock Agent Runtime (`bedrock-agent-runtime`).
+    #[serde(rename = "bedrock-agent-runtime")]
+    BedrockAgentRuntime,
 }
 
 /// Wire protocol family spoken by an AWS service.
@@ -159,7 +171,7 @@ pub struct ServiceDescriptor {
 }
 
 impl ServiceId {
-    /// Exhaustive list of all 26 Rustack services in canonical registration order.
+    /// Exhaustive list of all 33 Rustack services in canonical registration order.
     pub const ALL: &'static [Self] = &[
         Self::S3,
         Self::DynamoDb,
@@ -190,6 +202,10 @@ impl ServiceId {
         Self::Firehose,
         Self::Pipes,
         Self::AppConfig,
+        Self::XRay,
+        Self::Route53,
+        Self::CognitoIdentity,
+        Self::BedrockAgentRuntime,
     ];
 
     /// Return the static [`ServiceDescriptor`] for this service.
@@ -722,6 +738,78 @@ impl ServiceId {
                     health_checked: true,
                 },
             },
+            Self::XRay => ServiceDescriptor {
+                id: self,
+                wire_name: "xray",
+                sigv4_name: "xray",
+                protocol: WireProtocol::RestJson,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
+            Self::Route53 => ServiceDescriptor {
+                id: self,
+                wire_name: "route53",
+                sigv4_name: "route53",
+                protocol: WireProtocol::RestXml,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
+            Self::CognitoIdentity => ServiceDescriptor {
+                id: self,
+                wire_name: "cognito-identity",
+                sigv4_name: "cognito-identity",
+                protocol: WireProtocol::AwsJson11,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: true,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
+            Self::BedrockAgentRuntime => ServiceDescriptor {
+                id: self,
+                wire_name: "bedrock-agent-runtime",
+                sigv4_name: "bedrock",
+                protocol: WireProtocol::RestJson,
+                stateful: true,
+                lifecycle: LifecycleCapabilities {
+                    resettable: true,
+                    hot_snapshot: false,
+                    cold_snapshot: false,
+                    sim_clock_aware: false,
+                    chaos_aware: true,
+                    iam_enforced: true,
+                    namespace_isolated: false,
+                    background_workers: false,
+                    health_checked: true,
+                },
+            },
         }
     }
 
@@ -778,6 +866,10 @@ impl FromStr for ServiceId {
             "firehose" => Ok(Self::Firehose),
             "pipes" | "eventbridge-pipes" => Ok(Self::Pipes),
             "appconfig" | "appconfigdata" => Ok(Self::AppConfig),
+            "xray" | "x-ray" => Ok(Self::XRay),
+            "route53" => Ok(Self::Route53),
+            "cognito-identity" => Ok(Self::CognitoIdentity),
+            "bedrock-agent-runtime" | "bedrock-agent" => Ok(Self::BedrockAgentRuntime),
             other => Err(RustackError::InvalidServiceId(other.to_owned())),
         }
     }
@@ -813,7 +905,7 @@ mod tests {
             assert!(desc.lifecycle.chaos_aware);
             assert!(desc.lifecycle.iam_enforced);
         }
-        assert_eq!(ServiceId::ALL.len(), 29);
+        assert_eq!(ServiceId::ALL.len(), 33);
     }
 
     #[test]

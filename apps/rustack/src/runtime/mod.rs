@@ -97,11 +97,19 @@ pub(crate) struct RuntimeWorkers {
     pub(crate) iam: Option<Arc<rustack_iam_core::provider::RustackIam>>,
     #[cfg(feature = "sts")]
     pub(crate) sts: Option<Arc<rustack_sts_core::provider::RustackSts>>,
+    #[cfg(feature = "secretsmanager")]
+    pub(crate) secretsmanager:
+        Option<Arc<rustack_secretsmanager_core::provider::RustackSecretsManager>>,
+    pub(crate) cognito: Option<Arc<crate::cognito::RustackCognito>>,
     pub(crate) scheduler: Option<Arc<crate::scheduler::RustackScheduler>>,
     pub(crate) bedrock: Option<Arc<crate::bedrock::RustackBedrock>>,
     pub(crate) firehose: Option<Arc<crate::firehose::RustackFirehose>>,
     pub(crate) pipes: Option<Arc<crate::pipes::RustackPipes>>,
     pub(crate) appconfig: Option<Arc<crate::appconfig::RustackAppConfig>>,
+    pub(crate) xray: Option<Arc<crate::xray::RustackXRay>>,
+    pub(crate) route53: Option<Arc<crate::route53::RustackRoute53>>,
+    pub(crate) cognito_identity: Option<Arc<crate::cognito_identity::RustackCognitoIdentity>>,
+    pub(crate) bedrock_agent: Option<Arc<crate::bedrock_agent::RustackBedrockAgent>>,
     pub(crate) hot_snapshots: tokio::sync::Mutex<BTreeMap<String, HotSnapshotEntry>>,
 }
 
@@ -356,6 +364,18 @@ impl RuntimeWorkers {
                 "appconfig".to_owned(),
                 serde_json::json!(appconfig.snapshot_summary()),
             );
+        }
+        if let Some(xray) = &self.xray {
+            out.insert("xray".to_owned(), xray.stats_summary());
+        }
+        if let Some(route53) = &self.route53 {
+            out.insert("route53".to_owned(), route53.stats_summary());
+        }
+        if let Some(cog_id) = &self.cognito_identity {
+            out.insert("cognitoIdentity".to_owned(), cog_id.stats_summary());
+        }
+        if let Some(bedrock_agent) = &self.bedrock_agent {
+            out.insert("bedrockAgent".to_owned(), bedrock_agent.stats_summary());
         }
         serde_json::Value::Object(out)
     }

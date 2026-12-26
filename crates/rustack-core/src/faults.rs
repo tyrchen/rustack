@@ -5,12 +5,17 @@
 //! `AtomicUsize::load(Ordering::Relaxed)` and returns `None` without locking or
 //! allocating.
 
-use std::sync::{
-    Arc, RwLock,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 /// Action taken when a fault rule fires.
@@ -191,10 +196,64 @@ pub enum FaultAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
     },
+    /// Deterministic concurrency race barrier: holds the first `parties` matching requests
+    /// at the pre-execution boundary and releases them simultaneously on the same microsecond
+    /// to reliably expose TOCTOU, lost-update, and oversell bugs.
+    #[serde(rename_all = "camelCase")]
+    BarrierRace {
+        /// Number of concurrent requests required to trip the barrier (minimum `2`).
+        parties: u32,
+        /// Maximum milliseconds to wait before releasing early (defaults to `2000`).
+        #[serde(default = "default_barrier_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Mid-flight credential expiry chaos: returns authentic AWS `ExpiredTokenException`
+    /// (or `ExpiredToken` on S3) to verify SDK and application automatic credential refresh.
+    #[serde(rename_all = "camelCase")]
+    CredentialExpiry {
+        /// Optional AWS error code override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// Optional human-readable error message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
 }
 
 const fn default_shed_probability() -> f64 {
     0.5
+}
+
+const fn default_barrier_timeout_ms() -> u64 {
+    2_000
+}
+
+/// Ticket returned by [`FaultRegistry::evaluate_barrier_race`] and awaited by the gateway
+/// immediately prior to invoking the target AWS service provider.
+#[derive(Debug, Clone)]
+pub struct BarrierTicket {
+    slot_key: String,
+    parties: usize,
+    timeout_ms: u64,
+}
+
+#[derive(Debug)]
+struct RaceBarrierState {
+    target: usize,
+    arrived: AtomicUsize,
+    released: AtomicBool,
+    notify: Notify,
+}
+
+impl RaceBarrierState {
+    fn new(target: usize) -> Self {
+        Self {
+            target,
+            arrived: AtomicUsize::new(0),
+            released: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
 }
 
 /// Time-varying incident probability waveform evaluated deterministically
@@ -315,6 +374,10 @@ pub struct ChaosScorecardSnapshot {
     pub requests_during_chaos: u64,
     /// Client/server errors (`4xx`/`5xx`) observed during active chaos.
     pub errors_during_chaos: u64,
+    /// Deterministic `BarrierRace` full-party simultaneous collisions triggered.
+    pub barrier_collisions: u64,
+    /// `BarrierRace` waits released early due to `timeout_ms`.
+    pub barrier_timeouts: u64,
     /// Observed client retry burst ratio (`requests_during_chaos / fault_injected_requests`).
     pub retry_amplification_ratio: f64,
     /// Overall resilience score in `0..=100`.
@@ -496,7 +559,9 @@ pub struct FaultRegistry {
     stale_read_count: AtomicUsize,
     dependency_count: AtomicUsize,
     metastable_count: AtomicUsize,
+    barrier_count: AtomicUsize,
     in_flight: Arc<AtomicU64>,
+    barriers: DashMap<String, Arc<RaceBarrierState>>,
     rules: RwLock<Vec<InstalledRule>>,
     prng_state: AtomicU64,
     total_requests: AtomicU64,
@@ -505,6 +570,8 @@ pub struct FaultRegistry {
     stale_reads_served: AtomicU64,
     requests_during_chaos: AtomicU64,
     errors_during_chaos: AtomicU64,
+    barrier_collisions: AtomicU64,
+    barrier_timeouts: AtomicU64,
 }
 
 impl Default for FaultRegistry {
@@ -524,7 +591,9 @@ impl FaultRegistry {
             stale_read_count: AtomicUsize::new(0),
             dependency_count: AtomicUsize::new(0),
             metastable_count: AtomicUsize::new(0),
+            barrier_count: AtomicUsize::new(0),
             in_flight: Arc::new(AtomicU64::new(0)),
+            barriers: DashMap::new(),
             rules: RwLock::new(Vec::new()),
             prng_state: AtomicU64::new(seed | 1),
             total_requests: AtomicU64::new(0),
@@ -533,6 +602,8 @@ impl FaultRegistry {
             stale_reads_served: AtomicU64::new(0),
             requests_during_chaos: AtomicU64::new(0),
             errors_during_chaos: AtomicU64::new(0),
+            barrier_collisions: AtomicU64::new(0),
+            barrier_timeouts: AtomicU64::new(0),
         }
     }
 
@@ -652,7 +723,12 @@ impl FaultRegistry {
         let before = rules.len();
         rules.retain(|r| r.id != id);
         self.sync_rule_counters(&rules);
-        rules.len() != before
+        if rules.len() == before {
+            false
+        } else {
+            self.release_barriers_for_prefix(id);
+            true
+        }
     }
 
     /// Remove all installed rules and return how many were cleared.
@@ -664,7 +740,34 @@ impl FaultRegistry {
         let count = rules.len();
         rules.clear();
         self.sync_rule_counters(&rules);
+        self.release_all_barriers();
         count
+    }
+
+    fn release_barriers_for_prefix(&self, rule_id: &str) {
+        let prefix = format!("{rule_id}:");
+        let keys: Vec<String> = self
+            .barriers
+            .iter()
+            .filter(|e| e.key().starts_with(&prefix))
+            .map(|e| e.key().clone())
+            .collect();
+        for key in keys {
+            if let Some((_, state)) = self.barriers.remove(&key) {
+                state.released.store(true, Ordering::Release);
+                state.notify.notify_waiters();
+            }
+        }
+    }
+
+    fn release_all_barriers(&self) {
+        let keys: Vec<String> = self.barriers.iter().map(|e| e.key().clone()).collect();
+        for key in keys {
+            if let Some((_, state)) = self.barriers.remove(&key) {
+                state.released.store(true, Ordering::Release);
+                state.notify.notify_waiters();
+            }
+        }
     }
 
     fn sync_rule_counters(&self, rules: &[InstalledRule]) {
@@ -689,6 +792,129 @@ impl FaultRegistry {
             .filter(|r| matches!(r.spec.action, FaultAction::MetastableOverload { .. }))
             .count();
         self.metastable_count.store(metastable, Ordering::Release);
+        let barrier = rules
+            .iter()
+            .filter(|r| matches!(r.spec.action, FaultAction::BarrierRace { .. }))
+            .count();
+        self.barrier_count.store(barrier, Ordering::Release);
+    }
+
+    /// Returns `true` when at least one `FaultAction::BarrierRace` rule is active.
+    #[must_use]
+    #[inline]
+    pub fn has_barrier_rules(&self) -> bool {
+        self.enabled && self.barrier_count.load(Ordering::Relaxed) > 0
+    }
+
+    /// Evaluate whether `ctx` should enter a deterministic `BarrierRace` synchronization slot.
+    #[must_use]
+    pub fn evaluate_barrier_race(&self, ctx: &FaultContext<'_>) -> Option<BarrierTicket> {
+        if !self.has_barrier_rules() {
+            return None;
+        }
+        let now_ms = crate::clock::global().now_millis();
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for rule in rules.iter() {
+            let FaultAction::BarrierRace {
+                parties,
+                timeout_ms,
+            } = rule.spec.action
+            else {
+                continue;
+            };
+            if rule.spec.phase != FaultPhase::PreExecution
+                || !rule.is_within_window(now_ms)
+                || !rule.matches(ctx)
+            {
+                continue;
+            }
+            if self.try_trigger_rule(rule) {
+                let slot_key = format!(
+                    "{}:{}:{}:{}",
+                    rule.id,
+                    ctx.service,
+                    ctx.operation.unwrap_or("*"),
+                    ctx.resource.unwrap_or("*"),
+                );
+                return Some(BarrierTicket {
+                    slot_key,
+                    parties: usize::try_from(parties).unwrap_or(2).max(2),
+                    timeout_ms: timeout_ms.clamp(10, 30_000),
+                });
+            }
+        }
+        None
+    }
+
+    /// Wait until all `parties` arrive at the barrier (returning `true` on simultaneous release)
+    /// or `timeout_ms` elapses (returning `false` so callers never deadlock).
+    pub async fn await_barrier(&self, ticket: BarrierTicket) -> bool {
+        let state = {
+            let mut entry = self
+                .barriers
+                .entry(ticket.slot_key.clone())
+                .or_insert_with(|| Arc::new(RaceBarrierState::new(ticket.parties)));
+            if entry.released.load(Ordering::Acquire) {
+                *entry = Arc::new(RaceBarrierState::new(ticket.parties));
+            }
+            Arc::clone(&entry)
+        };
+
+        let notified = state.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let arrived = state.arrived.fetch_add(1, Ordering::AcqRel) + 1;
+        if arrived >= state.target {
+            state.released.store(true, Ordering::Release);
+            self.barriers
+                .remove_if(&ticket.slot_key, |_, v| Arc::ptr_eq(v, &state));
+            state.notify.notify_waiters();
+            self.barrier_collisions.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if state.released.load(Ordering::Acquire) {
+            return true;
+        }
+
+        if tokio::time::timeout(Duration::from_millis(ticket.timeout_ms), notified)
+            .await
+            .is_ok()
+        {
+            true
+        } else {
+            state.released.store(true, Ordering::Release);
+            self.barriers
+                .remove_if(&ticket.slot_key, |_, v| Arc::ptr_eq(v, &state));
+            state.notify.notify_waiters();
+            self.barrier_timeouts.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    /// Side-effect-free check indicating whether an active `RegionBlackout` rule currently
+    /// blacks out `region` (used by Route 53 failover health checks).
+    #[must_use]
+    pub fn is_region_blackout(&self, region: &str) -> bool {
+        if !self.has_active_rules() {
+            return false;
+        }
+        let now_ms = crate::clock::global().now_millis();
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rules.iter().any(|rule| {
+            rule.is_within_window(now_ms)
+                && matches!(
+                    &rule.spec.action,
+                    FaultAction::RegionBlackout { region: r, .. }
+                        if r == "*" || r.eq_ignore_ascii_case(region)
+                )
+        })
     }
 
     /// Returns `true` when at least one `FaultAction::MetastableOverload` rule is active.
@@ -771,6 +997,8 @@ impl FaultRegistry {
         self.stale_reads_served.store(0, Ordering::Relaxed);
         self.requests_during_chaos.store(0, Ordering::Relaxed);
         self.errors_during_chaos.store(0, Ordering::Relaxed);
+        self.barrier_collisions.store(0, Ordering::Relaxed);
+        self.barrier_timeouts.store(0, Ordering::Relaxed);
     }
 
     /// Build a live snapshot of the Chaos Resilience Scorecard (`GET /_rustack/chaos/scorecard`).
@@ -782,6 +1010,8 @@ impl FaultRegistry {
         let stale = self.stale_reads_served.load(Ordering::Relaxed);
         let during = self.requests_during_chaos.load(Ordering::Relaxed);
         let errors = self.errors_during_chaos.load(Ordering::Relaxed);
+        let barrier_collisions = self.barrier_collisions.load(Ordering::Relaxed);
+        let barrier_timeouts = self.barrier_timeouts.load(Ordering::Relaxed);
 
         #[allow(clippy::cast_precision_loss)]
         let retry_amplification_ratio = if faults > 0 {
@@ -842,6 +1072,8 @@ impl FaultRegistry {
             stale_reads_served: stale,
             requests_during_chaos: during,
             errors_during_chaos: errors,
+            barrier_collisions,
+            barrier_timeouts,
             retry_amplification_ratio,
             resilience_score,
             grade,
@@ -876,6 +1108,7 @@ impl FaultRegistry {
                         | FaultAction::StaleConnectionReset { .. }
                         | FaultAction::RegionReadOnly { .. }
                         | FaultAction::RegionBlackout { .. }
+                        | FaultAction::BarrierRace { .. }
                 )
         })
     }
@@ -1229,6 +1462,7 @@ impl FaultRegistry {
                         | FaultAction::StaleConnectionReset { .. }
                         | FaultAction::RegionReadOnly { .. }
                         | FaultAction::RegionBlackout { .. }
+                        | FaultAction::BarrierRace { .. }
                 )
         })
     }
@@ -1521,5 +1755,63 @@ mod tests {
             Some(("KMSThrottlingException".to_owned(), "KMS down".to_owned()))
         );
         assert!(registry.evaluate_dependency("cognito-idp").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_should_synchronize_barrier_race_and_timeout_safely() {
+        let registry = Arc::new(FaultRegistry::new(true));
+        registry
+            .add_rule(FaultRuleSpec {
+                service: "dynamodb".to_owned(),
+                operation: Some("PutItem".to_owned()),
+                resource: Some("inventory".to_owned()),
+                key_prefix: None,
+                region: None,
+                az: None,
+                after: 0,
+                count: None,
+                probability: None,
+                start_after_ms: None,
+                duration_ms: None,
+                phase: FaultPhase::PreExecution,
+                waveform: None,
+                action: FaultAction::BarrierRace {
+                    parties: 3,
+                    timeout_ms: 500,
+                },
+            })
+            .unwrap();
+
+        let ctx = FaultContext {
+            service: "dynamodb",
+            operation: Some("PutItem"),
+            resource: Some("inventory"),
+            key: None,
+            region: None,
+            az: None,
+        };
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let reg = Arc::clone(&registry);
+            let ticket = reg.evaluate_barrier_race(&ctx).expect("barrier ticket");
+            handles.push(tokio::spawn(async move { reg.await_barrier(ticket).await }));
+        }
+        for h in handles {
+            assert!(
+                h.await.unwrap(),
+                "all 3 parties should collide simultaneously"
+            );
+        }
+        assert_eq!(registry.scorecard().barrier_collisions, 1);
+        assert_eq!(registry.scorecard().barrier_timeouts, 0);
+
+        // Single caller must time out cleanly rather than deadlocking.
+        let single_ticket = registry.evaluate_barrier_race(&ctx).expect("single ticket");
+        let short_ticket = BarrierTicket {
+            timeout_ms: 30,
+            ..single_ticket
+        };
+        assert!(!registry.await_barrier(short_ticket).await);
+        assert_eq!(registry.scorecard().barrier_timeouts, 1);
     }
 }

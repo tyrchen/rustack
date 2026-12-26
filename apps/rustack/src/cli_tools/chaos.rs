@@ -298,10 +298,50 @@ pub(super) fn golden_chaos_preset(name: &str) -> Result<ChaosScenarioFile> {
             },
             invariants: Vec::new(),
         }),
+        "barrier-race" => Ok(ChaosScenarioFile {
+            name: "preset:barrier-race".to_owned(),
+            seed: Some(909),
+            physics: None,
+            clock_advance_seconds: None,
+            faults: vec![base_rule(
+                "dynamodb",
+                Some("PutItem"),
+                None,
+                1.0,
+                FaultAction::BarrierRace {
+                    parties: 4,
+                    timeout_ms: 1_500,
+                },
+            )],
+            assertions: ChaosAssertions::default(),
+            invariants: Vec::new(),
+        }),
+        "credential-expiry-storm" => Ok(ChaosScenarioFile {
+            name: "preset:credential-expiry-storm".to_owned(),
+            seed: Some(911),
+            physics: None,
+            clock_advance_seconds: None,
+            faults: vec![base_rule(
+                "*",
+                None,
+                None,
+                0.25,
+                FaultAction::CredentialExpiry {
+                    code: None,
+                    message: Some("Mid-flight STS credential expiry drill".to_owned()),
+                },
+            )],
+            assertions: ChaosAssertions {
+                min_resilience_score: Some(70),
+                ..ChaosAssertions::default()
+            },
+            invariants: Vec::new(),
+        }),
         other => bail!(
             "unknown chaos preset '{other}'; valid presets: hot-partition, az-brownout, \
              eventual-consistency-race, sqs-duplicate-storm, s3-slowdown-cascade, \
-             lambda-cold-start-storm"
+             lambda-cold-start-storm, kms-blast-radius, ramp-up-circuit-breaker, barrier-race, \
+             credential-expiry-storm"
         ),
     }
 }
@@ -763,6 +803,8 @@ pub(super) struct ChaosExploreOptions {
     pub(super) admin_token: Option<String>,
     pub(super) faults: Vec<String>,
     pub(super) max_steps: usize,
+    pub(super) combo_size: usize,
+    pub(super) shrink: bool,
     pub(super) output_repro: Option<std::path::PathBuf>,
 }
 
@@ -889,73 +931,27 @@ pub(super) async fn run_chaos_explore(opts: &ChaosExploreOptions) -> Result<()> 
     };
 
     let mut checked = 0usize;
+    let combo_size = opts.combo_size.clamp(1, 2);
+
+    // 4a. Single-cutpoint sweep (always runs first for fastest root-cause discovery).
     for (step_idx, (svc, op, occ)) in cutpoints.iter().enumerate() {
         for &mode in &fault_modes {
             checked += 1;
-            let _ = http_request(
-                &opts.endpoint,
-                Method::DELETE,
-                "/_rustack/faults",
-                &header_pairs,
-                None,
-            )
-            .await?;
-            let (rst, rst_body) = http_request(
-                &opts.endpoint,
-                Method::POST,
-                "/_rustack/snapshots/hot/__explore_base__/restore",
-                &header_pairs,
-                Some(Bytes::from_static(b"{}")),
-            )
-            .await?;
-            if !rst.is_success() {
-                bail!(
-                    "failed to restore baseline snapshot (status {rst}): {}",
-                    String::from_utf8_lossy(&rst_body)
-                );
-            }
-
             let rule = build_explore_fault_rule(svc, op, *occ, mode);
-            let (fst, fbody) = http_request(
-                &opts.endpoint,
-                Method::POST,
-                "/_rustack/faults",
-                &header_pairs,
-                Some(Bytes::from(serde_json::to_vec(&rule)?)),
-            )
-            .await?;
-            if !fst.is_success() {
-                bail!(
-                    "failed to install explore fault rule (status {fst}): {}",
-                    String::from_utf8_lossy(&fbody)
-                );
-            }
-
-            // Re-run workload under this cutpoint fault (workload itself may return non-zero).
-            let _ = run_shell_cmd(&opts.workload, &opts.endpoint).await?;
-
-            // Clear faults before running the invariant checker so invariant reads cleanly.
-            let _ = http_request(
-                &opts.endpoint,
-                Method::DELETE,
-                "/_rustack/faults",
-                &header_pairs,
-                None,
-            )
-            .await?;
-
-            let inv = run_shell_cmd(&opts.invariant, &opts.endpoint).await?;
-            if !inv.status.success() {
+            if let Some((exit_code, stderr_text)) =
+                test_explore_rule_set(opts, &header_pairs, std::slice::from_ref(&rule)).await?
+            {
                 let repro = serde_json::json!({
-                    "explorer": "rustack-chaos-explore-v1",
+                    "explorer": "rustack-chaos-explore-v2",
                     "violatedStep": step_idx + 1,
                     "service": svc,
                     "operation": op,
                     "occurrence": occ,
                     "faultMode": mode,
+                    "shrunk": false,
                     "faultRules": [rule],
-                    "invariantExitCode": inv.status.code(),
-                    "invariantStderr": String::from_utf8_lossy(&inv.stderr).trim(),
+                    "invariantExitCode": exit_code,
+                    "invariantStderr": stderr_text,
                     "checkedCutpoints": checked,
                 });
                 if let Some(ref out_path) = opts.output_repro {
@@ -973,8 +969,73 @@ pub(super) async fn run_chaos_explore(opts: &ChaosExploreOptions) -> Result<()> 
         }
     }
 
+    // 4b. Multi-fault combination exploration + Delta-Debugging (DDMin) shrinking.
+    if combo_size >= 2 && cutpoints.len() >= 2 {
+        let mut candidates: Vec<(usize, String, String, u64, &str, serde_json::Value)> = Vec::new();
+        for (step_idx, (svc, op, occ)) in cutpoints.iter().enumerate() {
+            for &mode in &fault_modes {
+                candidates.push((
+                    step_idx,
+                    svc.clone(),
+                    op.clone(),
+                    *occ,
+                    mode,
+                    build_explore_fault_rule(svc, op, *occ, mode),
+                ));
+            }
+        }
+        'outer: for i in 0..candidates.len() {
+            for j in (i + 1)..candidates.len() {
+                if candidates[i].0 == candidates[j].0 {
+                    continue;
+                }
+                checked += 1;
+                let pair_rules = vec![candidates[i].5.clone(), candidates[j].5.clone()];
+                if let Some((exit_code, stderr_text)) =
+                    test_explore_rule_set(opts, &header_pairs, &pair_rules).await?
+                {
+                    let (final_rules, was_shrunk) = if opts.shrink {
+                        let shrunk = ddmin_shrink_rules(opts, &header_pairs, &pair_rules).await?;
+                        let did_shrink = shrunk.len() < pair_rules.len();
+                        (shrunk, did_shrink)
+                    } else {
+                        (pair_rules, false)
+                    };
+                    let repro = serde_json::json!({
+                        "explorer": "rustack-chaos-explore-v2",
+                        "violatedSteps": [candidates[i].0 + 1, candidates[j].0 + 1],
+                        "shrunk": was_shrunk,
+                        "faultRules": final_rules,
+                        "invariantExitCode": exit_code,
+                        "invariantStderr": stderr_text,
+                        "checkedCutpoints": checked,
+                    });
+                    if let Some(ref out_path) = opts.output_repro {
+                        tokio::fs::write(out_path, serde_json::to_vec_pretty(&repro)?)
+                            .await
+                            .with_context(|| {
+                                format!("write repro bundle to {}", out_path.display())
+                            })?;
+                    }
+                    println!("{}", serde_json::to_string_pretty(&repro)?);
+                    bail!(
+                        "chaos explore discovered multi-fault invariant violation (steps {}, {}, \
+                         minimized to {} rule(s))",
+                        candidates[i].0 + 1,
+                        candidates[j].0 + 1,
+                        final_rules.len(),
+                    );
+                }
+                if checked >= opts.max_steps.saturating_mul(8) {
+                    break 'outer;
+                }
+            }
+        }
+    }
+
     let summary = serde_json::json!({
         "status": "PASS",
+        "explorer": "rustack-chaos-explore-v2",
         "recordedSteps": cutpoints.len(),
         "checkedCutpoints": checked,
         "violations": 0,
@@ -983,7 +1044,147 @@ pub(super) async fn run_chaos_explore(opts: &ChaosExploreOptions) -> Result<()> 
     Ok(())
 }
 
-fn build_explore_fault_rule(
+async fn test_explore_rule_set(
+    opts: &ChaosExploreOptions,
+    header_pairs: &[(&str, &str)],
+    rules: &[serde_json::Value],
+) -> Result<Option<(Option<i32>, String)>> {
+    let _ = http_request(
+        &opts.endpoint,
+        Method::DELETE,
+        "/_rustack/faults",
+        header_pairs,
+        None,
+    )
+    .await?;
+    let (rst, rst_body) = http_request(
+        &opts.endpoint,
+        Method::POST,
+        "/_rustack/snapshots/hot/__explore_base__/restore",
+        header_pairs,
+        Some(Bytes::from_static(b"{}")),
+    )
+    .await?;
+    if !rst.is_success() {
+        bail!(
+            "failed to restore baseline snapshot (status {rst}): {}",
+            String::from_utf8_lossy(&rst_body)
+        );
+    }
+
+    for rule in rules {
+        let (fst, fbody) = http_request(
+            &opts.endpoint,
+            Method::POST,
+            "/_rustack/faults",
+            header_pairs,
+            Some(Bytes::from(serde_json::to_vec(rule)?)),
+        )
+        .await?;
+        if !fst.is_success() {
+            bail!(
+                "failed to install explore fault rule (status {fst}): {}",
+                String::from_utf8_lossy(&fbody)
+            );
+        }
+    }
+
+    let _ = run_shell_cmd(&opts.workload, &opts.endpoint).await?;
+
+    let _ = http_request(
+        &opts.endpoint,
+        Method::DELETE,
+        "/_rustack/faults",
+        header_pairs,
+        None,
+    )
+    .await?;
+
+    let inv = run_shell_cmd(&opts.invariant, &opts.endpoint).await?;
+    if !inv.status.success() {
+        return Ok(Some((
+            inv.status.code(),
+            String::from_utf8_lossy(&inv.stderr).trim().to_owned(),
+        )));
+    }
+    Ok(None)
+}
+
+async fn ddmin_shrink_rules(
+    opts: &ChaosExploreOptions,
+    header_pairs: &[(&str, &str)],
+    initial: &[serde_json::Value],
+) -> Result<Vec<serde_json::Value>> {
+    let mut current = initial.to_vec();
+    let mut granularity = 2usize;
+    while current.len() > 1 {
+        let chunk_size = current.len().div_ceil(granularity);
+        let mut reduced = false;
+        let mut start = 0;
+        while start < current.len() {
+            let end = (start + chunk_size).min(current.len());
+            let mut complement = Vec::with_capacity(current.len() - (end - start));
+            complement.extend_from_slice(&current[..start]);
+            complement.extend_from_slice(&current[end..]);
+            if !complement.is_empty()
+                && test_explore_rule_set(opts, header_pairs, &complement)
+                    .await?
+                    .is_some()
+            {
+                current = complement;
+                granularity = (granularity - 1).max(2);
+                reduced = true;
+                break;
+            }
+            start = end;
+        }
+        if !reduced {
+            if granularity >= current.len() {
+                break;
+            }
+            granularity = (granularity * 2).min(current.len());
+        }
+    }
+    Ok(current)
+}
+
+/// Pure synchronous Delta-Debugging (DDMin) helper for unit testing and deterministic minimization.
+#[cfg(test)]
+pub(super) fn ddmin_shrink_sync<T: Clone, F: Fn(&[T]) -> bool>(
+    initial: &[T],
+    still_fails: F,
+) -> Vec<T> {
+    let mut current = initial.to_vec();
+    let mut granularity = 2usize;
+    while current.len() > 1 {
+        let chunk_size = current.len().div_ceil(granularity);
+        let mut reduced = false;
+        let mut start = 0;
+        while start < current.len() {
+            let end = (start + chunk_size).min(current.len());
+            let mut complement = Vec::with_capacity(current.len() - (end - start));
+            complement.extend_from_slice(&current[..start]);
+            complement.extend_from_slice(&current[end..]);
+            if !complement.is_empty() && still_fails(&complement) {
+                current = complement;
+                granularity = (granularity - 1).max(2);
+                reduced = true;
+                break;
+            }
+            start = end;
+        }
+        if !reduced {
+            if granularity >= current.len() {
+                break;
+            }
+            granularity = (granularity * 2).min(current.len());
+        }
+    }
+    current
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn build_explore_fault_rule(
     service: &str,
     operation: &str,
     occurrence: u64,
@@ -1012,6 +1213,79 @@ fn build_explore_fault_rule(
             "phase": "postExecution",
             "probability": 1.0,
             "action": { "type": "tcpReset" }
+        }),
+        "credential_expiry" => serde_json::json!({
+            "service": service,
+            "operation": operation,
+            "after": occurrence,
+            "count": 1,
+            "phase": "preExecution",
+            "probability": 1.0,
+            "action": {
+                "type": "credentialExpiry",
+                "message": "chaos explore: simulated mid-flight credential expiration"
+            }
+        }),
+        "sqs_duplicate" => serde_json::json!({
+            "service": "sqs",
+            "operation": "DeliverMessage",
+            "after": occurrence,
+            "count": 1,
+            "phase": "preExecution",
+            "probability": 1.0,
+            "action": { "type": "sqsDuplicate", "copies": 2 }
+        }),
+        "sqs_lease_race" => serde_json::json!({
+            "service": "sqs",
+            "operation": "ReceiveMessage",
+            "after": occurrence,
+            "count": 1,
+            "phase": "preExecution",
+            "probability": 1.0,
+            "action": { "type": "sqsLeaseExpiryRace" }
+        }),
+        "poison_pill" => serde_json::json!({
+            "service": service,
+            "operation": operation,
+            "after": occurrence,
+            "count": 1,
+            "phase": "preExecution",
+            "probability": 1.0,
+            "action": { "type": "poisonPill", "corruptBody": "{\"malformed\":" }
+        }),
+        "stale_read" => serde_json::json!({
+            "service": "dynamodb",
+            "operation": "GetItem",
+            "after": occurrence,
+            "count": 1,
+            "phase": "preExecution",
+            "probability": 1.0,
+            "action": { "type": "staleRead", "lagMs": 5000 }
+        }),
+        "clock_skew" => serde_json::json!({
+            "service": service,
+            "operation": operation,
+            "after": occurrence,
+            "count": 1,
+            "phase": "preExecution",
+            "probability": 1.0,
+            "action": { "type": "clockSkew", "driftSeconds": 600 }
+        }),
+        "region_readonly" => serde_json::json!({
+            "service": service,
+            "after": occurrence,
+            "count": 1,
+            "phase": "preExecution",
+            "probability": 1.0,
+            "action": { "type": "regionReadOnly", "region": "*" }
+        }),
+        "barrier_race" => serde_json::json!({
+            "service": service,
+            "operation": operation,
+            "after": occurrence,
+            "phase": "preExecution",
+            "probability": 1.0,
+            "action": { "type": "barrierRace", "parties": 2, "timeoutMs": 500 }
         }),
         _ => serde_json::json!({
             "service": service,

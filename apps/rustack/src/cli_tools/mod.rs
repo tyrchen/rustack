@@ -67,6 +67,8 @@ pub(crate) enum Subcommand {
         admin_token: Option<String>,
         faults: Vec<String>,
         max_steps: usize,
+        combo_size: usize,
+        shrink: bool,
         output_repro: Option<PathBuf>,
     },
     /// Replay a recorded JSONL request trace (with `X-Amz-Target` and body)
@@ -131,6 +133,8 @@ pub(crate) async fn run_subcommand(cmd: Subcommand) -> Result<()> {
             admin_token,
             faults,
             max_steps,
+            combo_size,
+            shrink,
             output_repro,
         } => {
             run_chaos_explore(&ChaosExploreOptions {
@@ -140,6 +144,8 @@ pub(crate) async fn run_subcommand(cmd: Subcommand) -> Result<()> {
                 admin_token,
                 faults,
                 max_steps,
+                combo_size,
+                shrink,
                 output_repro,
             })
             .await
@@ -263,11 +269,31 @@ mod tests {
             "sqs-duplicate-storm",
             "s3-slowdown-cascade",
             "lambda-cold-start-storm",
+            "kms-blast-radius",
+            "ramp-up-circuit-breaker",
+            "barrier-race",
+            "credential-expiry-storm",
         ] {
             let sc = golden_chaos_preset(preset).expect("valid preset");
             assert!(sc.name.starts_with("preset:"));
         }
         assert!(golden_chaos_preset("nonexistent").is_err());
+    }
+
+    #[test]
+    fn test_should_shrink_failing_fault_set_with_ddmin() {
+        let rules = vec!["a", "b", "c", "d", "e", "f"];
+        let minimal = super::chaos::ddmin_shrink_sync(&rules, |subset| {
+            subset.contains(&"b") && subset.contains(&"e")
+        });
+        assert_eq!(minimal, vec!["b", "e"]);
+
+        let cred_rule =
+            super::chaos::build_explore_fault_rule("dynamodb", "PutItem", 0, "credential_expiry");
+        assert_eq!(cred_rule["action"]["type"], "credentialExpiry");
+        let barrier_rule =
+            super::chaos::build_explore_fault_rule("dynamodb", "PutItem", 0, "barrier_race");
+        assert_eq!(barrier_rule["action"]["type"], "barrierRace");
     }
 
     #[test]
