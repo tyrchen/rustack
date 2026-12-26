@@ -10,6 +10,7 @@ mod chaos;
 mod deploy;
 mod http_client;
 mod replay;
+mod terraform;
 
 use std::{
     net::TcpListener as StdTcpListener,
@@ -23,6 +24,7 @@ use deploy::run_deploy;
 use http::{Method, StatusCode};
 use http_client::http_request;
 use replay::run_replay;
+use terraform::run_terraform_override;
 
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:4566";
 
@@ -90,9 +92,16 @@ pub(crate) enum Subcommand {
         snapshot: Option<String>,
         admin_token: Option<String>,
     },
+    /// Generate a drop-in Terraform / OpenTofu `override.tf` pointing all AWS services at Rustack.
+    TerraformOverride {
+        endpoint: String,
+        region: String,
+        output: Option<PathBuf>,
+    },
 }
 
 /// Dispatch one parsed [`Subcommand`].
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn run_subcommand(cmd: Subcommand) -> Result<()> {
     match cmd {
         Subcommand::Doctor => run_doctor().await,
@@ -188,6 +197,11 @@ pub(crate) async fn run_subcommand(cmd: Subcommand) -> Result<()> {
             )
             .await
         }
+        Subcommand::TerraformOverride {
+            endpoint,
+            region,
+            output,
+        } => run_terraform_override(&endpoint, &region, output.as_deref()).await,
     }
 }
 

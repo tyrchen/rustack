@@ -295,6 +295,7 @@ struct RunFlags {
     iam_mode: Option<IamMode>,
     chaos_seed: Option<u64>,
     tls_self_signed: bool,
+    strict_aws: bool,
 }
 
 /// Classification of command-line invocation.
@@ -325,6 +326,36 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
     let rest = &tokens[1..];
     match first {
         "doctor" => Some(CliAction::Subcommand(cli_tools::Subcommand::Doctor)),
+        "terraform-override" => {
+            let mut endpoint = "http://127.0.0.1:4566".to_owned();
+            let mut region = "us-east-1".to_owned();
+            let mut output = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--endpoint" if i + 1 < rest.len() => {
+                        endpoint.clone_from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    "--region" if i + 1 < rest.len() => {
+                        region.clone_from(&rest[i + 1]);
+                        i += 2;
+                    }
+                    "--output" | "-o" if i + 1 < rest.len() => {
+                        output = Some(std::path::PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    other => return Some(CliAction::UnknownFlag(other.to_owned())),
+                }
+            }
+            Some(CliAction::Subcommand(
+                cli_tools::Subcommand::TerraformOverride {
+                    endpoint,
+                    region,
+                    output,
+                },
+            ))
+        }
         "deploy" => {
             let mut template_path = None;
             let mut endpoint = "http://127.0.0.1:4566".to_owned();
@@ -716,6 +747,10 @@ where
                 CliAction::Run(flags) => flags.tls_self_signed = true,
                 _ => return CliAction::UnknownFlag("conflicting --tls-self-signed".to_owned()),
             },
+            "--strict-aws" => match &mut action {
+                CliAction::Run(flags) => flags.strict_aws = true,
+                _ => return CliAction::UnknownFlag("conflicting --strict-aws".to_owned()),
+            },
             "--snapshot" => {
                 let name = match next_flag_value("--snapshot", inline, &mut iter) {
                     Ok(v) => v,
@@ -817,7 +852,18 @@ fn help_text() -> String {
          --iam-mode <mode>     IAM evaluation mode: off, audit, enforce (default: off)\n        \
          --enable-faults       Enable /_rustack/faults chaos fault injection control plane\n        \
          --chaos-seed <u64>    Deterministic PRNG seed for chaos & physics simulation\n        \
-         --tls-self-signed     Enable native rustls HTTPS with an ephemeral self-signed cert\n\
+         --tls-self-signed     Enable native rustls HTTPS with an ephemeral self-signed cert\n        \
+         --strict-aws          Enforce strict AWS production limits, IAM enforce & realistic physics\n\
+         \n\
+         SUBCOMMANDS:\n    \
+         doctor                Inspect host readiness and print benchmark tuning recommendations\n    \
+         env                   Print shell export statements for AWS CLI/SDKs\n    \
+         bench                 Run built-in high-concurrency AWS workload benchmarks\n    \
+         chaos run|explore     Execute declarative chaos scenarios or fault-cutpoint explorer\n    \
+         replay <trace.jsonl>  Replay recorded AWS request traces against Rustack\n    \
+         tls trust             Generate local TLS certs and print OS/SDK trust commands\n    \
+         deploy <template>     Deploy CloudFormation/SAM YAML/JSON resources into Rustack\n    \
+         terraform-override    Generate drop-in Terraform/OpenTofu override.tf for all 33 services\n\
          \n\
          ENVIRONMENT:\n    \
          GATEWAY_LISTEN        Bind address (default: 127.0.0.1:4566)\n    \
@@ -833,6 +879,7 @@ fn help_text() -> String {
          RUSTACK_ENABLE_FAULTS Enable /_rustack/faults chaos fault injection (true/1)\n    \
          RUSTACK_CHAOS_SEED    Deterministic PRNG seed (u64)\n    \
          RUSTACK_TLS_CERT/KEY  PEM certificate & private key paths for HTTPS\n    \
+         RUSTACK_STRICT_AWS    Enable --strict-aws AWS production alignment mode (true/1)\n    \
          ACCESS_KEY,SECRET_KEY Static credentials (also accepts AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)\n\
          \n\
          COMPILED-IN SERVICES:\n    \
@@ -2457,6 +2504,11 @@ async fn run() -> Result<()> {
     let log = log_level();
     init_tracing(&log)?;
 
+    let env_strict_aws = settings::var("RUSTACK_STRICT_AWS")
+        .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "TRUE" | "YES"));
+    let strict_aws = run_flags.strict_aws || env_strict_aws;
+    settings::set_strict_aws(strict_aws);
+
     let env_enable_faults = settings::var("RUSTACK_ENABLE_FAULTS")
         .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "TRUE" | "YES"));
     let chaos_seed = run_flags.chaos_seed.or_else(|| {
@@ -2486,7 +2538,11 @@ async fn run() -> Result<()> {
                 .ok()
                 .map(|v| PhysicsProfile::from_env_str(&v))
         })
-        .unwrap_or_default();
+        .unwrap_or(if strict_aws {
+            PhysicsProfile::AwsRealistic
+        } else {
+            PhysicsProfile::Instant
+        });
     let physics = Arc::new(PhysicsEngine::new(
         PhysicsConfig::for_profile(physics_profile),
         chaos_seed.unwrap_or(0x51A7_C0DE_1234_5678),
@@ -2499,7 +2555,11 @@ async fn run() -> Result<()> {
                 .ok()
                 .map(|v| IamMode::from_env_str(&v))
         })
-        .unwrap_or_default();
+        .unwrap_or(if strict_aws {
+            IamMode::Enforce
+        } else {
+            IamMode::Off
+        });
     let iam = Arc::new(IamEvaluator::new(iam_mode));
 
     let recorder_enabled = settings::var("RUSTACK_RECORDER_ENABLED")
@@ -3346,6 +3406,7 @@ mod tests {
                 "--chaos-seed",
                 "12345",
                 "--tls-self-signed",
+                "--strict-aws",
             ]),
             CliAction::Run(RunFlags {
                 snapshot: Some("dev".to_owned()),
@@ -3356,6 +3417,7 @@ mod tests {
                 iam_mode: Some(IamMode::Audit),
                 chaos_seed: Some(12345),
                 tls_self_signed: true,
+                strict_aws: true,
             })
         );
     }

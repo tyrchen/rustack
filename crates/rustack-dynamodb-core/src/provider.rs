@@ -1463,6 +1463,20 @@ impl RustackDynamoDB {
                 "Item size has exceeded the maximum allowed size of {MAX_ITEM_SIZE_BYTES} bytes"
             )));
         }
+        if rustack_core::settings::is_strict_aws() {
+            const MAX_ATTR_NAME_BYTES: usize = 65_535;
+            if let Some(attr) = input
+                .item
+                .keys()
+                .find(|name| name.len() > MAX_ATTR_NAME_BYTES)
+            {
+                return Err(DynamoDBError::validation(format!(
+                    "Attribute name '{}' exceeds maximum allowed length of {MAX_ATTR_NAME_BYTES} \
+                     bytes in strict AWS mode",
+                    &attr[..attr.len().min(64)]
+                )));
+            }
+        }
 
         // Reject empty condition expression.
         validate_condition_not_empty(input.condition_expression.as_deref())?;
@@ -3195,6 +3209,22 @@ impl RustackDynamoDB {
                 "Too many items in the BatchWriteItem request; the request length {total_writes} \
                  exceeds the limit of 25"
             )));
+        }
+        if rustack_core::settings::is_strict_aws() {
+            const MAX_BATCH_WRITE_BYTES: u64 = 16 * 1024 * 1024;
+            let total_bytes: u64 = input
+                .request_items
+                .values()
+                .flat_map(|reqs| reqs.iter())
+                .filter_map(|req| req.put_request.as_ref())
+                .map(|put| calculate_item_size(&put.item))
+                .sum();
+            if total_bytes > MAX_BATCH_WRITE_BYTES {
+                return Err(DynamoDBError::validation(format!(
+                    "BatchWriteItem request payload ({total_bytes} bytes) exceeds the AWS limit \
+                     of {MAX_BATCH_WRITE_BYTES} bytes (16 MiB)"
+                )));
+            }
         }
 
         let validated_tables = self.prepare_batch_write_tables(input.request_items)?;

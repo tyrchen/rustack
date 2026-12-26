@@ -677,6 +677,20 @@ impl RustackSqs {
                 .collect::<Vec<_>>(),
         )?;
 
+        if rustack_core::settings::is_strict_aws() {
+            const MAX_BATCH_TOTAL_BYTES: usize = 262_144;
+            let total_bytes: usize = input.entries.iter().map(|e| e.message_body.len()).sum();
+            if total_bytes > MAX_BATCH_TOTAL_BYTES {
+                return Err(SqsError::new(
+                    rustack_sqs_model::error::SqsErrorCode::BatchRequestTooLong,
+                    format!(
+                        "Batch requests cannot be longer than {MAX_BATCH_TOTAL_BYTES} bytes. You \
+                         have sent {total_bytes} bytes."
+                    ),
+                ));
+            }
+        }
+
         let handle = self.get_queue(&input.queue_url)?;
         let mut successful = Vec::new();
         let mut failed = Vec::new();

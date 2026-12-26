@@ -5,7 +5,16 @@
 //! from the process environment override YAML, and diagnostics never print values.
 
 pub use std::env::VarError;
-use std::{collections::BTreeMap, env, fmt, net::SocketAddr, sync::OnceLock, time::Duration};
+use std::{
+    collections::BTreeMap,
+    env, fmt,
+    net::SocketAddr,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use config::{Config, File, FileFormat};
 use serde::Deserialize;
@@ -106,6 +115,7 @@ const KEYS: &[&str] = &[
     "RUSTACK_MEMORY_BUDGET_BYTES",
     "RUSTACK_OTLP_ENDPOINT",
     "RUSTACK_SIM_SEED",
+    "RUSTACK_STRICT_AWS",
     "EVENTS_HOST",
     "EVENTS_PORT",
     "LOGS_HOST",
@@ -132,6 +142,7 @@ const KEYS: &[&str] = &[
 ];
 
 static SETTINGS: OnceLock<ValidatedSettings> = OnceLock::new();
+static STRICT_AWS: AtomicBool = AtomicBool::new(false);
 
 /// Runtime scaling profile controlling default connection/request admission budgets.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -988,6 +999,7 @@ fn validate_value(key: &str, value: &mut String) -> Result<(), SettingsError> {
                 | "DYNAMODB_DISABLE_STREAMS"
                 | "RUSTACK_RECORDER_ENABLED"
                 | "RUSTACK_TLS_SELF_SIGNED"
+                | "RUSTACK_STRICT_AWS"
         );
     if boolean {
         *value = match value.to_ascii_lowercase().as_str() {
@@ -1271,6 +1283,18 @@ pub fn budgets() -> RuntimeBudgets {
 #[must_use]
 pub fn advertised_endpoint() -> Option<&'static str> {
     SETTINGS.get().map(ValidatedSettings::advertised_endpoint)
+}
+
+/// Returns whether AWS production strict mode (`--strict-aws` / `RUSTACK_STRICT_AWS=true`)
+/// is active for this process.
+#[must_use]
+pub fn is_strict_aws() -> bool {
+    STRICT_AWS.load(Ordering::Relaxed)
+}
+
+/// Enable or disable AWS production strict mode (`--strict-aws`).
+pub fn set_strict_aws(enabled: bool) {
+    STRICT_AWS.store(enabled, Ordering::Relaxed);
 }
 
 #[cfg(test)]
