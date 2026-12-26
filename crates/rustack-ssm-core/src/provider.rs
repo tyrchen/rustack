@@ -146,6 +146,19 @@ impl RustackSsm {
             .import_snapshot(ParameterStoreSnapshot::default());
     }
 
+    /// Delete all SSM parameters whose name starts with `prefix` (namespace cleanup).
+    #[must_use]
+    pub fn delete_namespace_prefix(&self, prefix: &str) -> usize {
+        let mut snap = self.store.export_snapshot();
+        let before = snap.parameters.len();
+        snap.parameters.retain(|p| !p.name.starts_with(prefix));
+        let removed = before.saturating_sub(snap.parameters.len());
+        if removed > 0 {
+            self.store.import_snapshot(snap);
+        }
+        removed
+    }
+
     /// Handle `PutParameter`.
     pub fn handle_put_parameter(
         &self,

@@ -53,6 +53,24 @@ pub fn s3_namespace_prefix(ns: &str) -> String {
     format!("ns-{slug}-")
 }
 
+/// Compute an SSM parameter path prefix (`/__ns__/{ns}`) for an isolated namespace.
+#[must_use]
+pub fn ssm_namespace_prefix(ns: &str) -> String {
+    format!("/__ns__/{ns}")
+}
+
+/// Compute a Secrets Manager secret name prefix (`__ns__{ns}__`) for an isolated namespace.
+#[must_use]
+pub fn secret_namespace_prefix(ns: &str) -> String {
+    format!("__ns__{ns}__")
+}
+
+/// Compute an SQS-valid queue name prefix (`ns-{slug}-`) for an isolated namespace.
+#[must_use]
+pub fn sqs_namespace_prefix(ns: &str) -> String {
+    s3_namespace_prefix(ns)
+}
+
 /// Multi-tenant request scope.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TenantScope {

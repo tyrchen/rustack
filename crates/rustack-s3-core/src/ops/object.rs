@@ -2304,4 +2304,181 @@ mod tests {
 
         clock.reset();
     }
+
+    #[derive(Debug, Clone)]
+    enum S3ModelOp {
+        Put(u8, Vec<u8>),
+        PutIfNoneMatchStar(u8, Vec<u8>),
+        Get(u8),
+        Delete(u8),
+        DeleteIfMatchValid(u8),
+        DeleteIfMatchStale(u8),
+    }
+
+    fn s3_op_strategy() -> impl proptest::strategy::Strategy<Value = S3ModelOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (0u8..4, proptest::collection::vec(any::<u8>(), 0..32))
+                .prop_map(|(k, b)| S3ModelOp::Put(k, b)),
+            (0u8..4, proptest::collection::vec(any::<u8>(), 0..32))
+                .prop_map(|(k, b)| S3ModelOp::PutIfNoneMatchStar(k, b)),
+            (0u8..4).prop_map(S3ModelOp::Get),
+            (0u8..4).prop_map(S3ModelOp::Delete),
+            (0u8..4).prop_map(S3ModelOp::DeleteIfMatchValid),
+            (0u8..4).prop_map(S3ModelOp::DeleteIfMatchStale),
+        ]
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn test_should_match_reference_model_under_random_object_sequences(
+            ops in proptest::collection::vec(s3_op_strategy(), 1..25)
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let s3 = RustackS3::new(crate::S3Config::default());
+                s3.handle_create_bucket(rustack_s3_model::input::CreateBucketInput {
+                    bucket: "prop-bucket".to_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+                let mut model: std::collections::BTreeMap<String, (Vec<u8>, String)> =
+                    std::collections::BTreeMap::new();
+
+                for op in ops {
+                    match op {
+                        S3ModelOp::Put(k, body) => {
+                            let key = format!("k{k}");
+                            let out = s3
+                                .handle_put_object(PutObjectInput {
+                                    bucket: "prop-bucket".to_owned(),
+                                    key: key.clone(),
+                                    body: Some(StreamingBlob::new(Bytes::from(body.clone()))),
+                                    ..Default::default()
+                                })
+                                .await
+                                .unwrap();
+                            let etag = out.e_tag.expect("etag present");
+                            model.insert(key, (body, etag));
+                        }
+                        S3ModelOp::PutIfNoneMatchStar(k, body) => {
+                            let key = format!("k{k}");
+                            let res = s3
+                                .handle_put_object(PutObjectInput {
+                                    bucket: "prop-bucket".to_owned(),
+                                    key: key.clone(),
+                                    body: Some(StreamingBlob::new(Bytes::from(body.clone()))),
+                                    if_none_match: Some("*".to_owned()),
+                                    ..Default::default()
+                                })
+                                .await;
+                            if let std::collections::btree_map::Entry::Vacant(e) = model.entry(key)
+                            {
+                                let etag = res.unwrap().e_tag.expect("etag present");
+                                e.insert((body, etag));
+                            } else {
+                                let err = res.unwrap_err();
+                                assert_eq!(err.code, S3ErrorCode::PreconditionFailed);
+                            }
+                        }
+                        S3ModelOp::Get(k) => {
+                            let key = format!("k{k}");
+                            let res = s3
+                                .handle_get_object(GetObjectInput {
+                                    bucket: "prop-bucket".to_owned(),
+                                    key: key.clone(),
+                                    ..Default::default()
+                                })
+                                .await;
+                            match model.get(&key) {
+                                Some((expected_body, expected_etag)) => {
+                                    let out = res.unwrap();
+                                    assert_eq!(out.e_tag.as_deref(), Some(expected_etag.as_str()));
+                                    let got = out.body.map(|b| b.data.to_vec()).unwrap_or_default();
+                                    assert_eq!(&got, expected_body);
+                                }
+                                None => {
+                                    assert_eq!(res.unwrap_err().code, S3ErrorCode::NoSuchKey);
+                                }
+                            }
+                        }
+                        S3ModelOp::Delete(k) => {
+                            let key = format!("k{k}");
+                            s3.handle_delete_object(DeleteObjectInput {
+                                bucket: "prop-bucket".to_owned(),
+                                key: key.clone(),
+                                ..Default::default()
+                            })
+                            .await
+                            .unwrap();
+                            model.remove(&key);
+                        }
+                        S3ModelOp::DeleteIfMatchValid(k) => {
+                            let key = format!("k{k}");
+                            let expected_etag = model
+                                .get(&key)
+                                .map_or_else(|| "\"missing\"".to_owned(), |(_, e)| e.clone());
+                            let res = s3
+                                .handle_delete_object(DeleteObjectInput {
+                                    bucket: "prop-bucket".to_owned(),
+                                    key: key.clone(),
+                                    if_match: Some(expected_etag),
+                                    ..Default::default()
+                                })
+                                .await;
+                            if model.contains_key(&key) {
+                                res.unwrap();
+                                model.remove(&key);
+                            } else {
+                                assert_eq!(
+                                    res.unwrap_err().code,
+                                    S3ErrorCode::PreconditionFailed
+                                );
+                            }
+                        }
+                        S3ModelOp::DeleteIfMatchStale(k) => {
+                            let key = format!("k{k}");
+                            let res = s3
+                                .handle_delete_object(DeleteObjectInput {
+                                    bucket: "prop-bucket".to_owned(),
+                                    key,
+                                    if_match: Some("\"00000000000000000000000000000000\"".to_owned()),
+                                    ..Default::default()
+                                })
+                                .await;
+                            assert_eq!(res.unwrap_err().code, S3ErrorCode::PreconditionFailed);
+                        }
+                    }
+                }
+
+                // Final full-state equivalence check across all keys.
+                for k in 0u8..4 {
+                    let key = format!("k{k}");
+                    let res = s3
+                        .handle_get_object(GetObjectInput {
+                            bucket: "prop-bucket".to_owned(),
+                            key: key.clone(),
+                            ..Default::default()
+                        })
+                        .await;
+                    match model.get(&key) {
+                        Some((expected_body, expected_etag)) => {
+                            let out = res.unwrap();
+                            assert_eq!(out.e_tag.as_deref(), Some(expected_etag.as_str()));
+                            let got = out.body.map(|b| b.data.to_vec()).unwrap_or_default();
+                            assert_eq!(&got, expected_body);
+                        }
+                        None => assert_eq!(res.unwrap_err().code, S3ErrorCode::NoSuchKey),
+                    }
+                }
+            });
+        }
+    }
 }

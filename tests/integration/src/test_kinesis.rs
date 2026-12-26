@@ -217,7 +217,7 @@ mod tests {
         let records = get_resp.records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].data().as_ref(), b"hello world");
-        assert_eq!(records[0].partition_key(), "pk1");
+        assert_eq!(records[0].partition_key(), Some("pk1"));
         assert_ne!(records[0].sequence_number(), "");
 
         // Next iterator should return empty.

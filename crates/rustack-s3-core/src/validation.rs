@@ -126,6 +126,31 @@ pub fn validate_bucket_name(name: &str) -> Result<(), S3ServiceError> {
         });
     }
 
+    if rustack_core::settings::is_strict_aws() {
+        if name.contains('.') {
+            return Err(S3ServiceError::InvalidBucketName {
+                name: name.to_owned(),
+                reason: "Bucket name must not contain dots ('.') in strict AWS mode (breaks HTTPS \
+                         virtual-host wildcard TLS)"
+                    .to_owned(),
+            });
+        }
+        if name.starts_with("amzn-s3-demo-") {
+            return Err(S3ServiceError::InvalidBucketName {
+                name: name.to_owned(),
+                reason: "Bucket name must not start with reserved prefix 'amzn-s3-demo-'"
+                    .to_owned(),
+            });
+        }
+        if name.ends_with("--ol-s3") || name.ends_with("--x-s3") || name.ends_with("--table-s3") {
+            return Err(S3ServiceError::InvalidBucketName {
+                name: name.to_owned(),
+                reason: "Bucket name must not use reserved AWS directory/object-lambda suffixes"
+                    .to_owned(),
+            });
+        }
+    }
+
     Ok(())
 }
 

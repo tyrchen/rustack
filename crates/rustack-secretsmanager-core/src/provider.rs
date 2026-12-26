@@ -928,6 +928,23 @@ impl RustackSecretsManager {
         Ok((record.arn.clone(), record.name.clone(), version_id, stage))
     }
 
+    /// Export an in-memory hot snapshot of all secrets.
+    #[must_use]
+    pub fn export_snapshot(&self) -> Vec<(String, crate::storage::SecretRecord)> {
+        self.store.export_snapshot()
+    }
+
+    /// Restore all secrets from an in-memory hot snapshot.
+    pub fn import_snapshot(&self, snapshot: Vec<(String, crate::storage::SecretRecord)>) {
+        self.store.import_snapshot(snapshot);
+    }
+
+    /// Delete all secrets belonging to a namespace prefix.
+    #[must_use]
+    pub fn delete_namespace_prefix(&self, prefix: &str) -> usize {
+        self.store.delete_by_prefix(prefix)
+    }
+
     /// Handle `CancelRotateSecret`.
     pub fn handle_cancel_rotate_secret(
         &self,

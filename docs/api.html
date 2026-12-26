@@ -26,7 +26,7 @@
             </svg>
             <span>Rustack</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.19.0</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.20.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
@@ -77,7 +77,8 @@
                 </tr>
               </thead>
               <tbody>
-                <tr><td><code>rustack [--profile benchmark|dev] [--enable-faults] [--iam-mode off|audit|enforce] [--physics instant|aws_realistic|aws_stressed] [--snapshot &lt;name&gt;] [--tls-self-signed]</code></td><td>Start the multi-service AWS gateway on <code>127.0.0.1:4566</code> (or <code>GATEWAY_LISTEN</code>).</td></tr>
+                <tr><td><code>rustack [--profile benchmark|dev] [--enable-faults] [--strict-aws] [--iam-mode off|audit|enforce] [--physics instant|aws_realistic|aws_stressed] [--snapshot &lt;name&gt;] [--tls-self-signed]</code></td><td>Start the multi-service AWS gateway on <code>127.0.0.1:4566</code> (or <code>GATEWAY_LISTEN</code>). <code>--strict-aws</code> enforces AWS production hard limits and defaults to IAM enforce + realistic physics.</td></tr>
+                <tr><td><code>rustack terraform-override [--endpoint URL] [--region us-east-1] [--output override.tf]</code></td><td>Generate a drop-in Terraform / OpenTofu <code>override.tf</code> pointing all 33 AWS services at Rustack.</td></tr>
                 <tr><td><code>rustack env [--endpoint URL] [--region us-east-1] [--tls]</code></td><td>Emit shell <code>export</code> lines to point AWS CLI and SDKs at Rustack.</td></tr>
                 <tr><td><code>rustack doctor</code></td><td>Inspect CPU cores, port 4566, Docker socket, and benchmark tuning hints.</td></tr>
                 <tr><td><code>rustack bench --workload ddb-batch --concurrency 32 --duration 15 [--rate 10000] [--save-baseline base.json] [--compare-baseline base.json --max-regression-pct 10]</code></td><td>Run closed-loop or open-loop (anti-Coordinated-Omission) AWS load benchmarks with optional CI baseline regression gating.</td></tr>
@@ -116,7 +117,7 @@
                 <tr><td><code>GET /_rustack/chaos/scorecard</code> · <code>POST .../reset</code></td><td>Quantitative Resilience Scorecard (<code>resilienceScore</code>, <code>grade</code>, <code>retryAmplificationRatio</code>, recommendations).</td></tr>
                 <tr><td><code>GET /_rustack/clock</code> · <code>POST /_rustack/clock/{advance|freeze|resume|reset}</code></td><td>Deterministic virtual time-travel across all 33 services (with optional <code>reapTtl: true</code>).</td></tr>
                 <tr><td><code>GET/PUT /_rustack/physics</code> · <code>GET /_rustack/physics/hot-partitions</code></td><td>Configure AWS Physics profiles / custom per-partition WCU/RCU budgets and inspect live hot-partition throttles.</td></tr>
-                <tr><td><code>POST /_rustack/snapshots/hot/{name}/{take|restore}</code> · <code>GET .../{a}/diff/{b}</code></td><td>Microsecond in-memory hot snapshots and structural state diffing across DynamoDB/S3/SQS.</td></tr>
+                <tr><td><code>POST /_rustack/snapshots/hot/{name}/{take|restore}</code> · <code>GET .../{a}/diff/{b}</code></td><td>Microsecond in-memory hot snapshots across 11 core stateful services (DynamoDB, Streams, S3, SSM, SQS, IAM, Lambda, Secrets Manager, Route 53, Bedrock Agent, Cognito Identity) and structural state diffing.</td></tr>
                 <tr><td><code>GET /_rustack/finops/{report|what-if|diff}</code> · <code>POST .../baseline</code></td><td>Live 30-day projected AWS USD bill attribution, baseline regression diff, and What-If optimizer.</td></tr>
                 <tr><td><code>PUT /_rustack/iam/mode</code> · <code>GET /_rustack/iam/audit</code></td><td>Switch IAM enforcement (<code>off</code>/<code>audit</code>/<code>enforce</code>) and export auto-synthesized Least-Privilege IAM policies.</td></tr>
                 <tr><td><code>POST/GET/DELETE /_rustack/bedrock/rules</code></td><td>Program deterministic Bedrock 2.0 responses, <code>toolUse</code> payloads, and AI Agent chaos rules.</td></tr>

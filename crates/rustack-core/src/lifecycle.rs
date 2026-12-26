@@ -86,6 +86,8 @@ pub struct LifecycleReport {
     /// Any lifecycle closure gap (e.g. a service declared `resettable: true`
     /// without a runtime reset hook wired). Empty means 100% closed.
     pub closure_gaps: Vec<String>,
+    /// Whether `--strict-aws` production alignment mode is currently active.
+    pub strict_aws: bool,
     /// `true` iff `closure_gaps` is empty and all enabled services are ready.
     pub closed: bool,
 }
@@ -144,6 +146,7 @@ impl LifecycleReport {
             background_workers,
             services,
             closure_gaps,
+            strict_aws: crate::settings::is_strict_aws(),
             closed,
         }
     }

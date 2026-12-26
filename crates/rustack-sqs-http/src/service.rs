@@ -158,8 +158,21 @@ where
         None
     };
 
-    // 5. Dispatch to handler.
-    let mut response = match dispatch_operation(handler, op, body).await {
+    // 5. Optional data-plane namespace isolation (`X-Rustack-Namespace: <ns>`).
+    let ns_prefix = parts
+        .headers
+        .get("x-rustack-namespace")
+        .and_then(|v| v.to_str().ok())
+        .and_then(rustack_core::tenant::normalize_isolated_namespace)
+        .map(rustack_core::tenant::sqs_namespace_prefix);
+    let dispatch_body = if let Some(ref prefix) = ns_prefix {
+        rewrite_sqs_namespace_body(&body, prefix).unwrap_or(body)
+    } else {
+        body
+    };
+
+    // 6. Dispatch to handler.
+    let mut response = match dispatch_operation(handler, op, dispatch_body).await {
         Ok(response) => response,
         Err(err) => error_to_response(&err, request_id),
     };
@@ -172,6 +185,22 @@ where
             });
     }
     response
+}
+
+fn rewrite_sqs_namespace_body(body: &Bytes, prefix: &str) -> Option<Bytes> {
+    let mut val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object_mut()?;
+    for key in ["QueueName", "QueueNamePrefix"] {
+        if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str)
+            && !s.starts_with(prefix)
+        {
+            obj.insert(
+                key.to_owned(),
+                serde_json::Value::String(format!("{prefix}{s}")),
+            );
+        }
+    }
+    serde_json::to_vec(&val).ok().map(Bytes::from)
 }
 
 /// Collect the incoming body into a single `Bytes` buffer.

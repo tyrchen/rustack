@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.20.0](https://github.com/tyrchen/rustack/compare/v0.19.0...v0.20.0) - 2026-12-26
+
+### Features
+
+- **Rustack V9 Hardening & Closure — 31/31 Reset Closure, 11-Service Hot Snapshots, 6-Service Namespace Isolation, `--strict-aws`, `terraform-override`, Stateful Model Checking & `RustackTestServer` Harness**:
+  - **V9-P0 Full State Closure**:
+    - Closed the final stateful reset gap by implementing `RegistryCommand::Reset` in `rustack-stepfunctions-core` and wiring `ServiceId::StepFunctions` into `RuntimeWorkers::register_resettable` (all **31/31** stateful services now wipe cleanly on `POST /_rustack/admin/reset`).
+    - Expanded in-memory named Hot Snapshots (`/_rustack/snapshots/hot/{name}/take|restore`) from 4/33 to **11/33** core services: DynamoDB, DynamoDB Streams, S3, SSM, **SQS, IAM, Lambda, Secrets Manager, Route 53, Bedrock Agent Runtime, and Cognito Identity Pools**.
+    - Expanded zero-overhead `X-Rustack-Namespace` tenant isolation and `DELETE /_rustack/namespaces/{ns}` cleanup from 3/33 to **6/33** services: S3, DynamoDB, Streams, **SSM, Secrets Manager, and SQS**.
+  - **V9-P1 Production Alignment & Terraform Bridge**:
+    - Added global `--strict-aws` / `RUSTACK_STRICT_AWS=true` mode enforcing authentic AWS production hard limits (SQS `SendMessageBatch` 256 KiB total payload -> `BatchRequestTooLong`, DynamoDB `BatchWriteItem` 16 MiB total payload & 64 KiB attribute-name limits, S3 strict DNS bucket naming rejecting dots and reserved prefixes/suffixes), defaulting to `--iam-mode enforce` + `aws_realistic` physics unless explicitly overridden, and surfacing `strictAws` in `/_health/ready`, `/_rustack/capabilities`, and `/_rustack/lifecycle`.
+    - Added `rustack terraform-override [--endpoint URL] [--region us-east-1] [--output override.tf]` CLI subcommand generating a drop-in Terraform/OpenTofu AWS provider override targeting all 33 Rustack services.
+  - **V9-P2 Stateful Model Checking, Architecture Cleanup & Rust Harness**:
+    - Added deterministic `proptest` stateful reference-model tests verifying S3 object/conditional preconditions, DynamoDB CRUD + atomic `TransactWriteItems` rollback, and SQS FIFO deduplication & delivery invariants.
+    - Extracted CLI argument parsing & service feature resolution out of `apps/rustack/src/main.rs` (-697 lines) into `apps/rustack/src/cli_args.rs`.
+    - Exported `rustack_cli::harness::RustackTestServer` for zero-boilerplate ephemeral Rust integration tests with automatic port allocation, readiness polling, hot snapshots, reset, and `Drop` cleanup.
+  - **V9-P3 Verification**: Added `e2e_v9_hardening` suite bringing total black-box runtime E2E coverage to **1,616 passing tests** across 11 suites with 100% 9-dimension lifecycle closure (`closed: true`, `closureGaps: []`).
+
 ## [0.19.0](https://github.com/tyrchen/rustack/compare/v0.18.0...v0.19.0) - 2026-12-25
 
 ### Features

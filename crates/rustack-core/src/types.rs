@@ -323,6 +323,24 @@ impl NamespaceName {
     pub fn s3_prefix(&self) -> String {
         crate::tenant::s3_namespace_prefix(&self.0)
     }
+
+    /// SSM parameter path prefix for this namespace (`/__ns__/{ns}`).
+    #[must_use]
+    pub fn ssm_prefix(&self) -> String {
+        crate::tenant::ssm_namespace_prefix(&self.0)
+    }
+
+    /// Secrets Manager secret name prefix for this namespace (`__ns__{ns}__`).
+    #[must_use]
+    pub fn secret_prefix(&self) -> String {
+        crate::tenant::secret_namespace_prefix(&self.0)
+    }
+
+    /// SQS queue name prefix for this namespace (`ns-{slug}-`).
+    #[must_use]
+    pub fn sqs_prefix(&self) -> String {
+        crate::tenant::sqs_namespace_prefix(&self.0)
+    }
 }
 
 impl From<NamespaceName> for String {

@@ -287,6 +287,7 @@ impl GatewayService {
                 &serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "ready": ready,
+                    "strictAws": rustack_core::settings::is_strict_aws(),
                     "faultsEnabled": self.control.faults.is_enabled(),
                     "physicsProfile": self.control.physics.config().profile,
                     "iamMode": self.control.iam.mode(),
@@ -323,6 +324,7 @@ impl GatewayService {
                 &serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "ready": ready,
+                    "strictAws": rustack_core::settings::is_strict_aws(),
                     "services": services,
                     "workers": workers
                 }),

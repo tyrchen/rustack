@@ -6,7 +6,7 @@
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use rustack_stepfunctions_core::{Registry, TaskSupport, TenantScope};
+use rustack_stepfunctions_core::{Registry, RegistryCommand, TaskSupport, TenantScope};
 use rustack_stepfunctions_http::{Request, RequestContext, Response, StepFunctionsHandler};
 use rustack_stepfunctions_model::{StepFunctionsError, StepFunctionsErrorCode as Code};
 use tokio::{
@@ -122,6 +122,7 @@ struct Owner {
 #[non_exhaustive]
 pub struct StepFunctionsApi {
     admission: Arc<Admission>,
+    registry: Registry,
     scope: TenantScope,
 }
 impl fmt::Debug for StepFunctionsApi {
@@ -173,6 +174,7 @@ impl StepFunctionsApi {
         let (page_tx, pages) = mpsc::channel(limits.accepted);
         let (closing, stop) = watch::channel(false);
         let (diagnostic, diagnostics) = watch::channel(None);
+        let api_registry = registry.clone();
         let context = Arc::new(Context {
             scope: scope.clone(),
             tasks,
@@ -197,6 +199,7 @@ impl StepFunctionsApi {
         };
         let api = Arc::new(Self {
             scope,
+            registry: api_registry,
             admission: Arc::new(Admission {
                 sender,
                 capacity: Arc::new(Semaphore::new(limits.accepted)),
@@ -223,6 +226,15 @@ impl StepFunctionsApi {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         !*self.admission.closing.borrow() && self.admission.diagnostic.borrow().is_none()
+    }
+
+    /// Stop active executions and clear all retained state machines and executions
+    /// (`POST /_rustack/admin/reset`).
+    ///
+    /// Enqueues [`RegistryCommand::Reset`] in FIFO order on the registry actor so
+    /// every subsequent API call observes a clean empty registry without blocking.
+    pub fn reset_state(&self) {
+        let _ = self.registry.submit(RegistryCommand::Reset);
     }
 
     /// Start an execution directly from an internal service bridge (e.g., EventBridge).

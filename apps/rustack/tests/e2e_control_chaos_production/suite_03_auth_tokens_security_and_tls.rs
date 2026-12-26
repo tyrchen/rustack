@@ -656,9 +656,13 @@ async fn e2e_1399_tls_custom_cert_from_cli_tls_trust_serves_verified_https_reque
     for cert in certs {
         roots.add(cert).unwrap();
     }
-    let cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
     let tcp = TcpStream::connect(&host_port).await.unwrap();
     let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();

@@ -11,6 +11,7 @@ use super::RuntimeWorkers;
 /// In-memory named hot snapshot for instant rollback between chaos / benchmark runs.
 pub(crate) struct HotSnapshotEntry {
     pub(crate) created_at_ms: i64,
+    pub(crate) services_captured: Vec<&'static str>,
     #[cfg(feature = "dynamodb")]
     pub(crate) dynamodb: Option<rustack_dynamodb_core::snapshot::DynamoDBSnapshot>,
     #[cfg(feature = "dynamodbstreams")]
@@ -19,6 +20,18 @@ pub(crate) struct HotSnapshotEntry {
     pub(crate) s3: Option<(rustack_s3_core::snapshot::S3Snapshot, tempfile::TempDir)>,
     #[cfg(feature = "ssm")]
     pub(crate) ssm: Option<rustack_ssm_core::storage::ParameterStoreSnapshot>,
+    #[cfg(feature = "sqs")]
+    pub(crate) sqs: Option<rustack_sqs_core::provider::SqsSnapshot>,
+    #[cfg(feature = "iam")]
+    pub(crate) iam: Option<rustack_iam_core::store::IamStoreSnapshot>,
+    #[cfg(feature = "lambda")]
+    pub(crate) lambda: Option<rustack_lambda_core::provider::LambdaSnapshot>,
+    #[cfg(feature = "secretsmanager")]
+    pub(crate) secretsmanager:
+        Option<Vec<(String, rustack_secretsmanager_core::storage::SecretRecord)>>,
+    pub(crate) route53: Option<crate::route53::Route53Snapshot>,
+    pub(crate) bedrock_agent: Option<crate::bedrock_agent::BedrockAgentSnapshot>,
+    pub(crate) cognito_identity: Option<crate::cognito_identity::CognitoIdentitySnapshot>,
 }
 
 /// Summary view of one named hot snapshot.
@@ -27,6 +40,7 @@ pub(crate) struct HotSnapshotEntry {
 pub(crate) struct HotSnapshotInfo {
     pub(crate) name: String,
     pub(crate) created_at_ms: i64,
+    pub(crate) services_captured: Vec<&'static str>,
 }
 
 /// Per-table DynamoDB diff between two hot snapshots.
@@ -73,18 +87,28 @@ impl RuntimeWorkers {
             .map(|(name, entry)| HotSnapshotInfo {
                 name: name.clone(),
                 created_at_ms: entry.created_at_ms,
+                services_captured: entry.services_captured.clone(),
             })
             .collect()
     }
 
-    /// Capture an in-memory hot snapshot of DynamoDB, Streams, S3, and SSM without stopping the
-    /// server.
+    /// Capture an in-memory hot snapshot across core stateful services without stopping the
+    /// server (DynamoDB, Streams, S3, SSM, SQS, IAM, Lambda, Secrets Manager, Route 53,
+    /// Bedrock Agent Runtime, Cognito Identity).
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn take_hot_snapshot(&self, name: String) -> Result<HotSnapshotInfo> {
         let created_at_ms = rustack_core::clock::global().now_millis();
+        let mut services_captured = Vec::new();
         #[cfg(feature = "dynamodb")]
-        let dynamodb = self.dynamodb.as_ref().map(|d| d.export_snapshot());
+        let dynamodb = self.dynamodb.as_ref().map(|d| {
+            services_captured.push("dynamodb");
+            d.export_snapshot()
+        });
         #[cfg(feature = "dynamodbstreams")]
-        let dynamodb_streams = self.dynamodb_streams.as_ref().map(|s| s.export_snapshot());
+        let dynamodb_streams = self.dynamodb_streams.as_ref().map(|s| {
+            services_captured.push("dynamodbstreams");
+            s.export_snapshot()
+        });
         #[cfg(feature = "s3")]
         let s3 = if let Some(s3) = &self.s3 {
             let dir = tempfile::tempdir()?;
@@ -92,20 +116,64 @@ impl RuntimeWorkers {
                 .export_snapshot(dir.path())
                 .await
                 .map_err(|err| anyhow::anyhow!("S3 hot snapshot export failed: {err}"))?;
+            services_captured.push("s3");
             Some((snap, dir))
         } else {
             None
         };
         #[cfg(feature = "ssm")]
-        let ssm = self.ssm.as_ref().map(|s| s.export_snapshot());
+        let ssm = self.ssm.as_ref().map(|s| {
+            services_captured.push("ssm");
+            s.export_snapshot()
+        });
+        #[cfg(feature = "sqs")]
+        let sqs = if let Some(sqs) = &self.sqs {
+            let snap = sqs
+                .export_snapshot()
+                .await
+                .map_err(|err| anyhow::anyhow!("SQS hot snapshot export failed: {err}"))?;
+            services_captured.push("sqs");
+            Some(snap)
+        } else {
+            None
+        };
+        #[cfg(feature = "iam")]
+        let iam = self.iam.as_ref().map(|i| {
+            services_captured.push("iam");
+            i.export_snapshot()
+        });
+        #[cfg(feature = "lambda")]
+        let lambda = self.lambda.as_ref().map(|l| {
+            services_captured.push("lambda");
+            l.export_snapshot()
+        });
+        #[cfg(feature = "secretsmanager")]
+        let secretsmanager = self.secretsmanager.as_ref().map(|sm| {
+            services_captured.push("secretsmanager");
+            sm.export_snapshot()
+        });
+        let route53 = self.route53.as_ref().map(|r| {
+            services_captured.push("route53");
+            r.export_snapshot()
+        });
+        let bedrock_agent = self.bedrock_agent.as_ref().map(|b| {
+            services_captured.push("bedrock-agent-runtime");
+            b.export_snapshot()
+        });
+        let cognito_identity = self.cognito_identity.as_ref().map(|c| {
+            services_captured.push("cognito-identity");
+            c.export_snapshot()
+        });
         let info = HotSnapshotInfo {
             name: name.clone(),
             created_at_ms,
+            services_captured: services_captured.clone(),
         };
         self.hot_snapshots.lock().await.insert(
             name,
             HotSnapshotEntry {
                 created_at_ms,
+                services_captured,
                 #[cfg(feature = "dynamodb")]
                 dynamodb,
                 #[cfg(feature = "dynamodbstreams")]
@@ -114,24 +182,28 @@ impl RuntimeWorkers {
                 s3,
                 #[cfg(feature = "ssm")]
                 ssm,
+                #[cfg(feature = "sqs")]
+                sqs,
+                #[cfg(feature = "iam")]
+                iam,
+                #[cfg(feature = "lambda")]
+                lambda,
+                #[cfg(feature = "secretsmanager")]
+                secretsmanager,
+                route53,
+                bedrock_agent,
+                cognito_identity,
             },
         );
         Ok(info)
     }
 
-    /// Restore DynamoDB, Streams, S3, and SSM state from a previously captured hot snapshot.
+    /// Restore stateful service stores from a previously captured hot snapshot.
     pub(crate) async fn restore_hot_snapshot(&self, name: &str) -> Result<bool> {
         let guard = self.hot_snapshots.lock().await;
         let Some(entry) = guard.get(name) else {
             return Ok(false);
         };
-        #[cfg(not(any(
-            feature = "dynamodb",
-            feature = "dynamodbstreams",
-            feature = "s3",
-            feature = "ssm"
-        )))]
-        let _ = entry;
         #[cfg(feature = "dynamodb")]
         if let (Some(ddb), Some(snap)) = (&self.dynamodb, &entry.dynamodb) {
             ddb.import_snapshot(snap.clone())
@@ -150,6 +222,36 @@ impl RuntimeWorkers {
         #[cfg(feature = "ssm")]
         if let (Some(ssm), Some(snap)) = (&self.ssm, &entry.ssm) {
             ssm.import_snapshot(snap.clone());
+        }
+        #[cfg(feature = "sqs")]
+        if let (Some(sqs), Some(snap)) = (&self.sqs, &entry.sqs) {
+            sqs.import_snapshot(snap.clone())
+                .await
+                .map_err(|err| anyhow::anyhow!("SQS hot snapshot restore failed: {err}"))?;
+        }
+        #[cfg(feature = "iam")]
+        if let (Some(iam), Some(snap)) = (&self.iam, &entry.iam) {
+            iam.import_snapshot(snap.clone());
+        }
+        #[cfg(feature = "lambda")]
+        if let (Some(lambda), Some(snap)) = (&self.lambda, &entry.lambda) {
+            lambda
+                .import_snapshot(snap.clone())
+                .await
+                .map_err(|err| anyhow::anyhow!("Lambda hot snapshot restore failed: {err}"))?;
+        }
+        #[cfg(feature = "secretsmanager")]
+        if let (Some(sm), Some(snap)) = (&self.secretsmanager, &entry.secretsmanager) {
+            sm.import_snapshot(snap.clone());
+        }
+        if let (Some(r53), Some(snap)) = (&self.route53, &entry.route53) {
+            r53.import_snapshot(snap.clone());
+        }
+        if let (Some(ba), Some(snap)) = (&self.bedrock_agent, &entry.bedrock_agent) {
+            ba.import_snapshot(snap.clone());
+        }
+        if let (Some(ci), Some(snap)) = (&self.cognito_identity, &entry.cognito_identity) {
+            ci.import_snapshot(snap.clone());
         }
         Ok(true)
     }

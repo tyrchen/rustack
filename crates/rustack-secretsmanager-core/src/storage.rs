@@ -437,6 +437,39 @@ impl SecretStore {
     pub fn contains_key(&self, name: &str) -> bool {
         self.secrets.contains_key(name)
     }
+
+    /// Export a consistent in-memory snapshot of all secrets.
+    #[must_use]
+    pub fn export_snapshot(&self) -> Vec<(String, SecretRecord)> {
+        self.secrets
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect()
+    }
+
+    /// Replace all secrets from a previously exported snapshot.
+    pub fn import_snapshot(&self, snapshot: Vec<(String, SecretRecord)>) {
+        self.secrets.clear();
+        for (k, v) in snapshot {
+            self.secrets.insert(k, v);
+        }
+    }
+
+    /// Delete all secrets whose name begins with `prefix` (namespace cleanup).
+    #[must_use]
+    pub fn delete_by_prefix(&self, prefix: &str) -> usize {
+        let keys: Vec<String> = self
+            .secrets
+            .iter()
+            .filter(|e| e.key().starts_with(prefix))
+            .map(|e| e.key().clone())
+            .collect();
+        let count = keys.len();
+        for key in keys {
+            self.secrets.remove(&key);
+        }
+        count
+    }
 }
 
 impl Default for SecretStore {

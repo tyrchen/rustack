@@ -1463,6 +1463,20 @@ impl RustackDynamoDB {
                 "Item size has exceeded the maximum allowed size of {MAX_ITEM_SIZE_BYTES} bytes"
             )));
         }
+        if rustack_core::settings::is_strict_aws() {
+            const MAX_ATTR_NAME_BYTES: usize = 65_535;
+            if let Some(attr) = input
+                .item
+                .keys()
+                .find(|name| name.len() > MAX_ATTR_NAME_BYTES)
+            {
+                return Err(DynamoDBError::validation(format!(
+                    "Attribute name '{}' exceeds maximum allowed length of {MAX_ATTR_NAME_BYTES} \
+                     bytes in strict AWS mode",
+                    &attr[..attr.len().min(64)]
+                )));
+            }
+        }
 
         // Reject empty condition expression.
         validate_condition_not_empty(input.condition_expression.as_deref())?;
@@ -3195,6 +3209,22 @@ impl RustackDynamoDB {
                 "Too many items in the BatchWriteItem request; the request length {total_writes} \
                  exceeds the limit of 25"
             )));
+        }
+        if rustack_core::settings::is_strict_aws() {
+            const MAX_BATCH_WRITE_BYTES: u64 = 16 * 1024 * 1024;
+            let total_bytes: u64 = input
+                .request_items
+                .values()
+                .flat_map(|reqs| reqs.iter())
+                .filter_map(|req| req.put_request.as_ref())
+                .map(|put| calculate_item_size(&put.item))
+                .sum();
+            if total_bytes > MAX_BATCH_WRITE_BYTES {
+                return Err(DynamoDBError::validation(format!(
+                    "BatchWriteItem request payload ({total_bytes} bytes) exceeds the AWS limit \
+                     of {MAX_BATCH_WRITE_BYTES} bytes (16 MiB)"
+                )));
+            }
         }
 
         let validated_tables = self.prepare_batch_write_tables(input.request_items)?;
@@ -8317,5 +8347,219 @@ mod tests {
 
         physics.set_config(PhysicsConfig::for_profile(PhysicsProfile::Instant));
         clock.reset();
+    }
+
+    #[derive(Debug, Clone)]
+    enum DdbModelOp {
+        Put(u8, u16),
+        PutIfNotExists(u8, u16),
+        Get(u8),
+        Delete(u8),
+        TransactPutWithCheck {
+            put_k: u8,
+            put_v: u16,
+            check_k: u8,
+            require_exists: bool,
+        },
+    }
+
+    fn ddb_op_strategy() -> impl proptest::strategy::Strategy<Value = DdbModelOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (0u8..4, 0u16..1000).prop_map(|(k, v)| DdbModelOp::Put(k, v)),
+            (0u8..4, 0u16..1000).prop_map(|(k, v)| DdbModelOp::PutIfNotExists(k, v)),
+            (0u8..4).prop_map(DdbModelOp::Get),
+            (0u8..4).prop_map(DdbModelOp::Delete),
+            (0u8..4, 0u16..1000, 0u8..4, any::<bool>()).prop_map(
+                |(put_k, put_v, check_k, require_exists)| DdbModelOp::TransactPutWithCheck {
+                    put_k,
+                    put_v,
+                    check_k,
+                    require_exists,
+                }
+            ),
+        ]
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn test_should_match_reference_model_under_random_item_and_tx_sequences(
+            ops in proptest::collection::vec(ddb_op_strategy(), 1..30)
+        ) {
+            let ddb = RustackDynamoDB::new(DynamoDBConfig::default());
+            ddb.handle_create_table(CreateTableInput {
+                table_name: "prop-tbl".to_owned(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "pk".to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                attribute_definitions: vec![AttributeDefinition {
+                    attribute_name: "pk".to_owned(),
+                    attribute_type: ScalarAttributeType::S,
+                }],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                ..Default::default()
+            })
+            .unwrap();
+
+            let mut model: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+
+            for op in ops {
+                match op {
+                    DdbModelOp::Put(k, v) => {
+                        let pk = format!("pk-{k}");
+                        let val = format!("v-{v}");
+                        ddb.handle_put_item(PutItemInput {
+                            table_name: "prop-tbl".to_owned(),
+                            item: HashMap::from([
+                                ("pk".to_owned(), AttributeValue::S(pk.clone())),
+                                ("val".to_owned(), AttributeValue::S(val.clone())),
+                            ]),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                        model.insert(pk, val);
+                    }
+                    DdbModelOp::PutIfNotExists(k, v) => {
+                        let pk = format!("pk-{k}");
+                        let val = format!("v-{v}");
+                        let res = ddb.handle_put_item(PutItemInput {
+                            table_name: "prop-tbl".to_owned(),
+                            item: HashMap::from([
+                                ("pk".to_owned(), AttributeValue::S(pk.clone())),
+                                ("val".to_owned(), AttributeValue::S(val.clone())),
+                            ]),
+                            condition_expression: Some("attribute_not_exists(pk)".to_owned()),
+                            ..Default::default()
+                        });
+                        if let std::collections::btree_map::Entry::Vacant(e) = model.entry(pk) {
+                            res.unwrap();
+                            e.insert(val);
+                        } else {
+                            assert!(res.is_err());
+                        }
+                    }
+                    DdbModelOp::Get(k) => {
+                        let pk = format!("pk-{k}");
+                        let out = ddb
+                            .handle_get_item(GetItemInput {
+                                table_name: "prop-tbl".to_owned(),
+                                key: HashMap::from([(
+                                    "pk".to_owned(),
+                                    AttributeValue::S(pk.clone()),
+                                )]),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        let got = out.item.and_then(|m| match m.get("val") {
+                            Some(AttributeValue::S(s)) => Some(s.clone()),
+                            _ => None,
+                        });
+                        assert_eq!(got, model.get(&pk).cloned());
+                    }
+                    DdbModelOp::Delete(k) => {
+                        let pk = format!("pk-{k}");
+                        ddb.handle_delete_item(DeleteItemInput {
+                            table_name: "prop-tbl".to_owned(),
+                            key: HashMap::from([(
+                                "pk".to_owned(),
+                                AttributeValue::S(pk.clone()),
+                            )]),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                        model.remove(&pk);
+                    }
+                    DdbModelOp::TransactPutWithCheck {
+                        put_k,
+                        put_v,
+                        check_k,
+                        require_exists,
+                    } => {
+                        // DynamoDB forbids two actions targeting the same key in one transaction.
+                        let check_k = if check_k == put_k {
+                            (put_k + 1) % 4
+                        } else {
+                            check_k
+                        };
+                        let put_pk = format!("pk-{put_k}");
+                        let put_val = format!("v-{put_v}");
+                        let check_pk = format!("pk-{check_k}");
+                        let cond_expr = if require_exists {
+                            "attribute_exists(pk)"
+                        } else {
+                            "attribute_not_exists(pk)"
+                        };
+                        let res = ddb.handle_transact_write_items(TransactWriteItemsInput {
+                            transact_items: vec![
+                                TransactWriteItem {
+                                    put: Some(rustack_dynamodb_model::types::TransactPut {
+                                        table_name: "prop-tbl".to_owned(),
+                                        item: HashMap::from([
+                                            ("pk".to_owned(), AttributeValue::S(put_pk.clone())),
+                                            ("val".to_owned(), AttributeValue::S(put_val.clone())),
+                                        ]),
+                                        condition_expression: None,
+                                        expression_attribute_names: None,
+                                        expression_attribute_values: None,
+                                        return_values_on_condition_check_failure: None,
+                                    }),
+                                    condition_check: None,
+                                    delete: None,
+                                    update: None,
+                                },
+                                TransactWriteItem {
+                                    condition_check: Some(
+                                        rustack_dynamodb_model::types::ConditionCheck {
+                                            table_name: "prop-tbl".to_owned(),
+                                            key: HashMap::from([(
+                                                "pk".to_owned(),
+                                                AttributeValue::S(check_pk.clone()),
+                                            )]),
+                                            condition_expression: cond_expr.to_owned(),
+                                            expression_attribute_names: None,
+                                            expression_attribute_values: None,
+                                            return_values_on_condition_check_failure: None,
+                                        },
+                                    ),
+                                    put: None,
+                                    delete: None,
+                                    update: None,
+                                },
+                            ],
+                            ..Default::default()
+                        });
+                        let check_passes = model.contains_key(&check_pk) == require_exists;
+                        if check_passes {
+                            res.unwrap();
+                            model.insert(put_pk, put_val);
+                        } else {
+                            assert!(res.is_err());
+                            // Atomic rollback invariant: put_pk must remain untouched!
+                        }
+                    }
+                }
+            }
+
+            // Full-table final equivalence assertion.
+            for k in 0u8..4 {
+                let pk = format!("pk-{k}");
+                let out = ddb
+                    .handle_get_item(GetItemInput {
+                        table_name: "prop-tbl".to_owned(),
+                        key: HashMap::from([("pk".to_owned(), AttributeValue::S(pk.clone()))]),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let got = out.item.and_then(|m| match m.get("val") {
+                    Some(AttributeValue::S(s)) => Some(s.clone()),
+                    _ => None,
+                });
+                assert_eq!(got, model.get(&pk).cloned());
+            }
+        }
     }
 }

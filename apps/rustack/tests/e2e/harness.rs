@@ -200,10 +200,11 @@ impl TestServer {
         let conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });
-        let mut req_builder = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", &self.host_port);
+        let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+        let mut req_builder = Request::builder().method(method).uri(path);
+        if !has_host {
+            req_builder = req_builder.header("host", &self.host_port);
+        }
         for (k, v) in headers {
             req_builder = req_builder.header(*k, *v);
         }
