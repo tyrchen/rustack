@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>29 AWS Services — Rustack</title>
+    <meta name="description" content="Complete matrix of all 29 canonical AWS services hosted by Rustack with full 9-dimension lifecycle closure." />
+    <script>
+      try {
+        const p = new URLSearchParams(location.search);
+        if (p.get("theme") === "dark" || (!p.get("theme") && localStorage.getItem("rustack_pages_theme") === "dark")) {
+          document.documentElement.classList.add("dark");
+        }
+      } catch {}
+    </script>
+    <link rel="stylesheet" href="assets/site.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap nav">
+        <div class="brand-group">
+          <a class="brand" href="index.html">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <rect width="32" height="32" rx="8" fill="#D97757" />
+              <path d="M9 11h9a4 4 0 0 1 0 8H9V11Zm7 8 6 5" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Rustack</span>
+          </a>
+          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.18.0</a>
+        </div>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="services.html" class="nav-active" data-i18n="nav_services">29 Services</a>
+          <a href="chaos.html" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+          <a href="api.html" data-i18n="nav_api">CLI &amp; API</a>
+          <a href="https://github.com/tyrchen/rustack/releases" target="_blank" rel="noreferrer" data-i18n="nav_rel">Releases</a>
+          <a href="https://github.com/tyrchen/rustack" target="_blank" rel="noreferrer">GitHub</a>
+        </nav>
+        <div class="nav-actions">
+          <button class="pill-btn" id="langBtn" type="button">中文</button>
+          <button class="pill-btn" id="themeBtn" type="button">Dark</button>
+        </div>
+      </div>
+      <nav class="mobile-nav" aria-label="Mobile navigation">
+        <a href="index.html" data-i18n="nav_overview">Overview</a>
+        <a href="services.html" class="nav-active" data-i18n="nav_services">29 Services</a>
+        <a href="chaos.html" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+        <a href="api.html" data-i18n="nav_api">CLI &amp; API</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero-stage">
+        <div class="wrap">
+          <div class="hero-inner">
+            <div class="hero-kicker"><span class="kicker-dot"></span><span data-i18n="s_kicker">Service Matrix · 29 Canonical ServiceIds</span></div>
+            <h1 data-i18n="s_title">29 AWS services.<br /><span class="hero-accent">Wired together, lifecycle closed.</span></h1>
+            <p class="hero-lead" data-i18n="s_lead">
+              Every service is registered in exhaustive <code>rustack_core::ServiceId</code>, supports <code>POST /_rustack/admin/reset</code>, honors <code>SimClock</code> and Chaos 4.0, and is verified by 1,599 black-box runtime E2E tests.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="stage stage-alt">
+        <div class="wrap">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="th_dom">Domain</th>
+                  <th data-i18n="th_svc">Service (<code>ServiceId</code>)</th>
+                  <th data-i18n="th_proto">Protocol</th>
+                  <th data-i18n="th_feat">Key Deep Data-Plane &amp; Simulation Capabilities</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><span class="badge badge-blue">Storage</span></td><td><strong>Amazon S3</strong> (<code>s3</code>)</td><td>REST-XML</td><td>Bucket Replication (live cross-bucket copy + <code>x-amz-replication-status</code>), <code>SelectObjectContent</code> SQL EventStream, Multipart <code>GetObject</code>/<code>HeadObject(partNumber)</code> exact slicing, Object Lock, Lifecycle + Glacier restore, Presigned URLs, CORS, Event Notifications, Adaptive Memory Budget spill</td></tr>
+                <tr><td><span class="badge badge-blue">Database</span></td><td><strong>Amazon DynamoDB</strong> (<code>dynamodb</code>)</td><td>AWS JSON 1.0</td><td>Sparse GSI/LSI, <code>TransactWriteItems</code>/<code>TransactGetItems</code>, PartiQL <code>ExecuteStatement</code>/<code>BatchExecuteStatement</code>/<code>ExecuteTransaction</code> (atomic rollback), Backup/Restore/PITR, S3 <code>ExportTableToPointInTime</code>/<code>ImportTable</code>, AST cache, Per-Partition WCU/RCU physics, StaleRead chaos, TTL reaper</td></tr>
+                <tr><td><span class="badge badge-blue">Database</span></td><td><strong>DynamoDB Streams</strong> (<code>dynamodbstreams</code>)</td><td>AWS JSON 1.0</td><td>Auto-wired CDC ring buffer (100k records / 24h trim), <code>TrimmedDataAccessException</code>, Lambda ESM polling, TTL <code>userIdentity</code> propagation</td></tr>
+                <tr><td><span class="badge badge-green">Messaging</span></td><td><strong>Amazon SQS</strong> (<code>sqs</code>)</td><td>AWS JSON 1.0</td><td>Standard &amp; FIFO queues (<code>SimClock</code> 5m dedup), DLQ redrive &amp; <code>StartMessageMoveTask</code>, <code>SqsDuplicate</code> / <code>SqsReorder</code> / <code>PoisonPill</code> / <code>SqsLeaseExpiryRace</code> chaos</td></tr>
+                <tr><td><span class="badge badge-green">Messaging</span></td><td><strong>Amazon SNS</strong> (<code>sns</code>)</td><td>AWS Query</td><td>Standard &amp; FIFO topics (<code>SimClock</code> dedup), FilterPolicy fanout to SQS &amp; Lambda, delivery policy</td></tr>
+                <tr><td><span class="badge badge-green">Messaging</span></td><td><strong>Amazon EventBridge</strong> (<code>events</code>)</td><td>AWS JSON 1.1</td><td>Custom buses, content pattern matching, InputTransformer, Archive &amp; <code>StartReplay</code>, <code>SimClock</code> cron/rate rules, fanout to SQS/SNS/Kinesis/SFN/Lambda</td></tr>
+                <tr><td><span class="badge badge-green">Messaging</span></td><td><strong>EventBridge Scheduler</strong> (<code>scheduler</code>)</td><td>REST-JSON</td><td><code>at(...)</code>, <code>rate(...)</code>, 6-field AWS <code>cron(...)</code>, <code>ActionAfterCompletion=DELETE</code>, deterministic <code>SimClock</code> delivery to SQS/SNS/Events</td></tr>
+                <tr><td><span class="badge badge-green">Pipelines</span></td><td><strong>EventBridge Pipes</strong> (<code>pipes</code>)</td><td>REST-JSON</td><td>SQS source -> JSON <code>FilterCriteria</code> -> optional Lambda enrichment (partial batch failure preservation) -> SQS / SNS / EventBridge / Firehose targets</td></tr>
+                <tr><td><span class="badge badge-green">Streaming</span></td><td><strong>Amazon Kinesis</strong> (<code>kinesis</code>)</td><td>JSON 1.1 / CBOR</td><td>Multi-shard streams, SplitShard/MergeShards, shard iterators, Lambda ESM integration</td></tr>
+                <tr><td><span class="badge badge-green">Streaming</span></td><td><strong>Amazon Data Firehose</strong> (<code>firehose</code>)</td><td>AWS JSON 1.1</td><td><code>PutRecord</code>/<code>PutRecordBatch</code>, <code>SimClock</code> buffering (<code>IntervalInSeconds</code>/<code>SizeInMBs</code>), RFC 1952 <code>GZIP</code> compression &amp; automatic flush to real local S3 buckets</td></tr>
+                <tr><td><span class="badge badge-green">Email</span></td><td><strong>Amazon SES</strong> (<code>ses</code>)</td><td>AWS Query</td><td>Verified identities, templates, configuration sets, captured outbound mail inspection</td></tr>
+                <tr><td><span class="badge badge-accent">Compute</span></td><td><strong>AWS Lambda</strong> (<code>lambda</code>)</td><td>REST-JSON</td><td>Native/Docker execution, 0ms Hot-Reload Dev Bridge (<code>RUSTACK_DEV_ENDPOINT</code>), Function URLs (Payload v2.0 + CORS + SigV4), <code>InvokeWithResponseStream</code> EventStream, Alias Weighted Canary Routing, Async <code>OnSuccess</code>/<code>OnFailure</code> destinations, ESM Supervisor</td></tr>
+                <tr><td><span class="badge badge-accent">Workflows</span></td><td><strong>AWS Step Functions</strong> (<code>stepfunctions</code>)</td><td>AWS JSON 1.0</td><td>ASL state machine interpreter, Catch/Retry/Parallel/Map, ASL v2 intrinsics, optimized SDK integrations (DDB/SQS/SNS/S3/Events/Lambda), <code>waitForTaskToken</code></td></tr>
+                <tr><td><span class="badge badge-purple">GenAI</span></td><td><strong>Amazon Bedrock Runtime</strong> (<code>bedrock-runtime</code>)</td><td>REST-JSON</td><td><code>/invoke</code>, <code>/converse</code>, <code>/converse-stream</code> (EventStream CRC32), deterministic <code>toolUse</code> synthesis, Agent Chaos (<code>malformedToolJson</code>, <code>contextOverflow</code>, <code>maxTokensTruncate</code>, TTFT/429), <code>ApplyGuardrail</code> PII/prompt-injection checks</td></tr>
+                <tr><td><span class="badge badge-amber">API &amp; Edge</span></td><td><strong>API Gateway REST v1</strong> (<code>apigateway</code>)</td><td>REST-JSON</td><td>Full REST API v1 CRUD (<code>/restapis</code>, resources, methods, integrations, deployments, stages, API keys, usage plans) + live <code>_user_request_</code> execution (<code>MOCK</code>, <code>AWS_PROXY</code> Lambda, <code>x-api-key</code> &amp; <code>429</code> quota)</td></tr>
+                <tr><td><span class="badge badge-amber">API &amp; Edge</span></td><td><strong>API Gateway v2 &amp; Execution</strong> (<code>apigatewayv2</code>, <code>apigatewayv2-execution</code>)</td><td>REST-JSON / HTTP+WS</td><td>HTTP &amp; WebSocket APIs, live Cognito RS256 JWT Authorizers, <code>$connect</code>/<code>$default</code>/<code>$disconnect</code>, Management API <code>@connections</code></td></tr>
+                <tr><td><span class="badge badge-amber">API &amp; Edge</span></td><td><strong>Amazon CloudFront &amp; Data Plane</strong> (<code>cloudfront</code>, <code>cloudfront-dataplane</code>)</td><td>REST-XML / HTTP</td><td>Distributions, S3 origin proxy with <code>206 Partial Content</code>, response cache &amp; <code>CreateInvalidation</code> eviction</td></tr>
+                <tr><td><span class="badge badge-purple">Security</span></td><td><strong>AWS IAM</strong> (<code>iam</code>)</td><td>AWS Query</td><td>Users/Roles/Policies/Groups CRUD + live <code>--iam-mode audit|enforce</code> policy engine (<code>NotAction</code>, <code>NotResource</code>, <code>Null</code>, <code>Numeric*</code>, CIDR <code>IpAddress</code>) &amp; Least-Privilege policy generator</td></tr>
+                <tr><td><span class="badge badge-purple">Security</span></td><td><strong>AWS STS</strong> (<code>sts</code>)</td><td>AWS Query</td><td><code>AssumeRole</code>, <code>AssumeRoleWithWebIdentity</code> (live Cognito RS256 verification + <code>SimClock</code> exp), <code>GetCallerIdentity</code></td></tr>
+                <tr><td><span class="badge badge-purple">Security</span></td><td><strong>AWS KMS</strong> (<code>kms</code>)</td><td>AWS JSON 1.0</td><td>Symmetric AES-GCM &amp; Asymmetric RSA/NIST EC (RFC 5480 DER SPKI), <code>GenerateDataKeyPair</code>, rotation, grants, <code>SimClock</code> <code>PendingDeletion</code> expiry, cascading outage bridge</td></tr>
+                <tr><td><span class="badge badge-purple">Identity</span></td><td><strong>Amazon Cognito User Pools</strong> (<code>cognito-idp</code>)</td><td>AWS JSON 1.1</td><td>User pools, groups (<code>cognito:groups</code>), live RS256 JWT + JWKS/OIDC discovery, refresh tokens, <code>SimClock</code> expiry, cascading outage bridge</td></tr>
+                <tr><td><span class="badge badge-purple">Config</span></td><td><strong>SSM Parameter Store</strong> (<code>ssm</code>)</td><td>AWS JSON 1.1</td><td>String/StringList/<code>SecureString</code> (real KMS envelope sealing), version history, path hierarchies</td></tr>
+                <tr><td><span class="badge badge-purple">Config</span></td><td><strong>AWS Secrets Manager</strong> (<code>secretsmanager</code>)</td><td>AWS JSON 1.1</td><td>KMS-sealed secrets, staging labels, rotation, <code>BatchGetSecretValue</code>, <code>SimClock</code> timestamps</td></tr>
+                <tr><td><span class="badge badge-purple">Config</span></td><td><strong>AWS AppConfig</strong> (<code>appconfig</code>)</td><td>REST-JSON</td><td>Applications, Environments (with Alarm Monitors), Hosted Versions, Deployment Strategies, <code>appconfigdata</code> sessions (<code>/sessions</code>, <code>/configuration</code>), <code>SimClock</code> linear rollouts &amp; CloudWatch Alarm auto-rollback</td></tr>
+                <tr><td><span class="badge badge-blue">Obs &amp; Chaos</span></td><td><strong>CloudWatch Metrics &amp; Logs</strong> (<code>cloudwatch</code>, <code>logs</code>)</td><td>Query / JSON 1.1</td><td>Metrics, Alarms with SNS actions &amp; AppConfig rollback hooks, Metric Streams, Log groups/streams/filter patterns</td></tr>
+                <tr><td><span class="badge badge-accent">Obs &amp; Chaos</span></td><td><strong>AWS Fault Injection Service</strong> (<code>fis</code>)</td><td>REST-JSON</td><td>Standard <code>/experimentTemplates</code> &amp; <code>/experiments</code> API compiling AWS FIS actions directly into live Rustack <code>FaultRegistry</code> rules</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap foot-row">
+        <div>Rustack · MITNC-1.0 · Copyright © 2025–2026 Tyr Chen</div>
+        <div class="foot-links">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="chaos.html" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+          <a href="api.html" data-i18n="nav_api">CLI &amp; API</a>
+          <a href="https://github.com/tyrchen/rustack" target="_blank" rel="noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="assets/site.js"></script>
+    <script>
+      initRustackSite({
+        nav_overview: "总览",
+        nav_services: "29 项服务",
+        nav_chaos: "Chaos 4.0 与探索",
+        nav_api: "CLI 与 API",
+        nav_rel: "版本发布",
+        s_kicker: "全量服务矩阵 · 29 个规范 ServiceId",
+        s_title: "29 项核心 AWS 服务。<br /><span class=\"hero-accent\">进程内真实贯通，全生命周期闭环。</span>",
+        s_lead: "每一项服务均注册于穷举 <code>rustack_core::ServiceId</code>，支持 <code>POST /_rustack/admin/reset</code> 彻底重置，遵循统一 <code>SimClock</code> 与 Chaos 4.0，并由 1,599 项黑盒运行时 E2E 持续回归保障。",
+        th_dom: "领域",
+        th_svc: "服务（<code>ServiceId</code>）",
+        th_proto: "线协议",
+        th_feat: "核心数据面与仿真能力亮点"
+      });
+    </script>
+  </body>
+</html>
