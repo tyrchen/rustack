@@ -100,16 +100,17 @@ pub(crate) struct RuntimeWorkers {
     #[cfg(feature = "secretsmanager")]
     pub(crate) secretsmanager:
         Option<Arc<rustack_secretsmanager_core::provider::RustackSecretsManager>>,
-    pub(crate) cognito: Option<Arc<crate::cognito::RustackCognito>>,
-    pub(crate) scheduler: Option<Arc<crate::scheduler::RustackScheduler>>,
-    pub(crate) bedrock: Option<Arc<crate::bedrock::RustackBedrock>>,
-    pub(crate) firehose: Option<Arc<crate::firehose::RustackFirehose>>,
-    pub(crate) pipes: Option<Arc<crate::pipes::RustackPipes>>,
-    pub(crate) appconfig: Option<Arc<crate::appconfig::RustackAppConfig>>,
-    pub(crate) xray: Option<Arc<crate::xray::RustackXRay>>,
-    pub(crate) route53: Option<Arc<crate::route53::RustackRoute53>>,
-    pub(crate) cognito_identity: Option<Arc<crate::cognito_identity::RustackCognitoIdentity>>,
-    pub(crate) bedrock_agent: Option<Arc<crate::bedrock_agent::RustackBedrockAgent>>,
+    pub(crate) cognito: Option<Arc<crate::services::cognito::RustackCognito>>,
+    pub(crate) scheduler: Option<Arc<crate::services::scheduler::RustackScheduler>>,
+    pub(crate) bedrock: Option<Arc<crate::services::bedrock::RustackBedrock>>,
+    pub(crate) firehose: Option<Arc<crate::services::firehose::RustackFirehose>>,
+    pub(crate) pipes: Option<Arc<crate::services::pipes::RustackPipes>>,
+    pub(crate) appconfig: Option<Arc<crate::services::appconfig::RustackAppConfig>>,
+    pub(crate) xray: Option<Arc<crate::services::xray::RustackXRay>>,
+    pub(crate) route53: Option<Arc<crate::services::route53::RustackRoute53>>,
+    pub(crate) cognito_identity:
+        Option<Arc<crate::services::cognito_identity::RustackCognitoIdentity>>,
+    pub(crate) bedrock_agent: Option<Arc<crate::services::bedrock_agent::RustackBedrockAgent>>,
     pub(crate) hot_snapshots: tokio::sync::Mutex<BTreeMap<String, HotSnapshotEntry>>,
 }
 

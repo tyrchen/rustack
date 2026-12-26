@@ -30,8 +30,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    firehose::RustackFirehose,
     service::{GatewayBody, ServiceRouter, gateway_body_from_string},
+    services::firehose::RustackFirehose,
 };
 
 const MAX_PIPES_BODY_BYTES: usize = 512 * 1024;

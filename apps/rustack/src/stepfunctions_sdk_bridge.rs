@@ -32,7 +32,7 @@ pub(crate) struct LocalAwsSdkTaskExecutor {
 
 #[cfg(all(feature = "stepfunctions", feature = "lambda"))]
 #[async_trait]
-impl rustack_cli::stepfunctions_bridge::AwsSdkTaskExecutor for LocalAwsSdkTaskExecutor {
+impl crate::stepfunctions_bridge::AwsSdkTaskExecutor for LocalAwsSdkTaskExecutor {
     #[allow(clippy::too_many_lines)]
     async fn execute(
         &self,
@@ -471,7 +471,7 @@ mod tests {
     ))]
     #[tokio::test]
     async fn test_should_execute_stepfunctions_dynamodb_and_sqs_sdk_tasks() {
-        use rustack_cli::stepfunctions_bridge::AwsSdkTaskExecutor;
+        use crate::stepfunctions_bridge::AwsSdkTaskExecutor;
 
         let ddb = Arc::new(rustack_dynamodb_core::provider::RustackDynamoDB::new(
             rustack_dynamodb_core::config::DynamoDBConfig::default(),

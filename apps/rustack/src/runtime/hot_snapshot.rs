@@ -29,9 +29,9 @@ pub(crate) struct HotSnapshotEntry {
     #[cfg(feature = "secretsmanager")]
     pub(crate) secretsmanager:
         Option<Vec<(String, rustack_secretsmanager_core::storage::SecretRecord)>>,
-    pub(crate) route53: Option<crate::route53::Route53Snapshot>,
-    pub(crate) bedrock_agent: Option<crate::bedrock_agent::BedrockAgentSnapshot>,
-    pub(crate) cognito_identity: Option<crate::cognito_identity::CognitoIdentitySnapshot>,
+    pub(crate) route53: Option<crate::services::route53::Route53Snapshot>,
+    pub(crate) bedrock_agent: Option<crate::services::bedrock_agent::BedrockAgentSnapshot>,
+    pub(crate) cognito_identity: Option<crate::services::cognito_identity::CognitoIdentitySnapshot>,
 }
 
 /// Summary view of one named hot snapshot.

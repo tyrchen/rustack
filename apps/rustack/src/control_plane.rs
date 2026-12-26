@@ -348,7 +348,7 @@ impl ControlPlane {
         }
         match method {
             Method::POST => {
-                let spec: crate::bedrock::BedrockRuleSpec = match read_json(req).await {
+                let spec: crate::services::bedrock::BedrockRuleSpec = match read_json(req).await {
                     Ok(v) => v,
                     Err(resp) => return *resp,
                 };
@@ -572,9 +572,9 @@ impl ControlPlane {
                 struct UpsertKbBody {
                     knowledge_base_id: String,
                     #[serde(default)]
-                    documents: Vec<crate::bedrock_agent::KbDocument>,
+                    documents: Vec<crate::services::bedrock_agent::KbDocument>,
                     #[serde(default)]
-                    chaos: Option<crate::bedrock_agent::KbChaosConfig>,
+                    chaos: Option<crate::services::bedrock_agent::KbChaosConfig>,
                 }
                 let body: UpsertKbBody = match read_json(req).await {
                     Ok(v) => v,
