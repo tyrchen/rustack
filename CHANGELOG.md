@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.19.0](https://github.com/tyrchen/rustack/compare/v0.18.0...v0.19.0) - 2026-12-25
+
+### Features
+
+- **Rustack V8 Architecture Evolution — Chaos 5.0, X-Ray/Route 53/Cognito Identity/Bedrock Agent, SFN Redrive/TestState, S3 Conditional Deletes & Bench Regression Gate (#128)**:
+  - **Chaos Engineering 5.0 & `rustack chaos explore` 2.0**: Added `FaultAction::BarrierRace` (deterministic microsecond concurrency race barrier synchronizing `parties` concurrent requests to expose TOCTOU/lost-update/oversell bugs with `timeoutMs` deadlock protection), `FaultAction::CredentialExpiry` (authentic `ExpiredTokenException`/`ExpiredToken` errors), live Cognito JWKS `kid` hot-rotation (`POST /_rustack/admin/cognito/rotate-keys` with grace/revoke modes), Secrets Manager dual-stage rotation (`POST /_rustack/admin/secrets/rotate`), golden presets (`barrier-race`, `credential-expiry-storm`), and `rustack chaos explore` 2.0 with semantic cutpoints + Delta-Debugging (`ddmin`) shrinking (`--combo-size`, `--shrink`).
+  - **4 New Canonical Services (29 -> 33 Full Lifecycle Closed)**:
+    - **AWS X-Ray (`ServiceId::XRay`, `xray`)**: REST-JSON `PutTraceSegments`, `PutTelemetryRecords`, `GetTraceSummaries`, `BatchGetTraces`, `SamplingRules` CRUD, and live `GetServiceGraph` fused with gateway `TraceStore` spans (`GET /_rustack/xray/service-graph`).
+    - **Amazon Route 53 (`ServiceId::Route53`, `route53`)**: REST-XML Hosted Zones, `ChangeResourceRecordSets` (Failover/Weighted/Region), Health Checks, and `TestDNSAnswer` natively coupled to `FaultRegistry::is_region_blackout` for automatic multi-region failover.
+    - **Amazon Cognito Identity Pools (`ServiceId::CognitoIdentity`, `cognito-identity`)**: AWS JSON 1.1 Identity Pools (`CreateIdentityPool`, `SetIdentityPoolRoles`, `GetId`, `GetOpenIdToken`, `GetCredentialsForIdentity`) exchanging verified `cognito-idp` RS256 JWTs for scoped temporary STS credentials.
+    - **Amazon Bedrock Agent Runtime (`ServiceId::BedrockAgentRuntime`, `bedrock-agent-runtime`)**: REST-JSON local Knowledge Base `Retrieve` (lexical BM25 + metadata filters), `RetrieveAndGenerate` with grounded citations, `InvokeAgent` EventStream CRC32 frames, corpus admin API (`/_rustack/admin/bedrock/kb`), and RAG Chaos (`emptyRetrieval`, `staleOnly`, `injectPromptInjection`).
+  - **Deep Core Correctness & Performance Regression Gate**:
+    - **Step Functions**: Implemented `RedriveExecution` (re-driving `FAILED`/`TIMED_OUT`/`ABORTED` executions under the same ARN with `redriveCount`/`redriveDate`, rejecting `SUCCEEDED`/`RUNNING` with `ExecutionNotRedrivable`) and `TestState` (single-state ASL execution with `MockInput`, `Catch` -> `CAUGHT_ERROR`, and `InspectionData`).
+    - **S3 Conditional Deletes**: Enforced `If-Match`, `x-amz-if-match-last-modified-time`, and `x-amz-if-match-size` on `DeleteObject` (`412 PreconditionFailed`) and per-object conditional `ETag`/`Size`/`LastModifiedTime` validation on bulk `DeleteObjects`.
+    - **Benchmark Regression Gate**: Added `rustack bench --save-baseline`, `--compare-baseline`, and `--max-regression-pct` (verifying `benchmarkDistorted == false`).
+  - **Chaos Studio 5.0, Updated Docs/Pages & 1,609 E2E Tests**: Added live SVG X-Ray Service Dependency Graph and Chaos 5.0 controls in `/_rustack/ui`, synced bilingual READMEs and GitHub Pages (`docs/`), and verified 33/33 full lifecycle closure across 1,609 black-box runtime E2E tests.
+
 ## [0.18.0](https://github.com/tyrchen/rustack/compare/v0.17.0...v0.18.0) - 2026-12-25
 
 ### Features
