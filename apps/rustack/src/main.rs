@@ -60,6 +60,7 @@ mod pipes;
 mod runtime;
 #[cfg(feature = "s3")]
 mod s3_event_bridge;
+mod s3_extensions;
 mod scheduler;
 mod service;
 mod snapshot;
@@ -1309,6 +1310,8 @@ fn build_services_with_runtime(
     let mut workers = RuntimeWorkers::default();
 
     // ----- DynamoDB + DynamoDB Streams (register before S3: S3 is the catch-all) -----
+    #[cfg(all(feature = "dynamodb", feature = "s3"))]
+    let ddb_s3_bridge = Arc::new(s3_extensions::LocalDdbS3ExportBridge::new());
     #[cfg(feature = "dynamodb")]
     if is_enabled("dynamodb") {
         let dynamodb_config = DynamoDBConfig::from_env();
@@ -1317,6 +1320,9 @@ fn build_services_with_runtime(
             "initializing DynamoDB service",
         );
         let mut dynamodb_provider = RustackDynamoDB::new(dynamodb_config.clone());
+        #[cfg(feature = "s3")]
+        dynamodb_provider.set_s3_export_bridge(Arc::clone(&ddb_s3_bridge)
+            as Arc<dyn rustack_dynamodb_core::provider::DdbS3ExportBridge>);
         dynamodb_provider.set_faults(Arc::clone(faults));
         dynamodb_provider.set_physics(Arc::clone(physics));
 
@@ -2011,9 +2017,14 @@ fn build_services_with_runtime(
     };
     #[cfg(feature = "s3")]
     if let Some(s3_provider) = s3_provider_arc.as_ref() {
+        #[cfg(feature = "dynamodb")]
+        let _ = ddb_s3_bridge.s3.set(Arc::clone(s3_provider));
         if let Some(ref fh) = firehose_provider {
             fh.attach_s3(Arc::clone(s3_provider));
         }
+        services.push(Box::new(s3_extensions::S3ExtensionRouter::new(Arc::clone(
+            s3_provider,
+        ))));
         providers.register_s3(Arc::clone(s3_provider));
         workers.register_resettable(
             rustack_core::ServiceId::S3,
@@ -2113,6 +2124,9 @@ fn build_services_with_runtime(
         );
         workers.lambda = Some(Arc::clone(&lambda_provider));
         let lambda_handler = RustackLambdaHandler::new(Arc::clone(&lambda_provider));
+        services.push(Box::new(s3_extensions::LambdaResponseStreamRouter::new(
+            Arc::clone(&lambda_provider),
+        )));
         let lambda_http_config = build_lambda_http_config(&lambda_config);
         let lambda_service = LambdaHttpService::new(Arc::new(lambda_handler), lambda_http_config);
         services.push(Box::new(service::LambdaServiceRouter::new(

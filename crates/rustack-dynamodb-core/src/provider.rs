@@ -549,6 +549,65 @@ pub(crate) struct TableBackupRecord {
     items: Vec<HashMap<String, AttributeValue>>,
 }
 
+/// Pluggable S3 storage bridge for `ExportTableToPointInTime` & `ImportTable`
+/// (avoids crate coupling between `rustack-dynamodb-core` and `rustack-s3-core`).
+pub trait DdbS3ExportBridge: Send + Sync {
+    /// Upload a raw payload object to a local S3 bucket.
+    fn put_export_object(&self, bucket: &str, key: &str, data: Vec<u8>) -> Result<(), String>;
+    /// List and fetch all objects matching `(bucket, prefix)`.
+    fn list_and_get_objects(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, String>;
+}
+
+/// Persisted metadata for an `ExportTableToPointInTime` task.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ExportTaskRecord {
+    /// Export task ARN.
+    pub export_arn: String,
+    /// Task status (`COMPLETED`).
+    pub export_status: String,
+    /// Source table ARN.
+    pub table_arn: String,
+    /// Destination S3 bucket name.
+    pub s3_bucket: String,
+    /// Destination S3 prefix.
+    pub s3_prefix: String,
+    /// Export format (`DYNAMODB_JSON`).
+    pub export_format: String,
+    /// Exported item count.
+    pub item_count: u64,
+    /// Exported manifest key.
+    pub export_manifest: String,
+    /// Start epoch seconds.
+    pub start_time: i64,
+    /// Completion epoch seconds.
+    pub end_time: i64,
+}
+
+/// Persisted metadata for an `ImportTable` task.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ImportTaskRecord {
+    /// Import task ARN.
+    pub import_arn: String,
+    /// Task status (`COMPLETED`).
+    pub import_status: String,
+    /// Created table ARN.
+    pub table_arn: String,
+    /// Imported item count.
+    pub imported_item_count: u64,
+    /// Processed item count.
+    pub processed_item_count: u64,
+    /// Start epoch seconds.
+    pub start_time: i64,
+    /// Completion epoch seconds.
+    pub end_time: i64,
+}
+
 /// Main DynamoDB provider implementing all operations.
 pub struct RustackDynamoDB {
     /// Service state owning all tables.
@@ -566,6 +625,12 @@ pub struct RustackDynamoDB {
     pub(crate) tokens: DashMap<String, CompletedTransaction>,
     /// On-demand table backups keyed by `backup_arn`.
     pub(crate) backups: DashMap<String, TableBackupRecord>,
+    /// Table S3 export tasks keyed by `export_arn`.
+    pub(crate) exports: DashMap<String, ExportTaskRecord>,
+    /// Table S3 import tasks keyed by `import_arn`.
+    pub(crate) imports: DashMap<String, ImportTaskRecord>,
+    /// Optional S3 bridge for `ExportTableToPointInTime` & `ImportTable`.
+    s3_bridge: Option<Arc<dyn DdbS3ExportBridge>>,
     /// Configuration.
     pub config: Arc<DynamoDBConfig>,
     /// Stream emitter for change data capture.
@@ -599,12 +664,20 @@ impl RustackDynamoDB {
             requests: RequestTracker::default(),
             tokens: DashMap::new(),
             backups: DashMap::new(),
+            exports: DashMap::new(),
+            imports: DashMap::new(),
+            s3_bridge: None,
             config: Arc::new(config),
             emitter: Arc::new(NoopStreamEmitter),
             lifecycle: Arc::new(NoopStreamLifecycle),
             faults: Arc::new(FaultRegistry::default()),
             physics: Arc::new(PhysicsEngine::default()),
         }
+    }
+
+    /// Attach a local S3 bridge for `ExportTableToPointInTime` & `ImportTable`.
+    pub fn set_s3_export_bridge(&mut self, bridge: Arc<dyn DdbS3ExportBridge>) {
+        self.s3_bridge = Some(bridge);
     }
 
     /// Set the fault injection registry used for `PartialBatch` simulation.
@@ -669,6 +742,8 @@ impl RustackDynamoDB {
         let _operation = self.operation_gate.write();
         self.tokens.clear();
         self.backups.clear();
+        self.exports.clear();
+        self.imports.clear();
         self.state.reset();
     }
 
@@ -3619,6 +3694,222 @@ impl RustackDynamoDB {
         Ok(RestoreTableToPointInTimeOutput {
             table_description: table_desc,
         })
+    }
+
+    /// Handle `ExportTableToPointInTime` — export table items in DynamoDB JSON
+    /// Lines format to a local S3 bucket via the configured [`DdbS3ExportBridge`].
+    pub fn handle_export_table_to_point_in_time(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, DynamoDBError> {
+        let _operation = self.operation_gate.read();
+        let table_arn = input
+            .get("TableArn")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| DynamoDBError::validation("TableArn is required"))?;
+        let table_name = table_arn
+            .rsplit_once(":table/")
+            .map_or(table_arn, |(_, tail)| tail);
+        let s3_bucket = input
+            .get("S3Bucket")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| DynamoDBError::validation("S3Bucket is required"))?;
+        let s3_prefix = input
+            .get("S3Prefix")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("AWSDynamoDB");
+        let export_format = input
+            .get("ExportFormat")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("DYNAMODB_JSON");
+        let table = self.state.get_table(table_name).ok_or_else(|| {
+            DynamoDBError::resource_not_found(format!("Table {table_name} not found"))
+        })?;
+        let (items, _) = table.storage.scan(None, None, None, None);
+        let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+
+        let mut ndjson = Vec::new();
+        for item in &items {
+            let line = serde_json::to_vec(&serde_json::json!({ "Item": item }))
+                .map_err(|e| DynamoDBError::internal_error(e.to_string()))?;
+            ndjson.extend_from_slice(&line);
+            ndjson.push(b'\n');
+        }
+
+        let export_id = uuid::Uuid::new_v4().simple().to_string();
+        let export_arn = format!("{table_arn}/export/{export_id}");
+        let base_prefix = s3_prefix.trim_end_matches('/');
+        let data_key = format!("{base_prefix}/{export_id}/data/000001.json");
+        let manifest_key = format!("{base_prefix}/{export_id}/manifest-summary.json");
+        let now_secs = rustack_core::clock::global().now_secs();
+
+        let manifest = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": "2020-06-30",
+            "exportArn": export_arn,
+            "tableArn": table_arn,
+            "exportFormat": export_format,
+            "itemCount": item_count,
+            "dataKey": data_key,
+        }))
+        .map_err(|e| DynamoDBError::internal_error(e.to_string()))?;
+
+        if let Some(ref bridge) = self.s3_bridge {
+            bridge
+                .put_export_object(s3_bucket, &data_key, ndjson)
+                .map_err(DynamoDBError::internal_error)?;
+            bridge
+                .put_export_object(s3_bucket, &manifest_key, manifest)
+                .map_err(DynamoDBError::internal_error)?;
+        }
+
+        let record = ExportTaskRecord {
+            export_arn: export_arn.clone(),
+            export_status: "COMPLETED".to_owned(),
+            table_arn: table_arn.to_owned(),
+            s3_bucket: s3_bucket.to_owned(),
+            s3_prefix: s3_prefix.to_owned(),
+            export_format: export_format.to_owned(),
+            item_count,
+            export_manifest: manifest_key,
+            start_time: now_secs,
+            end_time: now_secs,
+        };
+        self.exports.insert(export_arn, record.clone());
+        Ok(serde_json::json!({ "ExportDescription": record }))
+    }
+
+    /// Handle `DescribeExport`.
+    pub fn handle_describe_export(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, DynamoDBError> {
+        let arn = input
+            .get("ExportArn")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| DynamoDBError::validation("ExportArn is required"))?;
+        let rec = self
+            .exports
+            .get(arn)
+            .ok_or_else(|| DynamoDBError::resource_not_found(format!("Export {arn} not found")))?;
+        Ok(serde_json::json!({ "ExportDescription": rec.value() }))
+    }
+
+    /// Handle `ListExports`.
+    pub fn handle_list_exports(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, DynamoDBError> {
+        let filter_arn = input.get("TableArn").and_then(serde_json::Value::as_str);
+        let summaries: Vec<serde_json::Value> = self
+            .exports
+            .iter()
+            .filter(|e| filter_arn.is_none_or(|t| e.value().table_arn == t))
+            .map(|e| {
+                serde_json::json!({
+                    "ExportArn": e.value().export_arn,
+                    "ExportStatus": e.value().export_status,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({ "ExportSummaries": summaries }))
+    }
+
+    /// Handle `ImportTable` — create a new table and import DynamoDB JSON Lines
+    /// objects from a local S3 bucket via [`DdbS3ExportBridge`].
+    pub fn handle_import_table(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, DynamoDBError> {
+        let s3_src = input
+            .get("S3BucketSource")
+            .ok_or_else(|| DynamoDBError::validation("S3BucketSource is required"))?;
+        let bucket = s3_src
+            .get("S3Bucket")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| DynamoDBError::validation("S3BucketSource.S3Bucket is required"))?;
+        let prefix = s3_src
+            .get("S3KeyPrefix")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let creation = input
+            .get("TableCreationParameters")
+            .ok_or_else(|| DynamoDBError::validation("TableCreationParameters is required"))?;
+        let create_input: CreateTableInput =
+            serde_json::from_value(creation.clone()).map_err(|e| {
+                DynamoDBError::validation(format!("Invalid TableCreationParameters: {e}"))
+            })?;
+        let target_table_name = create_input.table_name.clone();
+        let created = self.handle_create_table(create_input)?;
+        let table_arn = created
+            .table_description
+            .as_ref()
+            .and_then(|d| d.table_arn.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "arn:aws:dynamodb:{}:000000000000:table/{target_table_name}",
+                    self.config.default_region
+                )
+            });
+
+        let mut imported = 0u64;
+        if let Some(ref bridge) = self.s3_bridge {
+            let objects = bridge
+                .list_and_get_objects(bucket, prefix)
+                .map_err(DynamoDBError::internal_error)?;
+            for (key, raw) in objects {
+                if key.ends_with("manifest-summary.json") {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&raw);
+                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    let item_val = val.get("Item").unwrap_or(&val);
+                    if let Ok(item) =
+                        serde_json::from_value::<HashMap<String, AttributeValue>>(item_val.clone())
+                    {
+                        let _ = self.handle_put_item(PutItemInput {
+                            table_name: target_table_name.clone(),
+                            item,
+                            ..Default::default()
+                        })?;
+                        imported += 1;
+                    }
+                }
+            }
+        }
+
+        let import_id = uuid::Uuid::new_v4().simple().to_string();
+        let import_arn = format!("{table_arn}/import/{import_id}");
+        let now_secs = rustack_core::clock::global().now_secs();
+        let record = ImportTaskRecord {
+            import_arn: import_arn.clone(),
+            import_status: "COMPLETED".to_owned(),
+            table_arn,
+            imported_item_count: imported,
+            processed_item_count: imported,
+            start_time: now_secs,
+            end_time: now_secs,
+        };
+        self.imports.insert(import_arn, record.clone());
+        Ok(serde_json::json!({ "ImportTableDescription": record }))
+    }
+
+    /// Handle `DescribeImport`.
+    pub fn handle_describe_import(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, DynamoDBError> {
+        let arn = input
+            .get("ImportArn")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| DynamoDBError::validation("ImportArn is required"))?;
+        let rec = self
+            .imports
+            .get(arn)
+            .ok_or_else(|| DynamoDBError::resource_not_found(format!("Import {arn} not found")))?;
+        Ok(serde_json::json!({ "ImportTableDescription": rec.value() }))
     }
 }
 

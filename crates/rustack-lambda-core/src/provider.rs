@@ -82,7 +82,7 @@ use crate::{
     invocation::{InvocationHandle, InvocationSubmission},
     resolver::{
         alias_arn, function_arn, function_version_arn, layer_arn, layer_version_arn,
-        parse_layer_version_arn, resolve_function_ref, resolve_version,
+        parse_layer_version_arn, resolve_function_ref, resolve_version, resolve_version_weighted,
     },
     storage::{
         AliasRecord, EventInvokeConfigRecord, EventSourceMappingRecord, EventSourceMappingStore,
@@ -1499,18 +1499,36 @@ impl RustackLambda {
             },
         )?;
         let (record, qualifier) = self.resolve_invocation(function_ref, qualifier)?;
-        resolve_version(&record, qualifier.as_deref())?;
+        let draw = {
+            static ALIAS_ROUTE_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = ALIAS_ROUTE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Low-discrepancy golden-ratio sequence evenly fills [0, 1) across small batches.
+            let frac = seq.wrapping_mul(618_033_989) % 1_000_000_000;
+            #[allow(clippy::cast_precision_loss)]
+            {
+                (frac as f64) / 1_000_000_000.0
+            }
+        };
+        let resolved_version = resolve_version_weighted(&record, qualifier.as_deref(), draw)?;
+        let executed_version = resolved_version.version.clone();
         if invocation_type == InvokeKind::DryRun {
             return Ok(InvokeOutcome::DryRun);
         }
         // Hot-reload dev bridge: if the function declares `RUSTACK_DEV_ENDPOINT`
         // or the process sets `RUSTACK_LAMBDA_HOT_RELOAD_URL`, forward the invoke
         // JSON directly over HTTP/1.1 to the developer's local process (0ms rebuild).
-        if let Some(hot_url) = record
-            .latest
+        if let Some(hot_url) = resolved_version
             .environment
             .get("RUSTACK_DEV_ENDPOINT")
             .cloned()
+            .or_else(|| {
+                record
+                    .latest
+                    .environment
+                    .get("RUSTACK_DEV_ENDPOINT")
+                    .cloned()
+            })
             .or_else(|| {
                 std::env::var("RUSTACK_LAMBDA_HOT_RELOAD_URL")
                     .ok()
@@ -1518,14 +1536,25 @@ impl RustackLambda {
             })
         {
             return self
-                .invoke_hot_reload(&record, &hot_url, payload, invocation_type)
+                .invoke_hot_reload(
+                    &record,
+                    &executed_version,
+                    &hot_url,
+                    payload,
+                    invocation_type,
+                )
                 .await;
         }
         let wants_logs = capture_logs || self.log_sink.is_some();
+        let effective_qualifier = if executed_version == "$LATEST" {
+            qualifier.as_deref()
+        } else {
+            Some(executed_version.as_str())
+        };
         let handle = self
             .admit_invocation(
                 &record,
-                qualifier.as_deref(),
+                effective_qualifier,
                 payload,
                 invocation_type == InvokeKind::Event,
                 None,
@@ -1684,6 +1713,7 @@ impl RustackLambda {
     async fn invoke_hot_reload(
         &self,
         record: &FunctionRecord,
+        executed_version: &str,
         base_url: &str,
         payload: &[u8],
         invocation_type: InvokeKind,
@@ -1711,6 +1741,8 @@ impl RustackLambda {
             Some(custom) => custom.to_owned(),
         };
         let fn_name = record.name.clone();
+        let exec_ver_hdr = executed_version.to_owned();
+        let exec_ver_out = executed_version.to_owned();
         let payload_bytes = Bytes::copy_from_slice(payload);
         let timeout_secs = u64::from(record.latest.timeout.max(1));
 
@@ -1746,6 +1778,7 @@ impl RustackLambda {
                 .header("host", host_hdr)
                 .header("content-type", "application/json")
                 .header("x-rustack-function-name", &fn_name)
+                .header("x-rustack-executed-version", &exec_ver_hdr)
                 .header("x-rustack-request-id", &request_id)
                 .body(http_body_util::Full::new(payload_bytes))
                 .map_err(|e| LambdaServiceError::Internal {
@@ -1779,7 +1812,7 @@ impl RustackLambda {
                     payload: body,
                     function_error,
                     log_tail: None,
-                    executed_version: "$LATEST".to_owned(),
+                    executed_version: exec_ver_out,
                 },
             )
         };

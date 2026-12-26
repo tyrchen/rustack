@@ -479,7 +479,7 @@ impl RustackS3 {
         let real_version_id = if version_id == "null" {
             None
         } else {
-            Some(version_id)
+            Some(version_id.clone())
         };
 
         self.emit_object_event(
@@ -499,6 +499,18 @@ impl RustackS3 {
                 .map(|enc| ServerSideEncryption::from(enc.sse_algorithm.as_str()))
         });
         let cksum = checksum_to_fields(&checksum);
+        if let Some(rep_status) = self
+            .maybe_replicate_object(&bucket, &key, &version_id, &input.metadata)
+            .await
+        {
+            let mut store = bucket.objects.write();
+            if let Some(stored) = store.get_mut(&key) {
+                stored.metadata.user_metadata.insert(
+                    "rustack-replication-status".to_owned(),
+                    rep_status.as_str().to_owned(),
+                );
+            }
+        }
         Ok(PutObjectOutput {
             e_tag: Some(write_result.etag),
             version_id: real_version_id,
@@ -511,6 +523,79 @@ impl RustackS3 {
             checksum_sha256: cksum.sha256,
             checksum_type: cksum.checksum_type,
             ..PutObjectOutput::default()
+        })
+    }
+
+    async fn maybe_replicate_object(
+        &self,
+        source_bucket: &crate::state::bucket::S3Bucket,
+        key: &str,
+        version_id: &str,
+        user_meta: &std::collections::HashMap<String, String>,
+    ) -> Option<rustack_s3_model::types::ReplicationStatus> {
+        if user_meta.contains_key("rustack-replicated") {
+            return Some(rustack_s3_model::types::ReplicationStatus::Replica);
+        }
+        let rules: Vec<(String, String)> = {
+            let guard = source_bucket.replication.read();
+            let cfg = guard.as_ref()?;
+            cfg.get("rules")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|r| {
+                            let status = r.get("status").and_then(serde_json::Value::as_str)?;
+                            if !status.eq_ignore_ascii_case("Enabled") {
+                                return None;
+                            }
+                            let prefix = r
+                                .get("prefix")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            if !key.starts_with(prefix) {
+                                return None;
+                            }
+                            let dest_bucket = r
+                                .get("destinationBucket")
+                                .and_then(serde_json::Value::as_str)?;
+                            Some((prefix.to_owned(), dest_bucket.to_owned()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if rules.is_empty() {
+            return None;
+        }
+        let Ok(body_bytes) = self
+            .storage
+            .read_object(&source_bucket.name, key, version_id, None)
+            .await
+        else {
+            return Some(rustack_s3_model::types::ReplicationStatus::Failed);
+        };
+        let mut all_ok = true;
+        for (_, dest_bucket) in rules {
+            if dest_bucket == source_bucket.name {
+                continue;
+            }
+            let mut replica_meta = user_meta.clone();
+            replica_meta.insert("rustack-replicated".to_owned(), "true".to_owned());
+            let put_in = PutObjectInput {
+                bucket: dest_bucket,
+                key: key.to_owned(),
+                body: Some(rustack_s3_model::StreamingBlob::new(body_bytes.clone())),
+                metadata: replica_meta,
+                ..Default::default()
+            };
+            if Box::pin(self.put_object_body(put_in, None)).await.is_err() {
+                all_ok = false;
+            }
+        }
+        Some(if all_ok {
+            rustack_s3_model::types::ReplicationStatus::Completed
+        } else {
+            rustack_s3_model::types::ReplicationStatus::Failed
         })
     }
 
@@ -686,6 +771,9 @@ impl RustackS3 {
         } else {
             None
         };
+        let replication_status = metadata
+            .get("rustack-replication-status")
+            .map(|s| rustack_s3_model::types::ReplicationStatus::from(s.as_str()));
         let output = GetObjectOutput {
             accept_ranges: Some("bytes".to_owned()),
             body,
@@ -718,6 +806,7 @@ impl RustackS3 {
                 .map(ObjectLockMode::from),
             object_lock_retain_until_date: obj_meta.object_lock_retain_until,
             parts_count: obj_parts_count.map(|n| n as i32),
+            replication_status,
             restore: format_restore_header(obj_meta.restore_expiry),
             sse_customer_algorithm: obj_meta.sse_customer_algorithm,
             sse_customer_key_md5: obj_meta.sse_customer_key_md5,
