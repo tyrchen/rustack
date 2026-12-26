@@ -423,6 +423,8 @@ fn executions(
                 machine: resource.clone(),
                 started: row.started_at,
                 trace: row.trace_header,
+                redrive_count: 0,
+                redrive_date: None,
             },
             revision: row.revision_id,
             input,

@@ -198,10 +198,16 @@ impl ControlPlane {
             || path.starts_with("/_rustack/snapshots/hot/")
             || path == "/_rustack/admin/stats"
             || path == "/_rustack/admin/reset"
+            || path == "/_rustack/admin/cognito/rotate-keys"
+            || path == "/_rustack/admin/secrets/rotate"
+            || path == "/_rustack/admin/route53/health"
+            || path == "/_rustack/admin/bedrock/kb"
+            || path == "/_rustack/xray/service-graph"
             || path == "/_rustack/lifecycle"
     }
 
     /// Dispatch a `/_rustack/*` control-plane request.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn handle(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
         let path = req.uri().path().to_owned();
         let method = req.method().clone();
@@ -253,6 +259,30 @@ impl ControlPlane {
                 return *resp;
             }
             return self.handle_admin_reset(&method);
+        }
+        if path == "/_rustack/admin/cognito/rotate-keys" {
+            return self.handle_cognito_rotate_keys(req).await;
+        }
+        if path == "/_rustack/admin/secrets/rotate" {
+            return self.handle_secrets_rotate(req).await;
+        }
+        if path == "/_rustack/admin/route53/health" {
+            return self.handle_route53_health(req).await;
+        }
+        if path == "/_rustack/admin/bedrock/kb" {
+            return self.handle_bedrock_kb(req).await;
+        }
+        if path == "/_rustack/xray/service-graph" {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            if !matches!(method, Method::GET | Method::HEAD) {
+                return method_not_allowed("GET, HEAD", "xray service-graph requires GET or HEAD");
+            }
+            return match &self.workers.xray {
+                Some(xray) => json_response(StatusCode::OK, &xray.build_service_graph()),
+                None => json_response(StatusCode::OK, &serde_json::json!({ "Services": [] })),
+            };
         }
         if path == "/_rustack/chaos/scorecard" || path == "/_rustack/chaos/scorecard/reset" {
             return self.handle_chaos_scorecard(&req, &path);
@@ -359,6 +389,202 @@ impl ControlPlane {
         }
         self.faults.reset_scorecard();
         json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" }))
+    }
+
+    async fn handle_cognito_rotate_keys(
+        &self,
+        req: http::Request<Incoming>,
+    ) -> Response<GatewayBody> {
+        if let Err(resp) = self.security.authorize(&req) {
+            return *resp;
+        }
+        if *req.method() != Method::POST {
+            return method_not_allowed("POST", "cognito key rotation requires POST");
+        }
+        let payload: serde_json::Value = match read_json(req).await {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        let Some(pool_id) = payload
+            .get("userPoolId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": "userPoolId is required" }),
+            );
+        };
+        let revoke_previous = payload
+            .get("revokePrevious")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let Some(ref cog) = self.workers.cognito else {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({ "error": "cognito-idp service is not enabled" }),
+            );
+        };
+        match cog.rotate_keys(pool_id, revoke_previous) {
+            Ok(result) => json_response(StatusCode::OK, &result),
+            Err(err) => json_response(StatusCode::NOT_FOUND, &serde_json::json!({ "error": err })),
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "secretsmanager"),
+        allow(
+            unused_variables,
+            clippy::unused_async,
+            clippy::unused_async_trait_impl
+        )
+    )]
+    async fn handle_secrets_rotate(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        if let Err(resp) = self.security.authorize(&req) {
+            return *resp;
+        }
+        if *req.method() != Method::POST {
+            return method_not_allowed("POST", "secrets rotation requires POST");
+        }
+        #[cfg(feature = "secretsmanager")]
+        {
+            let payload: serde_json::Value = match read_json(req).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            let Some(secret_id) = payload
+                .get("secretId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": "secretId is required" }),
+                );
+            };
+            let new_value = payload
+                .get("newSecretString")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let promote_immediately = payload
+                .get("promoteImmediately")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let Some(ref sm) = self.workers.secretsmanager else {
+                return json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &serde_json::json!({ "error": "secretsmanager service is not enabled" }),
+                );
+            };
+            match sm.force_rotate_secret(secret_id, new_value, promote_immediately) {
+                Ok((arn, name, version_id, stage)) => json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "arn": arn,
+                        "name": name,
+                        "versionId": version_id,
+                        "stage": stage,
+                    }),
+                ),
+                Err(err) => json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": err.to_string() }),
+                ),
+            }
+        }
+        #[cfg(not(feature = "secretsmanager"))]
+        {
+            json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({ "error": "secretsmanager feature is not enabled" }),
+            )
+        }
+    }
+
+    async fn handle_route53_health(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        if let Err(resp) = self.security.authorize(&req) {
+            return *resp;
+        }
+        if *req.method() != Method::POST {
+            return method_not_allowed("POST", "route53 health override requires POST");
+        }
+        let payload: serde_json::Value = match read_json(req).await {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        let Some(hc_id) = payload
+            .get("healthCheckId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": "healthCheckId is required" }),
+            );
+        };
+        let healthy = payload
+            .get("healthy")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let Some(ref r53) = self.workers.route53 else {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({ "error": "route53 service is not enabled" }),
+            );
+        };
+        match r53.set_health_check_status(hc_id, healthy) {
+            Ok(out) => json_response(StatusCode::OK, &out),
+            Err(err) => json_response(StatusCode::NOT_FOUND, &serde_json::json!({ "error": err })),
+        }
+    }
+
+    async fn handle_bedrock_kb(&self, req: http::Request<Incoming>) -> Response<GatewayBody> {
+        let method = req.method().clone();
+        if matches!(method, Method::GET | Method::HEAD) {
+            if let Err(resp) = self.security.authorize_read(&req) {
+                return *resp;
+            }
+            return match &self.workers.bedrock_agent {
+                Some(ba) => json_response(StatusCode::OK, &ba.stats_summary()),
+                None => json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &serde_json::json!({ "error": "bedrock-agent-runtime is not enabled" }),
+                ),
+            };
+        }
+        if let Err(resp) = self.security.authorize(&req) {
+            return *resp;
+        }
+        let Some(ref ba) = self.workers.bedrock_agent else {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({ "error": "bedrock-agent-runtime is not enabled" }),
+            );
+        };
+        match method {
+            Method::DELETE => {
+                ba.reset();
+                json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" }))
+            }
+            Method::POST => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct UpsertKbBody {
+                    knowledge_base_id: String,
+                    #[serde(default)]
+                    documents: Vec<crate::bedrock_agent::KbDocument>,
+                    #[serde(default)]
+                    chaos: Option<crate::bedrock_agent::KbChaosConfig>,
+                }
+                let body: UpsertKbBody = match read_json(req).await {
+                    Ok(v) => v,
+                    Err(resp) => return *resp,
+                };
+                let out = ba.upsert_kb(&body.knowledge_base_id, body.documents, body.chaos);
+                json_response(StatusCode::OK, &out)
+            }
+            _ => method_not_allowed("GET, POST, DELETE", "bedrock kb supports GET, POST, DELETE"),
+        }
     }
 
     fn handle_metrics_prometheus(&self, method: &Method) -> Response<GatewayBody> {

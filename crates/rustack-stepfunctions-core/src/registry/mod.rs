@@ -73,6 +73,8 @@ pub enum RegistryCommand {
     Execution(ExecutionArn),
     /// Retain a Stop signal even after the reply observer is dropped.
     Stop(ExecutionArn, StopReason),
+    /// Redrive a failed, timed-out, or aborted execution under the same ARN.
+    Redrive(ExecutionArn),
     /// Capture retained executions for this ARN, including prior incarnations.
     Executions(StateMachineArn),
     /// Atomically add/replace tags after all validation.
@@ -567,7 +569,9 @@ impl RegistryCommand {
                 }
                 Ok(())
             }
-            Self::Execution(arn) | Self::Stop(arn, _) => arn.machine().check(scope),
+            Self::Execution(arn) | Self::Stop(arn, _) | Self::Redrive(arn) => {
+                arn.machine().check(scope)
+            }
             Self::Machines => Ok(()),
         }
     }

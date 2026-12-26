@@ -74,6 +74,8 @@ operations! {
     SendTaskSuccess=>SendTaskSuccessInput,SendTaskSuccessOutput;
     SendTaskFailure=>SendTaskFailureInput,SendTaskFailureOutput;
     SendTaskHeartbeat=>SendTaskHeartbeatInput,SendTaskHeartbeatOutput;
+    RedriveExecution=>RedriveExecutionInput,RedriveExecutionOutput;
+    TestState=>TestStateInput,TestStateOutput;
 }
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

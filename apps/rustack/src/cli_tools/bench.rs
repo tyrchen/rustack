@@ -2,6 +2,7 @@
 
 use std::{
     fmt::Write as _,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -9,41 +10,93 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::http_client::{KeepAliveClient, http_request, percentile};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BenchReport {
-    workload: String,
-    mode: &'static str,
+pub(super) struct BenchReport {
+    pub(super) workload: String,
+    pub(super) mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    target_rps: Option<u64>,
-    endpoint: String,
-    concurrency: usize,
-    duration_secs: f64,
-    total_requests: u64,
-    ok_requests: u64,
-    throttled_requests: u64,
-    error_requests: u64,
-    rps: f64,
-    p50_us: u64,
-    p95_us: u64,
-    p99_us: u64,
-    p999_us: u64,
-    benchmark_distorted: Option<bool>,
+    pub(super) target_rps: Option<u64>,
+    pub(super) endpoint: String,
+    pub(super) concurrency: usize,
+    pub(super) duration_secs: f64,
+    pub(super) total_requests: u64,
+    pub(super) ok_requests: u64,
+    pub(super) throttled_requests: u64,
+    pub(super) error_requests: u64,
+    pub(super) rps: f64,
+    pub(super) p50_us: u64,
+    pub(super) p95_us: u64,
+    pub(super) p99_us: u64,
+    pub(super) p999_us: u64,
+    pub(super) benchmark_distorted: Option<bool>,
 }
 
+/// Evaluate whether `current` regressed beyond `max_regression_pct` compared to `baseline`.
+pub(super) fn evaluate_bench_regression(
+    baseline: &BenchReport,
+    current: &BenchReport,
+    max_regression_pct: f64,
+) -> serde_json::Value {
+    let rps_delta_pct = if baseline.rps > 0.0 {
+        ((current.rps - baseline.rps) / baseline.rps) * 100.0
+    } else {
+        0.0
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let p99_delta_pct = if baseline.p99_us > 0 {
+        ((current.p99_us as f64 - baseline.p99_us as f64) / baseline.p99_us as f64) * 100.0
+    } else {
+        0.0
+    };
+    let mut violations = Vec::new();
+    if current.benchmark_distorted == Some(true) {
+        violations.push("benchmarkDistorted=true (host/emulator saturation detected)".to_owned());
+    }
+    if rps_delta_pct < -max_regression_pct {
+        violations.push(format!(
+            "RPS regressed by {:.2}% (baseline={:.1}, current={:.1}, limit=-{:.1}%)",
+            -rps_delta_pct, baseline.rps, current.rps, max_regression_pct
+        ));
+    }
+    let p99_limit = max_regression_pct * 2.0;
+    if p99_delta_pct > p99_limit && current.p99_us > baseline.p99_us.saturating_add(250) {
+        violations.push(format!(
+            "p99 latency regressed by +{p99_delta_pct:.2}% (baseline={}us, current={}us, \
+             limit=+{p99_limit:.1}%)",
+            baseline.p99_us, current.p99_us
+        ));
+    }
+    serde_json::json!({
+        "passed": violations.is_empty(),
+        "baselineRps": baseline.rps,
+        "currentRps": current.rps,
+        "rpsDeltaPct": rps_delta_pct,
+        "baselineP99Us": baseline.p99_us,
+        "currentP99Us": current.p99_us,
+        "p99DeltaPct": p99_delta_pct,
+        "maxRegressionPct": max_regression_pct,
+        "violations": violations,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_bench(
     workload: &str,
     endpoint: &str,
     concurrency: usize,
     duration_secs: u64,
     target_rps: Option<u64>,
+    save_baseline: Option<&Path>,
+    compare_baseline: Option<&Path>,
+    max_regression_pct: f64,
 ) -> Result<()> {
     let workers = concurrency.clamp(1, 256);
     let secs = duration_secs.clamp(1, 300);
@@ -105,9 +158,9 @@ pub(super) async fn run_bench(
     let report = BenchReport {
         workload: workload.to_owned(),
         mode: if target_rps.is_some() {
-            "open_loop_constant_arrival"
+            "open_loop_constant_arrival".to_owned()
         } else {
-            "closed_loop_max_throughput"
+            "closed_loop_max_throughput".to_owned()
         },
         target_rps,
         endpoint: endpoint.to_owned(),
@@ -124,6 +177,34 @@ pub(super) async fn run_bench(
         p999_us: percentile(&all_lats, 0.999),
         benchmark_distorted: distorted,
     };
+
+    if let Some(path) = save_baseline {
+        tokio::fs::write(path, serde_json::to_vec_pretty(&report)?)
+            .await
+            .with_context(|| format!("write benchmark baseline to {}", path.display()))?;
+    }
+
+    if let Some(path) = compare_baseline {
+        let raw = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("read benchmark baseline from {}", path.display()))?;
+        let baseline: BenchReport =
+            serde_json::from_slice(&raw).context("parse benchmark baseline JSON")?;
+        let comparison = evaluate_bench_regression(&baseline, &report, max_regression_pct);
+        let out = serde_json::json!({
+            "report": report,
+            "comparison": comparison,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        if !comparison["passed"].as_bool().unwrap_or(false) {
+            bail!(
+                "benchmark regression gate failed: {}",
+                comparison["violations"]
+            );
+        }
+        return Ok(());
+    }
+
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

@@ -468,6 +468,7 @@ impl State {
                 snapshot.record.handle.request_stop(reason.0.clone());
                 Ok(RegistryResult::Execution(snapshot))
             }
+            RegistryCommand::Redrive(arn) => self.redrive(arn),
             RegistryCommand::Executions(arn) => self.list_executions(arn),
             RegistryCommand::Tag(arn, tags) | RegistryCommand::Untag(arn, tags) => {
                 let current = self
@@ -647,6 +648,8 @@ impl State {
                 machine: machine.identity,
                 started: now,
                 trace: trace.map(str::to_owned),
+                redrive_count: 0,
+                redrive_date: None,
             },
             input: input.clone(),
             revision: machine.revision,
@@ -668,6 +671,99 @@ impl State {
             let _ = parent.send(snapshot.clone());
         }
         Ok(RegistryResult::Execution(snapshot))
+    }
+    fn redrive(&mut self, arn: &ExecutionArn) -> Result<RegistryResult, RegistryError> {
+        let existing = self.snapshot(arn.as_str())?;
+        let is_redrivable = matches!(
+            existing.view.outcome().map(Arc::as_ref),
+            Some(
+                crate::ExecutionOutcome::Failed(_)
+                    | crate::ExecutionOutcome::TimedOut
+                    | crate::ExecutionOutcome::Aborted(_)
+            )
+        );
+        if !is_redrivable {
+            return Err(RegistryError::NotRedrivable);
+        }
+        let permit = self
+            .executions
+            .capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RegistryError::Capacity)?;
+        let now = rustack_core::clock::global().now_utc();
+        let revision = existing.record.revision.clone();
+        let input = existing.record.input.clone();
+        let machine_id = existing.record.identity.machine.clone();
+        let context = EvaluationContext::from_value(&json!({
+            "Execution": {
+                "Id": arn.as_str(),
+                "Name": arn.name().as_str(),
+                "Input": input.value(),
+                "RoleArn": revision.role().as_str(),
+                "StartTime": existing.record.identity.started.to_rfc3339_opts(SecondsFormat::Millis, true),
+                "RedriveCount": existing.record.identity.redrive_count.saturating_add(1),
+                "RedriveTime": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+            },
+            "StateMachine": {
+                "Id": machine_id.arn.as_str(),
+                "Name": machine_id.arn.name().as_str(),
+            }
+        }))?;
+        let structured = revision.machine().requires_structured_execution()
+            || revision.machine().uses_children()
+            || revision.machine().uses_callbacks();
+        let construct = if structured {
+            ExecutionDriver::for_structured_owner
+        } else {
+            ExecutionDriver::new
+        };
+        let driver = construct(
+            revision.machine().clone(),
+            input.clone(),
+            context,
+            ClockSample::new(Instant::now().into_std(), now),
+            self.executions.limits,
+        )?;
+        let absolute_deadline = driver.deadline();
+        let registered = self.runtime.start_registered(
+            driver,
+            structured,
+            super::child::port(&self.children.registry),
+            revision.role(),
+        )?;
+        let handle = registered.handle;
+        let view = handle.snapshot();
+        let record = Arc::new(ExecutionRecord {
+            lineage: Lineage::default(),
+            deadline: Some(absolute_deadline),
+            identity: ExecutionIdentity {
+                arn: arn.clone(),
+                machine: machine_id,
+                started: existing.record.identity.started,
+                trace: existing.record.identity.trace.clone(),
+                redrive_count: existing.record.identity.redrive_count.saturating_add(1),
+                redrive_date: Some(now),
+            },
+            input,
+            revision,
+            handle,
+            _permit: permit,
+        });
+        self.executions
+            .claims
+            .insert(arn.as_str().into(), Retention::Running);
+        self.executions.records.insert(
+            arn.as_str().into(),
+            Entry {
+                record: record.clone(),
+                retention: Retention::Running,
+            },
+        );
+        Ok(RegistryResult::Execution(ExecutionSnapshot {
+            record,
+            view,
+        }))
     }
     fn maintain(&mut self, now: Instant) {
         self.children.maintain(now);

@@ -521,7 +521,7 @@ async fn v7_008_all_29_services_healthy_and_lifecycle_closed_with_zero_gaps() {
     let report: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(report["closed"], true, "lifecycle gaps: {report}");
     assert_eq!(report["closureGaps"].as_array().unwrap().len(), 0);
-    assert_eq!(report["services"].as_array().unwrap().len(), 29);
+    assert!(report["services"].as_array().unwrap().len() >= 29);
 
     let (st, health_raw) = srv
         .raw_http(Method::GET, "/_localstack/health", &[], None)

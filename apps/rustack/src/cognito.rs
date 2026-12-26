@@ -35,6 +35,10 @@ struct PoolKeyMaterial {
 
 impl PoolKeyMaterial {
     fn generate(pool_id: &str) -> Self {
+        Self::generate_with_generation(pool_id, 1)
+    }
+
+    fn generate_with_generation(pool_id: &str, generation: u64) -> Self {
         let priv_key =
             PrivateDecryptingKey::generate(KeySize::Rsa2048).expect("RSA-2048 keygen must succeed");
         let pkcs8 = priv_key
@@ -54,7 +58,7 @@ impl PoolKeyMaterial {
         let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let _ = OAEP_SHA256_MGF1SHA256;
         Self {
-            kid: format!("{pool_id}-rs256-1"),
+            kid: format!("{pool_id}-rs256-{generation}"),
             key_pair,
             public_key_der,
             n_b64url: engine.encode(n_bytes),
@@ -190,7 +194,9 @@ struct UserPoolRecord {
     name: String,
     arn: String,
     created_epoch: i64,
+    key_generation: u64,
     keys: Arc<PoolKeyMaterial>,
+    previous_keys: Vec<Arc<PoolKeyMaterial>>,
     clients: HashMap<String, ClientRecord>,
     users: HashMap<String, UserRecord>,
     groups: HashMap<String, GroupRecord>,
@@ -261,8 +267,16 @@ impl RustackCognito {
             .and_then(Value::as_str)
             .ok_or("JWT header missing kid")?;
         for pool in &self.pools {
-            if pool.keys.kid == kid {
-                let claims = pool.keys.verify_jwt(token)?;
+            let matching_key = if pool.keys.kid == kid {
+                Some(Arc::clone(&pool.keys))
+            } else {
+                pool.previous_keys
+                    .iter()
+                    .find(|k| k.kid == kid)
+                    .map(Arc::clone)
+            };
+            if let Some(key) = matching_key {
+                let claims = key.verify_jwt(token)?;
                 let now = rustack_core::clock::global().now_secs();
                 if let Some(exp) = claims.get("exp").and_then(Value::as_i64)
                     && exp <= now
@@ -275,9 +289,49 @@ impl RustackCognito {
         Err(format!("unknown Cognito signing key kid={kid}"))
     }
 
+    /// Hot-rotate the RSA-2048 signing key (`kid`) for `pool_id` to test live JWKS
+    /// key rotation resilience. When `revoke_previous` is `false`, the prior key remains
+    /// published in `/.well-known/jwks.json` for a grace period; when `true`, all prior
+    /// keys are immediately dropped so cached tokens signed by old `kid` fail verification.
+    pub(crate) fn rotate_keys(
+        &self,
+        pool_id: &str,
+        revoke_previous: bool,
+    ) -> Result<Value, String> {
+        let mut pool = self
+            .pools
+            .get_mut(pool_id)
+            .ok_or_else(|| format!("User pool '{pool_id}' does not exist"))?;
+        let next_gen = pool.key_generation.saturating_add(1);
+        let new_keys = Arc::new(PoolKeyMaterial::generate_with_generation(pool_id, next_gen));
+        let prev = Arc::clone(&pool.keys);
+        pool.key_generation = next_gen;
+        pool.keys = Arc::clone(&new_keys);
+        if revoke_previous {
+            pool.previous_keys.clear();
+        } else {
+            pool.previous_keys.push(prev);
+        }
+        let active_kids: Vec<String> = std::iter::once(pool.keys.kid.clone())
+            .chain(pool.previous_keys.iter().map(|k| k.kid.clone()))
+            .collect();
+        Ok(json!({
+            "userPoolId": pool_id,
+            "activeKid": new_keys.kid,
+            "keyGeneration": next_gen,
+            "revokePrevious": revoke_previous,
+            "publishedKids": active_kids,
+        }))
+    }
+
     pub(crate) fn jwks_for_pool(&self, pool_id: &str) -> Option<Value> {
         let pool = self.pools.get(pool_id)?;
-        Some(json!({ "keys": [pool.keys.jwk()] }))
+        let mut keys = Vec::with_capacity(1 + pool.previous_keys.len());
+        keys.push(pool.keys.jwk());
+        for prev in &pool.previous_keys {
+            keys.push(prev.jwk());
+        }
+        Some(json!({ "keys": keys }))
     }
 
     pub(crate) fn openid_config_for_pool(&self, pool_id: &str) -> Option<Value> {
@@ -388,7 +442,9 @@ impl RustackCognito {
                     name: name.to_owned(),
                     arn: arn.clone(),
                     created_epoch: now,
+                    key_generation: 1,
                     keys,
+                    previous_keys: Vec::new(),
                     clients: HashMap::new(),
                     users: HashMap::new(),
                     groups: HashMap::new(),

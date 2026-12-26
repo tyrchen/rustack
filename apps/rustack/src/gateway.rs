@@ -528,6 +528,39 @@ impl Service<http::Request<Incoming>> for GatewayService {
             });
         }
 
+        if let Some(FaultAction::CredentialExpiry { code, message }) = injected_fault {
+            let svc = selected_name.unwrap_or("unknown");
+            let err_code = code.as_deref().unwrap_or(if svc == "s3" {
+                "ExpiredToken"
+            } else {
+                "ExpiredTokenException"
+            });
+            let err_msg = message.as_deref().unwrap_or(
+                "The security token included in the request is expired (simulated credential \
+                 expiry)",
+            );
+            let response =
+                build_fault_error_response(svc, err_code, Some(err_msg), Some(400), None);
+            if let Some(ref m) = meta {
+                record_observation(
+                    &self.control,
+                    m,
+                    response.status().as_u16(),
+                    started,
+                    false,
+                    Some("credentialExpiry"),
+                    None,
+                    0,
+                    None,
+                );
+            }
+            return Box::pin(async move {
+                drop(in_flight_guard);
+                drop(permit);
+                Ok(response)
+            });
+        }
+
         if let Some(FaultAction::Error {
             code,
             message,
@@ -563,29 +596,45 @@ impl Service<http::Request<Incoming>> for GatewayService {
             });
         }
 
+        let barrier_ticket = meta.as_ref().and_then(|m| self.evaluate_barrier(m));
         let request_seconds =
             request_deadline_seconds(selected_name, req.uri().path(), &self.budgets);
         let owns_deadline = selected.is_some_and(|service| service.owns_request_deadline());
-        let (fault_delay_us, modifier, fault_label) =
+        let (fault_delay_us, modifier, mut fault_label) =
             classify_fault_effect(injected_fault.as_ref());
+        if barrier_ticket.is_some() && fault_label.is_none() {
+            fault_label = Some("barrierRace");
+        }
         let total_delay_us = physics_delay_us.saturating_add(fault_delay_us);
 
-        let (delayed_dispatch, immediate_future) =
-            if let (true, Some(idx)) = (total_delay_us > 0, selected_idx) {
-                (
-                    Some((total_delay_us, Arc::clone(&self.services), idx, req)),
-                    None,
-                )
-            } else {
-                (None, selected.map(|service| service.call(req)))
-            };
+        let (deferred_dispatch, immediate_future) = if let (true, Some(idx)) =
+            (total_delay_us > 0 || barrier_ticket.is_some(), selected_idx)
+        {
+            (
+                Some((
+                    barrier_ticket,
+                    total_delay_us,
+                    Arc::clone(&self.services),
+                    idx,
+                    req,
+                )),
+                None,
+            )
+        } else {
+            (None, selected.map(|service| service.call(req)))
+        };
 
         let budget = self.budgets.clone();
         let control = Arc::clone(&self.control);
         control.metrics.inc_active();
         Box::pin(async move {
-            let service_future = if let Some((us, services, idx, req)) = delayed_dispatch {
-                tokio::time::sleep(Duration::from_micros(us)).await;
+            let service_future = if let Some((ticket, us, services, idx, req)) = deferred_dispatch {
+                if let Some(t) = ticket {
+                    let _collided = control.faults.await_barrier(t).await;
+                }
+                if us > 0 {
+                    tokio::time::sleep(Duration::from_micros(us)).await;
+                }
                 Some(services[idx].call(req))
             } else {
                 immediate_future
@@ -811,6 +860,21 @@ impl GatewayService {
             None
         };
         (delay_us, fault)
+    }
+
+    fn evaluate_barrier(&self, meta: &RequestMeta) -> Option<rustack_core::faults::BarrierTicket> {
+        if !self.control.faults.has_barrier_rules() {
+            return None;
+        }
+        let ctx = FaultContext {
+            service: meta.service,
+            operation: Some(meta.operation.as_ref()),
+            resource: meta.resource.as_deref(),
+            key: meta.key.as_deref(),
+            region: meta.region.as_deref(),
+            az: meta.az.as_deref(),
+        };
+        self.control.faults.evaluate_barrier_race(&ctx)
     }
 }
 
@@ -1691,6 +1755,20 @@ fn capability(name: &'static str) -> Capability {
         }
         "apigateway" => {
             "REST API v1 control plane, API keys/usage plans & live /_user_request_ execution"
+        }
+        "xray" => {
+            "REST-JSON PutTraceSegments, TraceSummaries, BatchGetTraces & live fused ServiceGraph"
+        }
+        "route53" => {
+            "REST-XML Hosted Zones, Record Sets, Health Checks & RegionBlackout-coupled \
+             TestDNSAnswer"
+        }
+        "cognito-identity" => {
+            "AWS JSON 1.1 Identity Pools bridging cognito-idp RS256 JWTs to temporary STS \
+             credentials"
+        }
+        "bedrock-agent-runtime" => {
+            "REST-JSON local Knowledge Base Retrieve, RetrieveAndGenerate, InvokeAgent & RAG chaos"
         }
         _ => "partial AWS compatibility; see service capability documentation",
     };

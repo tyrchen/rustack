@@ -879,6 +879,55 @@ impl RustackSecretsManager {
         })
     }
 
+    /// Force a deterministic dual-stage secret rotation for chaos testing
+    /// (`/_rustack/admin/secrets/rotate`): creates a new version (optionally with
+    /// `new_secret_string`, otherwise appending a fresh rotation suffix) and either
+    /// stages it as `AWSPENDING` or atomically promotes it to `AWSCURRENT` (moving
+    /// the prior current version to `AWSPREVIOUS`).
+    ///
+    /// Returns `(arn, name, version_id, stage_label)`.
+    ///
+    /// # Errors
+    /// Returns an error if the secret does not exist or is pending deletion.
+    pub fn force_rotate_secret(
+        &self,
+        secret_id: &str,
+        new_secret_string: Option<String>,
+        promote_immediately: bool,
+    ) -> Result<(String, String, String, &'static str), SecretsManagerError> {
+        let name = self.store.resolve_secret_id(secret_id)?;
+        let mut record = self.store.get_mut(&name).ok_or_else(|| {
+            SecretsManagerError::with_message(
+                SecretsManagerErrorCode::ResourceNotFoundException,
+                "Secrets Manager can't find the specified secret.",
+            )
+        })?;
+        if record.is_pending_deletion() {
+            return Err(SecretsManagerError::with_message(
+                SecretsManagerErrorCode::InvalidRequestException,
+                "Cannot rotate a secret pending deletion.",
+            ));
+        }
+        let version_id = uuid::Uuid::new_v4().to_string();
+        let now = rustack_core::clock::global().now_utc();
+        let next_value =
+            new_secret_string.unwrap_or_else(|| format!("rotated-{}", &version_id[..8]));
+        let stage = if promote_immediately {
+            "AWSCURRENT"
+        } else {
+            "AWSPENDING"
+        };
+        record.add_version(
+            version_id.clone(),
+            Some(next_value),
+            None,
+            vec![stage.to_owned()],
+            now,
+        )?;
+        record.last_rotated_date = Some(now);
+        Ok((record.arn.clone(), record.name.clone(), version_id, stage))
+    }
+
     /// Handle `CancelRotateSecret`.
     pub fn handle_cancel_rotate_secret(
         &self,

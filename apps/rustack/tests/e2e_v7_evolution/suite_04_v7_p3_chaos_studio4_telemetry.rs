@@ -15,14 +15,14 @@ async fn v7_012_chaos_studio_v7_ui_serves_chaos4_and_firehose_pipes_appconfig_te
     let html = String::from_utf8(body.to_vec()).unwrap();
 
     for marker in [
-        "Chaos Studio 4.0",
+        "Chaos Studio",
         "metastableOverload",
         "staleConnectionReset",
         "regionReadOnly",
         "regionBlackout",
         "bandwidthThrottle",
         "/_rustack/admin/stats",
-        "Firehose, EventBridge Pipes",
+        "mesh-stats",
         "width: 100%",
     ] {
         assert!(

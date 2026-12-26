@@ -120,6 +120,11 @@ pub(super) fn render(op: Op, result: RegistryResult) -> Result<Response, StepFun
                 .ok_or_else(|| error(Code::InternalFailure))?;
             Ok(out.into())
         }
+        (Op::RedriveExecution, RegistryResult::Execution(e)) => {
+            let mut out = output::RedriveExecutionOutput::default();
+            out.redrive_date = e.redrive_date().unwrap_or_else(|| e.start_date());
+            Ok(out.into())
+        }
         (Op::DescribeStateMachineForExecution, RegistryResult::Execution(e)) => {
             let mut out = output::DescribeStateMachineForExecutionOutput::default();
             out.definition = text(e.revision().machine().original_bytes())?;
@@ -163,6 +168,10 @@ fn describe_execution(e: &ExecutionSnapshot) -> Result<Response, StepFunctionsEr
     out.stop_date = e.view().stop_date();
     out.status = status(e)?;
     out.name = Some(e.arn().name().as_str().into());
+    if e.redrive_count() > 0 {
+        out.redrive_count = Some(e.redrive_count());
+        out.redrive_date = e.redrive_date();
+    }
     out.input = Some(text(e.input().original_bytes())?);
     out.trace_header = e.trace_header().map(str::to_owned);
     let mut details = CloudWatchEventsExecutionDataDetails::default();

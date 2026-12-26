@@ -34,8 +34,10 @@
 mod apigateway_v1;
 mod appconfig;
 mod bedrock;
+mod bedrock_agent;
 mod cli_tools;
 mod cognito;
+mod cognito_identity;
 mod control_plane;
 #[cfg(feature = "lambda")]
 mod esm_supervisor;
@@ -57,6 +59,7 @@ mod lambda_fn_url;
 #[cfg(all(feature = "lambda", feature = "s3"))]
 mod lambda_s3_bridge;
 mod pipes;
+mod route53;
 mod runtime;
 #[cfg(feature = "s3")]
 mod s3_event_bridge;
@@ -70,6 +73,7 @@ mod stepfunctions_sdk_bridge;
 mod tls;
 #[cfg(feature = "stepfunctions")]
 mod workflows;
+mod xray;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -394,6 +398,9 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
             let mut concurrency = 16usize;
             let mut duration_secs = 10u64;
             let mut target_rps = None;
+            let mut save_baseline = None;
+            let mut compare_baseline = None;
+            let mut max_regression_pct = 10.0f64;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -417,6 +424,18 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                         target_rps = rest[i + 1].parse::<u64>().ok().filter(|&r| r > 0);
                         i += 2;
                     }
+                    "--save-baseline" if i + 1 < rest.len() => {
+                        save_baseline = Some(std::path::PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    "--compare-baseline" if i + 1 < rest.len() => {
+                        compare_baseline = Some(std::path::PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    "--max-regression-pct" if i + 1 < rest.len() => {
+                        max_regression_pct = rest[i + 1].parse().unwrap_or(10.0);
+                        i += 2;
+                    }
                     other => return Some(CliAction::UnknownFlag(other.to_owned())),
                 }
             }
@@ -426,6 +445,9 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                 concurrency,
                 duration_secs,
                 target_rps,
+                save_baseline,
+                compare_baseline,
+                max_regression_pct,
             }))
         }
         "chaos" | "gameday" => match rest.first().map(String::as_str) {
@@ -488,6 +510,8 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                 let mut faults = Vec::new();
                 let mut max_steps = 24usize;
                 let mut output_repro = None;
+                let mut combo_size = 1usize;
+                let mut shrink = true;
                 let mut i = 1;
                 while i < rest.len() {
                     match rest[i].as_str() {
@@ -520,6 +544,18 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                             max_steps = rest[i + 1].parse().unwrap_or(24);
                             i += 2;
                         }
+                        "--combo-size" if i + 1 < rest.len() => {
+                            combo_size = rest[i + 1].parse().unwrap_or(1);
+                            i += 2;
+                        }
+                        "--no-shrink" => {
+                            shrink = false;
+                            i += 1;
+                        }
+                        "--shrink" => {
+                            shrink = true;
+                            i += 1;
+                        }
                         "--output-repro" if i + 1 < rest.len() => {
                             output_repro = Some(std::path::PathBuf::from(&rest[i + 1]));
                             i += 2;
@@ -544,6 +580,8 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                     admin_token,
                     faults,
                     max_steps,
+                    combo_size,
+                    shrink,
                     output_repro,
                 }))
             }
@@ -1101,7 +1139,11 @@ const fn is_service_compiled_in(id: rustack_core::ServiceId) -> bool {
         | ServiceId::ApiGateway
         | ServiceId::Firehose
         | ServiceId::Pipes
-        | ServiceId::AppConfig => true,
+        | ServiceId::AppConfig
+        | ServiceId::XRay
+        | ServiceId::Route53
+        | ServiceId::CognitoIdentity
+        | ServiceId::BedrockAgentRuntime => true,
     }
 }
 
@@ -1276,6 +1318,7 @@ fn build_services(is_enabled: impl Fn(&str) -> bool) -> Result<Runtime> {
         is_enabled,
         &Arc::new(FaultRegistry::default()),
         &Arc::new(PhysicsEngine::default()),
+        &Arc::new(TraceStore::default()),
         #[cfg(all(feature = "lambda", unix))]
         None,
     )
@@ -1287,6 +1330,7 @@ fn build_services_with_runtime(
     is_enabled: impl Fn(&str) -> bool,
     faults: &Arc<FaultRegistry>,
     physics: &Arc<PhysicsEngine>,
+    traces: &Arc<TraceStore>,
     #[cfg(all(feature = "lambda", unix))] installation: Option<DockerInstallation>,
 ) -> Result<Runtime> {
     #[cfg(not(feature = "dynamodb"))]
@@ -1443,6 +1487,7 @@ fn build_services_with_runtime(
             Arc::clone(&provider),
             cognito::RustackCognito::reset,
         );
+        workers.cognito = Some(Arc::clone(&provider));
         services.push(Box::new(cognito::CognitoServiceRouter::new(Arc::clone(
             &provider,
         ))));
@@ -1835,6 +1880,65 @@ fn build_services_with_runtime(
         services.push(Box::new(appconfig::AppConfigServiceRouter::new(provider)));
     }
 
+    // ----- AWS X-Ray (distributed tracing + live ServiceGraph fused with TraceStore) -----
+    if is_enabled("xray") {
+        let region = settings::var("DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+        let account =
+            settings::var("DEFAULT_ACCOUNT_ID").unwrap_or_else(|_| "000000000000".to_owned());
+        let provider = Arc::new(xray::RustackXRay::new(region, account, Arc::clone(traces)));
+        workers.register_resettable(
+            rustack_core::ServiceId::XRay,
+            Arc::clone(&provider),
+            xray::RustackXRay::reset,
+        );
+        workers.xray = Some(Arc::clone(&provider));
+        services.push(Box::new(xray::XRayServiceRouter::new(provider)));
+    }
+
+    // ----- Amazon Route 53 (DNS, health checks & live RegionBlackout failover) -----
+    if is_enabled("route53") {
+        let provider = Arc::new(route53::RustackRoute53::new(Arc::clone(faults)));
+        workers.register_resettable(
+            rustack_core::ServiceId::Route53,
+            Arc::clone(&provider),
+            route53::RustackRoute53::reset,
+        );
+        workers.route53 = Some(Arc::clone(&provider));
+        services.push(Box::new(route53::Route53ServiceRouter::new(provider)));
+    }
+
+    // ----- Amazon Cognito Identity Pools (JWT -> temporary STS credentials) -----
+    if is_enabled("cognito-identity") {
+        let region = settings::var("DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+        let provider = Arc::new(cognito_identity::RustackCognitoIdentity::new(
+            region,
+            cognito_provider.clone(),
+        ));
+        workers.register_resettable(
+            rustack_core::ServiceId::CognitoIdentity,
+            Arc::clone(&provider),
+            cognito_identity::RustackCognitoIdentity::reset,
+        );
+        workers.cognito_identity = Some(Arc::clone(&provider));
+        services.push(Box::new(
+            cognito_identity::CognitoIdentityServiceRouter::new(provider),
+        ));
+    }
+
+    // ----- Amazon Bedrock Agent Runtime (local KB retrieval + citations + RAG chaos) -----
+    if is_enabled("bedrock-agent-runtime") {
+        let provider = Arc::new(bedrock_agent::RustackBedrockAgent::new());
+        workers.register_resettable(
+            rustack_core::ServiceId::BedrockAgentRuntime,
+            Arc::clone(&provider),
+            bedrock_agent::RustackBedrockAgent::reset,
+        );
+        workers.bedrock_agent = Some(Arc::clone(&provider));
+        services.push(Box::new(bedrock_agent::BedrockAgentServiceRouter::new(
+            provider,
+        )));
+    }
+
     // ----- CloudWatch Logs (register before S3: S3 is the catch-all) -----
     #[cfg(feature = "logs")]
     let mut logs_provider_arc: Option<Arc<RustackLogs>> = None;
@@ -1936,6 +2040,7 @@ fn build_services_with_runtime(
             Arc::clone(&sm_provider),
             RustackSecretsManager::reset,
         );
+        workers.secretsmanager = Some(Arc::clone(&sm_provider));
         let sm_handler = RustackSecretsManagerHandler::new(sm_provider);
         let sm_http_config = build_secretsmanager_http_config(&sm_config);
         let sm_service = SecretsManagerHttpService::new(Arc::new(sm_handler), sm_http_config);
@@ -2506,6 +2611,7 @@ async fn run() -> Result<()> {
         |name| enabled.iter().any(|s| s == name),
         &faults,
         &physics,
+        &traces,
         #[cfg(all(feature = "lambda", unix))]
         installation,
     );

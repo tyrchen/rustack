@@ -32,6 +32,9 @@ pub enum RegistryError {
     /// Execution ARN is already reserved with incompatible input or closed.
     #[error("execution already exists")]
     ExecutionExists,
+    /// Execution is not in a redrivable terminal state (`FAILED`, `TIMED_OUT`, `ABORTED`).
+    #[error("execution is not redrivable")]
+    NotRedrivable,
     /// A bounded allocation cannot be reserved without evicting live ownership.
     #[error("workflow registry capacity exhausted")]
     Capacity,

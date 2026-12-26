@@ -188,6 +188,8 @@ pub(super) struct ExecutionIdentity {
     pub(super) machine: Arc<MachineIdentity>,
     pub(super) started: DateTime<Utc>,
     pub(super) trace: Option<String>,
+    pub(super) redrive_count: i32,
+    pub(super) redrive_date: Option<DateTime<Utc>>,
 }
 redacted!(ExecutionIdentity);
 pub(super) struct ExecutionRecord {
@@ -228,6 +230,8 @@ impl ExecutionSnapshot {
     get!(ExecutionSnapshot,arn,&ExecutionArn,s=>&s.record.identity.arn,"Read the scoped execution ARN.");
     get!(ExecutionSnapshot,resource_id,&str,s=>&s.record.identity.machine.resource,"Read the captured machine incarnation UUID.");
     get!(ExecutionSnapshot,start_date,DateTime<Utc>,s=>s.record.identity.started,"Read original start acceptance time.");
+    get!(ExecutionSnapshot,redrive_count,i32,s=>s.record.identity.redrive_count,"Read how many times this execution has been redriven.");
+    get!(ExecutionSnapshot,redrive_date,Option<DateTime<Utc>>,s=>s.record.identity.redrive_date,"Read the timestamp of the most recent redrive, if any.");
     get!(ExecutionSnapshot,trace_header,Option<&str>,s=>s.record.identity.trace.as_deref(),"Read optional original trace metadata.");
     get!(ExecutionSnapshot,input,&Payload,s=>&s.record.input,"Read parsed input and its exact original bytes.");
     get!(ExecutionSnapshot,revision,&Arc<DefinitionRevision>,s=>&s.record.revision,"Read the revision captured at Start, even after deletion.");

@@ -26,12 +26,12 @@
             </svg>
             <span>Rustack</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.18.0</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.19.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
-          <a href="services.html" data-i18n="nav_services">29 Services</a>
-          <a href="chaos.html" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+          <a href="services.html" data-i18n="nav_services">33 Services</a>
+          <a href="chaos.html" data-i18n="nav_chaos">Chaos 5.0 &amp; Explore</a>
           <a href="api.html" class="nav-active" data-i18n="nav_api">CLI &amp; API</a>
           <a href="https://github.com/tyrchen/rustack/releases" target="_blank" rel="noreferrer" data-i18n="nav_rel">Releases</a>
           <a href="https://github.com/tyrchen/rustack" target="_blank" rel="noreferrer">GitHub</a>
@@ -80,9 +80,9 @@
                 <tr><td><code>rustack [--profile benchmark|dev] [--enable-faults] [--iam-mode off|audit|enforce] [--physics instant|aws_realistic|aws_stressed] [--snapshot &lt;name&gt;] [--tls-self-signed]</code></td><td>Start the multi-service AWS gateway on <code>127.0.0.1:4566</code> (or <code>GATEWAY_LISTEN</code>).</td></tr>
                 <tr><td><code>rustack env [--endpoint URL] [--region us-east-1] [--tls]</code></td><td>Emit shell <code>export</code> lines to point AWS CLI and SDKs at Rustack.</td></tr>
                 <tr><td><code>rustack doctor</code></td><td>Inspect CPU cores, port 4566, Docker socket, and benchmark tuning hints.</td></tr>
-                <tr><td><code>rustack bench --workload ddb-batch --concurrency 32 --duration 15 [--rate 10000]</code></td><td>Run closed-loop or open-loop (anti-Coordinated-Omission) AWS load benchmarks.</td></tr>
-                <tr><td><code>rustack chaos run &lt;scenario.yaml&gt; | --preset &lt;name&gt; [--junit out.xml] [--markdown out.md]</code></td><td>Execute declarative chaos drills or golden presets (<code>hot-partition</code>, <code>az-brownout</code>, <code>kms-blast-radius</code>, <code>ramp-up-circuit-breaker</code>, <code>sqs-duplicate-storm</code>) and assert Resilience Scorecard &amp; business invariants. Also aliased as <code>rustack gameday run</code>.</td></tr>
-                <tr><td><code>rustack chaos explore --workload &lt;cmd&gt; --invariant &lt;cmd&gt; [--faults post_exec_500,pre_exec_503] [--output-repro repro.json]</code></td><td>Deterministic fault-cutpoint explorer: snapshots state, records AWS steps, injects surgical cutpoint faults, and exports minimal repro bundles on invariant violation.</td></tr>
+                <tr><td><code>rustack bench --workload ddb-batch --concurrency 32 --duration 15 [--rate 10000] [--save-baseline base.json] [--compare-baseline base.json --max-regression-pct 10]</code></td><td>Run closed-loop or open-loop (anti-Coordinated-Omission) AWS load benchmarks with optional CI baseline regression gating.</td></tr>
+                <tr><td><code>rustack chaos run &lt;scenario.yaml&gt; | --preset &lt;name&gt; [--junit out.xml] [--markdown out.md]</code></td><td>Execute declarative chaos drills or golden presets (<code>hot-partition</code>, <code>az-brownout</code>, <code>kms-blast-radius</code>, <code>ramp-up-circuit-breaker</code>, <code>barrier-race</code>, <code>credential-expiry-storm</code>, <code>sqs-duplicate-storm</code>) and assert Resilience Scorecard &amp; business invariants. Also aliased as <code>rustack gameday run</code>.</td></tr>
+                <tr><td><code>rustack chaos explore --workload &lt;cmd&gt; --invariant &lt;cmd&gt; [--faults post_exec_500,credential_expiry,sqs_duplicate] [--combo-size 2] [--shrink] [--output-repro repro.json]</code></td><td>Deterministic fault-cutpoint explorer 2.0: snapshots state, records AWS steps, explores single/multi-fault semantic cutpoints with Delta-Debugging shrinking, and exports minimal repro bundles on invariant violation.</td></tr>
                 <tr><td><code>rustack deploy &lt;stack.yaml&gt; [--snapshot baseline]</code></td><td>Provision declarative AWS resources directly against Rustack and optionally capture a named snapshot.</td></tr>
                 <tr><td><code>rustack replay &lt;trace.jsonl&gt; [--speed 1.0]</code></td><td>Replay recorded AWS JSONL traffic traces for regression testing.</td></tr>
                 <tr><td><code>rustack tls trust [--dir .rustack/tls]</code></td><td>Generate a local self-signed TLS cert + key with OS/SDK trust setup instructions.</td></tr>
@@ -107,17 +107,20 @@
                 </tr>
               </thead>
               <tbody>
-                <tr><td><code>GET /_rustack/ui</code></td><td>Embedded full-width <strong>Chaos Studio 4.0</strong> Web Workbench (zero external CDN dependencies).</td></tr>
-                <tr><td><code>GET /_rustack/lifecycle</code> · <code>GET /_localstack/health</code></td><td>Live 9-dimension lifecycle closure report (29/29 services, <code>closed: true</code>) and LocalStack-compatible health map.</td></tr>
-                <tr><td><code>POST/GET/DELETE /_rustack/faults</code></td><td>Install, list, or clear Chaos 4.0 fault rules (requires <code>--enable-faults</code>).</td></tr>
+                <tr><td><code>GET /_rustack/ui</code></td><td>Embedded full-width <strong>Chaos Studio 5.0</strong> Web Workbench with live SVG X-Ray Service Dependency Graph (zero external CDN dependencies).</td></tr>
+                <tr><td><code>GET /_rustack/lifecycle</code> · <code>GET /_localstack/health</code></td><td>Live 9-dimension lifecycle closure report (33/33 services, <code>closed: true</code>) and LocalStack-compatible health map.</td></tr>
+                <tr><td><code>POST/GET/DELETE /_rustack/faults</code></td><td>Install, list, or clear Chaos 5.0 fault rules (requires <code>--enable-faults</code>).</td></tr>
+                <tr><td><code>GET /_rustack/xray/service-graph</code></td><td>Live fused X-Ray &amp; gateway <code>TraceStore</code> service dependency topology JSON.</td></tr>
+                <tr><td><code>POST /_rustack/admin/cognito/rotate-keys</code> · <code>POST /_rustack/admin/secrets/rotate</code></td><td>Trigger live Cognito JWKS <code>kid</code> hot-rotation (grace/revoke) and Secrets Manager dual-stage version rotation chaos.</td></tr>
+                <tr><td><code>POST /_rustack/admin/route53/health</code> · <code>POST/GET/DELETE /_rustack/admin/bedrock/kb</code></td><td>Override Route 53 health check states or seed local Bedrock Knowledge Base documents and RAG chaos rules.</td></tr>
                 <tr><td><code>GET /_rustack/chaos/scorecard</code> · <code>POST .../reset</code></td><td>Quantitative Resilience Scorecard (<code>resilienceScore</code>, <code>grade</code>, <code>retryAmplificationRatio</code>, recommendations).</td></tr>
-                <tr><td><code>GET /_rustack/clock</code> · <code>POST /_rustack/clock/{advance|freeze|resume|reset}</code></td><td>Deterministic virtual time-travel across all 29 services (with optional <code>reapTtl: true</code>).</td></tr>
+                <tr><td><code>GET /_rustack/clock</code> · <code>POST /_rustack/clock/{advance|freeze|resume|reset}</code></td><td>Deterministic virtual time-travel across all 33 services (with optional <code>reapTtl: true</code>).</td></tr>
                 <tr><td><code>GET/PUT /_rustack/physics</code> · <code>GET /_rustack/physics/hot-partitions</code></td><td>Configure AWS Physics profiles / custom per-partition WCU/RCU budgets and inspect live hot-partition throttles.</td></tr>
                 <tr><td><code>POST /_rustack/snapshots/hot/{name}/{take|restore}</code> · <code>GET .../{a}/diff/{b}</code></td><td>Microsecond in-memory hot snapshots and structural state diffing across DynamoDB/S3/SQS.</td></tr>
                 <tr><td><code>GET /_rustack/finops/{report|what-if|diff}</code> · <code>POST .../baseline</code></td><td>Live 30-day projected AWS USD bill attribution, baseline regression diff, and What-If optimizer.</td></tr>
                 <tr><td><code>PUT /_rustack/iam/mode</code> · <code>GET /_rustack/iam/audit</code></td><td>Switch IAM enforcement (<code>off</code>/<code>audit</code>/<code>enforce</code>) and export auto-synthesized Least-Privilege IAM policies.</td></tr>
                 <tr><td><code>POST/GET/DELETE /_rustack/bedrock/rules</code></td><td>Program deterministic Bedrock 2.0 responses, <code>toolUse</code> payloads, and AI Agent chaos rules.</td></tr>
-                <tr><td><code>GET /_rustack/admin/stats</code> · <code>POST /_rustack/admin/reset</code></td><td>Inspect live storage/Firehose/Pipes/AppConfig telemetry or wipe 100% of mutable state across all 29 services.</td></tr>
+                <tr><td><code>GET /_rustack/admin/stats</code> · <code>POST /_rustack/admin/reset</code></td><td>Inspect live storage/X-Ray/Route 53/Cognito/Bedrock/Mesh telemetry or wipe 100% of mutable state across all 33 services.</td></tr>
                 <tr><td><code>GET /_rustack/repro/export</code> · <code>POST /_rustack/repro/load</code></td><td>Export and reload complete deterministic chaos/physics/IAM reproduction bundles.</td></tr>
               </tbody>
             </table>
@@ -131,8 +134,8 @@
         <div>Rustack · MITNC-1.0 · Copyright © 2025–2026 Tyr Chen</div>
         <div class="foot-links">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
-          <a href="services.html" data-i18n="nav_services">29 Services</a>
-          <a href="chaos.html" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+          <a href="services.html" data-i18n="nav_services">33 Services</a>
+          <a href="chaos.html" data-i18n="nav_chaos">Chaos 5.0 &amp; Explore</a>
           <a href="https://github.com/tyrchen/rustack" target="_blank" rel="noreferrer">GitHub</a>
         </div>
       </div>
@@ -142,8 +145,8 @@
     <script>
       initRustackSite({
         nav_overview: "总览",
-        nav_services: "29 项服务",
-        nav_chaos: "Chaos 4.0 与探索",
+        nav_services: "33 项服务",
+        nav_chaos: "Chaos 5.0 与探索",
         nav_api: "CLI 与 API",
         nav_rel: "版本发布",
         a_kicker: "CLI 与控制面 API 参考",
