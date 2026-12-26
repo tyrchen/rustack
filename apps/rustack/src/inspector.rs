@@ -19,7 +19,7 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Rustack v6.0 Digital Twin, Data Browser &amp; Chaos Studio</title>
+<title>Rustack v7.0 Digital Twin, Data Browser &amp; Chaos Studio 4.0</title>
 <style>
   :root {
     --bg: #090d12; --panel: #111722; --panel-2: #161f2e; --border: #233044;
@@ -79,7 +79,7 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
 <body>
 <header>
   <div>
-    <h1>Rustack v6.0 Digital Twin, Data Browser &amp; Chaos Studio <span id="ver" class="pill">loading...</span></h1>
+    <h1>Rustack v7.0 Digital Twin, Data Browser &amp; Chaos Studio 4.0 <span id="ver" class="pill">loading...</span></h1>
   </div>
   <div class="row" style="margin:0">
     <input id="token" type="password" placeholder="Admin / Read-Only Token" style="width:170px"/>
@@ -120,24 +120,31 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
   </section>
 
   <section class="card">
-    <h2>Interactive Chaos 3.0, L4 &amp; Async-Mesh Injector <button onclick="del('/_rustack/faults')">Clear Faults</button></h2>
+    <h2>Interactive Chaos 4.0, L4 &amp; Async-Mesh Injector <button onclick="del('/_rustack/faults')">Clear Faults</button></h2>
     <div class="row">
       <select id="f-svc">
         <option value="dynamodb">dynamodb</option><option value="s3">s3</option>
         <option value="sqs">sqs</option><option value="events">events</option>
         <option value="lambda">lambda</option><option value="kms">kms</option>
         <option value="cognito-idp">cognito-idp</option><option value="apigateway">apigateway</option>
+        <option value="firehose">firehose</option><option value="pipes">pipes</option>
+        <option value="appconfig">appconfig</option>
         <option value="bedrock-runtime">bedrock-runtime</option><option value="tcp">tcp (L4)</option>
         <option value="*">* (all)</option>
       </select>
       <input id="f-op" placeholder="Operation (e.g. GetObject)" style="width:130px"/>
       <input id="f-res" placeholder="Table / Bucket / ARN" style="width:120px"/>
-      <input id="f-az" placeholder="AZ (optional)" style="width:85px"/>
+      <input id="f-az" placeholder="AZ / Region" style="width:90px"/>
     </div>
     <div class="row">
       <select id="f-type">
         <option value="error">Error (503/400)</option>
         <option value="delay">Delay (ms)</option>
+        <option value="metastableOverload">MetastableOverload (concurrency)</option>
+        <option value="staleConnectionReset">StaleConnectionReset (nth req)</option>
+        <option value="regionReadOnly">RegionReadOnly</option>
+        <option value="regionBlackout">RegionBlackout</option>
+        <option value="bandwidthThrottle">BandwidthThrottle (B/s)</option>
         <option value="staleRead">StaleRead (ms)</option>
         <option value="clockSkew">ClockSkew (sec)</option>
         <option value="sqsReorder">SqsReorder</option>
@@ -188,6 +195,11 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
       <button onclick="del('/_rustack/bedrock/rules')">Clear Bedrock Rules</button>
     </h2>
     <pre id="bedrock-fis">Loading...</pre>
+  </section>
+
+  <section class="card">
+    <h2>Firehose, EventBridge Pipes &amp; AppConfig Telemetry</h2>
+    <pre id="mesh-stats">Loading...</pre>
   </section>
 
   <section class="card">
@@ -329,6 +341,11 @@ async function addChaosRule() {
   let action = {type: typ};
   if (typ === 'error') action = {type: 'error', code: svc === 's3' ? 'SlowDown' : 'InternalServerError', statusCode: 503};
   else if (typ === 'delay') action = {type: 'delay', delayMs: num};
+  else if (typ === 'metastableOverload') action = {type: 'metastableOverload', concurrencyThreshold: Math.max(2, num), recoveryThreshold: 1, baseDelayMs: 50, shedProbability: prob};
+  else if (typ === 'staleConnectionReset') action = {type: 'staleConnectionReset', afterRequests: Math.max(2, num)};
+  else if (typ === 'regionReadOnly') action = {type: 'regionReadOnly', region: az || 'us-east-1'};
+  else if (typ === 'regionBlackout') action = {type: 'regionBlackout', region: az || 'us-east-1'};
+  else if (typ === 'bandwidthThrottle') action = {type: 'bandwidthThrottle', bytesPerSec: Math.max(1024, num)};
   else if (typ === 'staleRead') action = {type: 'staleRead', lagMs: Math.max(100, num)};
   else if (typ === 'clockSkew') action = {type: 'clockSkew', driftSeconds: Math.max(301, num)};
   else if (typ === 'dependencyOutage') action = {type: 'dependencyOutage', dependency: svc === '*' ? 'kms' : svc, code: 'DependencyFailureException'};
@@ -370,7 +387,7 @@ function renderSpark(values) {
   svg.innerHTML = `<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${pts}" />`;
 }
 async function refreshAll() {
-  const [health, guard, metrics, clock, physics, hotParts, finops, whatIf, iam, faults, scorecard, bedrock, fis, wa, traces, ns, snaps] = await Promise.all([
+  const [health, guard, metrics, clock, physics, hotParts, finops, whatIf, iam, faults, scorecard, bedrock, fis, adminStats, wa, traces, ns, snaps] = await Promise.all([
     getJson('/_health/ready'),
     getJson('/_rustack/health/guard'),
     getJson('/_rustack/metrics/json'),
@@ -384,6 +401,7 @@ async function refreshAll() {
     getJson('/_rustack/chaos/scorecard'),
     getJson('/_rustack/bedrock/rules'),
     getJson('/experiments'),
+    getJson('/_rustack/admin/stats'),
     getJson('/_rustack/report/well-architected'),
     getJson('/_rustack/traces?limit=25'),
     getJson('/_rustack/namespaces'),
@@ -440,6 +458,11 @@ async function refreshAll() {
   document.getElementById('bedrock-fis').textContent = JSON.stringify({
     bedrockRules: bedrock.rules || bedrock,
     fisExperiments: fis.experiments || [],
+  }, null, 2);
+  document.getElementById('mesh-stats').textContent = JSON.stringify({
+    firehose: adminStats.firehose || [],
+    pipes: adminStats.pipes || [],
+    appconfig: adminStats.appconfig || {},
   }, null, 2);
   document.getElementById('wa-report').textContent = JSON.stringify({
     findings: wa.findings || [], iamSummary: wa.iamSummary || {}, leastPrivilegePolicy: iam.leastPrivilegePolicy || {},
