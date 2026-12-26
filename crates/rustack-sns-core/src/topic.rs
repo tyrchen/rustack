@@ -3,13 +3,12 @@
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
 };
 
 use crate::subscription::SubscriptionRecord;
 
-/// Deduplication window for FIFO topics (5 minutes).
-const FIFO_DEDUP_WINDOW_SECS: u64 = 300;
+/// Deduplication window for FIFO topics (5 minutes, measured on `SimClock`).
+const FIFO_DEDUP_WINDOW_MS: i64 = 300_000;
 
 /// A topic stored in the SNS state.
 #[derive(Debug)]
@@ -34,8 +33,8 @@ pub struct TopicRecord {
     pub subscription_counter: u64,
     /// FIFO sequence number counter (only used for FIFO topics).
     pub fifo_sequence_counter: AtomicU64,
-    /// FIFO deduplication cache: dedup_id -> insertion instant.
-    pub fifo_dedup_cache: HashMap<String, Instant>,
+    /// FIFO deduplication cache: dedup_id -> `SimClock` insertion epoch ms.
+    pub fifo_dedup_cache: HashMap<String, i64>,
 }
 
 impl Clone for TopicRecord {
@@ -71,18 +70,17 @@ impl TopicRecord {
     /// Returns `true` if the message is a duplicate and should be skipped.
     /// Returns `false` if the message is new and has been recorded.
     pub fn check_and_record_dedup(&mut self, dedup_id: &str) -> bool {
-        let now = Instant::now();
+        let now_ms = rustack_core::clock::global().now_millis();
 
-        // Purge expired entries.
-        self.fifo_dedup_cache.retain(|_, inserted_at| {
-            now.duration_since(*inserted_at).as_secs() < FIFO_DEDUP_WINDOW_SECS
-        });
+        // Purge expired entries against virtual SimClock.
+        self.fifo_dedup_cache
+            .retain(|_, inserted_ms| now_ms.saturating_sub(*inserted_ms) < FIFO_DEDUP_WINDOW_MS);
 
         if self.fifo_dedup_cache.contains_key(dedup_id) {
             return true;
         }
 
-        self.fifo_dedup_cache.insert(dedup_id.to_owned(), now);
+        self.fifo_dedup_cache.insert(dedup_id.to_owned(), now_ms);
         false
     }
 }

@@ -17,21 +17,25 @@ use rustack_dynamodb_model::{
     AttributeValue,
     error::{DynamoDBError, DynamoDBErrorCode},
     input::{
-        BatchGetItemInput, BatchWriteItemInput, CreateTableInput, DeleteItemInput,
-        DeleteTableInput, DescribeContinuousBackupsInput, DescribeEndpointsInput,
-        DescribeLimitsInput, DescribeTableInput, DescribeTimeToLiveInput, GetItemInput,
-        ListTablesInput, ListTagsOfResourceInput, PutItemInput, QueryInput, ScanInput,
-        TagResourceInput, TransactGetItemsInput, TransactWriteItemsInput, UntagResourceInput,
+        BatchGetItemInput, BatchWriteItemInput, CreateBackupInput, CreateTableInput,
+        DeleteBackupInput, DeleteItemInput, DeleteTableInput, DescribeBackupInput,
+        DescribeContinuousBackupsInput, DescribeEndpointsInput, DescribeLimitsInput,
+        DescribeTableInput, DescribeTimeToLiveInput, GetItemInput, ListBackupsInput,
+        ListTablesInput, ListTagsOfResourceInput, PutItemInput, QueryInput,
+        RestoreTableFromBackupInput, RestoreTableToPointInTimeInput, ScanInput, TagResourceInput,
+        TransactGetItemsInput, TransactWriteItemsInput, UntagResourceInput,
         UpdateContinuousBackupsInput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput,
     },
     output::{
-        BatchGetItemOutput, BatchWriteItemOutput, CreateTableOutput, DeleteItemOutput,
-        DeleteTableOutput, DescribeContinuousBackupsOutput, DescribeEndpointsOutput,
-        DescribeLimitsOutput, DescribeTableOutput, DescribeTimeToLiveOutput, Endpoint,
-        GetItemOutput, ListTablesOutput, ListTagsOfResourceOutput, PutItemOutput, QueryOutput,
-        ScanOutput, TagResourceOutput, TransactGetItemsOutput, TransactWriteItemsOutput,
-        UntagResourceOutput, UpdateContinuousBackupsOutput, UpdateItemOutput, UpdateTableOutput,
-        UpdateTimeToLiveOutput,
+        BackupDescription, BackupDetails, BackupSummary, BatchGetItemOutput, BatchWriteItemOutput,
+        CreateBackupOutput, CreateTableOutput, DeleteBackupOutput, DeleteItemOutput,
+        DeleteTableOutput, DescribeBackupOutput, DescribeContinuousBackupsOutput,
+        DescribeEndpointsOutput, DescribeLimitsOutput, DescribeTableOutput,
+        DescribeTimeToLiveOutput, Endpoint, GetItemOutput, ListBackupsOutput, ListTablesOutput,
+        ListTagsOfResourceOutput, PutItemOutput, QueryOutput, RestoreTableFromBackupOutput,
+        RestoreTableToPointInTimeOutput, ScanOutput, SourceTableDetails, TagResourceOutput,
+        TransactGetItemsOutput, TransactWriteItemsOutput, UntagResourceOutput,
+        UpdateContinuousBackupsOutput, UpdateItemOutput, UpdateTableOutput, UpdateTimeToLiveOutput,
     },
     types::{
         AttributeAction, AttributeDefinition, AttributeValueUpdate, BillingMode,
@@ -530,6 +534,21 @@ pub(crate) struct CompletedTransaction {
     output: TransactWriteItemsOutput,
 }
 
+/// Stored on-demand table backup snapshot for `CreateBackup` / `RestoreTableFromBackup`.
+#[derive(Debug, Clone)]
+pub(crate) struct TableBackupRecord {
+    backup_arn: String,
+    backup_name: String,
+    table_name: String,
+    table_arn: String,
+    created_at_secs: f64,
+    size_bytes: i64,
+    attribute_definitions: Vec<AttributeDefinition>,
+    key_schema: Vec<rustack_dynamodb_model::types::KeySchemaElement>,
+    billing_mode: BillingMode,
+    items: Vec<HashMap<String, AttributeValue>>,
+}
+
 /// Main DynamoDB provider implementing all operations.
 pub struct RustackDynamoDB {
     /// Service state owning all tables.
@@ -545,6 +564,8 @@ pub struct RustackDynamoDB {
     pub(crate) requests: RequestTracker,
     /// Completed tokens; admission and mutation are protected by `token_lock`.
     pub(crate) tokens: DashMap<String, CompletedTransaction>,
+    /// On-demand table backups keyed by `backup_arn`.
+    pub(crate) backups: DashMap<String, TableBackupRecord>,
     /// Configuration.
     pub config: Arc<DynamoDBConfig>,
     /// Stream emitter for change data capture.
@@ -577,6 +598,7 @@ impl RustackDynamoDB {
             token_lock: Mutex::new(()),
             requests: RequestTracker::default(),
             tokens: DashMap::new(),
+            backups: DashMap::new(),
             config: Arc::new(config),
             emitter: Arc::new(NoopStreamEmitter),
             lifecycle: Arc::new(NoopStreamLifecycle),
@@ -646,6 +668,7 @@ impl RustackDynamoDB {
     pub fn reset(&self) {
         let _operation = self.operation_gate.write();
         self.tokens.clear();
+        self.backups.clear();
         self.state.reset();
     }
 
@@ -3379,6 +3402,243 @@ impl RustackDynamoDB {
         Ok(UpdateContinuousBackupsOutput {
             continuous_backups_description: continuous_backups_description(&spec),
         })
+    }
+
+    /// Handle `CreateBackup` — capture a full consistent snapshot of a table.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn handle_create_backup(
+        &self,
+        input: CreateBackupInput,
+    ) -> Result<CreateBackupOutput, DynamoDBError> {
+        let _operation = self.begin_operation()?;
+        validate_table_name(&input.table_name)?;
+        if input.backup_name.trim().is_empty() {
+            return Err(DynamoDBError::validation("BackupName must not be empty"));
+        }
+        let table = self.state.require_table(&input.table_name)?;
+        let (items, _) = table.storage.scan(None, None, None, None);
+        let size_bytes = i64::try_from(table.storage.total_size_bytes()).unwrap_or(i64::MAX);
+        let now_secs = to_epoch_seconds(rustack_core::clock::global().now_utc());
+        let backup_id = uuid::Uuid::new_v4().simple().to_string();
+        let backup_arn = format!("{}/backup/{backup_id}", table.arn);
+        let details = BackupDetails {
+            backup_arn: backup_arn.clone(),
+            backup_name: input.backup_name.clone(),
+            backup_size_bytes: size_bytes,
+            backup_status: "AVAILABLE".to_owned(),
+            backup_type: "USER".to_owned(),
+            backup_creation_date_time: now_secs,
+        };
+        self.backups.insert(
+            backup_arn.clone(),
+            TableBackupRecord {
+                backup_arn,
+                backup_name: input.backup_name,
+                table_name: table.name.clone(),
+                table_arn: table.arn.clone(),
+                created_at_secs: now_secs,
+                size_bytes,
+                attribute_definitions: table.attribute_definitions.read().clone(),
+                key_schema: table.key_schema_elements.clone(),
+                billing_mode: table.billing_mode.read().clone(),
+                items,
+            },
+        );
+        Ok(CreateBackupOutput {
+            backup_details: details,
+        })
+    }
+
+    /// Handle `DescribeBackup`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn handle_describe_backup(
+        &self,
+        input: DescribeBackupInput,
+    ) -> Result<DescribeBackupOutput, DynamoDBError> {
+        let _operation = self.begin_operation()?;
+        let rec = self.backups.get(&input.backup_arn).ok_or_else(|| {
+            DynamoDBError::resource_not_found(format!("Backup not found: {}", input.backup_arn))
+        })?;
+        Ok(DescribeBackupOutput {
+            backup_description: backup_record_to_description(rec.value(), "AVAILABLE"),
+        })
+    }
+
+    /// Handle `ListBackups`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn handle_list_backups(
+        &self,
+        input: ListBackupsInput,
+    ) -> Result<ListBackupsOutput, DynamoDBError> {
+        let _operation = self.begin_operation()?;
+        let limit = input
+            .limit
+            .and_then(|l| usize::try_from(l).ok())
+            .unwrap_or(usize::MAX);
+        let summaries: Vec<BackupSummary> = self
+            .backups
+            .iter()
+            .filter(|e| {
+                input
+                    .table_name
+                    .as_deref()
+                    .is_none_or(|t| e.value().table_name == t)
+            })
+            .take(limit)
+            .map(|e| {
+                let r = e.value();
+                BackupSummary {
+                    table_name: r.table_name.clone(),
+                    table_arn: r.table_arn.clone(),
+                    backup_arn: r.backup_arn.clone(),
+                    backup_name: r.backup_name.clone(),
+                    backup_creation_date_time: r.created_at_secs,
+                    backup_status: "AVAILABLE".to_owned(),
+                    backup_type: "USER".to_owned(),
+                    backup_size_bytes: r.size_bytes,
+                }
+            })
+            .collect();
+        Ok(ListBackupsOutput {
+            backup_summaries: summaries,
+        })
+    }
+
+    /// Handle `DeleteBackup`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn handle_delete_backup(
+        &self,
+        input: DeleteBackupInput,
+    ) -> Result<DeleteBackupOutput, DynamoDBError> {
+        let _operation = self.begin_operation()?;
+        let (_, rec) = self.backups.remove(&input.backup_arn).ok_or_else(|| {
+            DynamoDBError::resource_not_found(format!("Backup not found: {}", input.backup_arn))
+        })?;
+        Ok(DeleteBackupOutput {
+            backup_description: backup_record_to_description(&rec, "DELETED"),
+        })
+    }
+
+    /// Handle `RestoreTableFromBackup`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn handle_restore_table_from_backup(
+        &self,
+        input: RestoreTableFromBackupInput,
+    ) -> Result<RestoreTableFromBackupOutput, DynamoDBError> {
+        let rec = {
+            let _operation = self.begin_operation()?;
+            self.backups
+                .get(&input.backup_arn)
+                .map(|r| r.value().clone())
+                .ok_or_else(|| {
+                    DynamoDBError::resource_not_found(format!(
+                        "Backup not found: {}",
+                        input.backup_arn
+                    ))
+                })?
+        };
+        let created = self.handle_create_table(CreateTableInput {
+            table_name: input.target_table_name.clone(),
+            attribute_definitions: rec.attribute_definitions,
+            key_schema: rec.key_schema,
+            billing_mode: Some(rec.billing_mode),
+            ..Default::default()
+        })?;
+        for item in rec.items {
+            self.handle_put_item(PutItemInput {
+                table_name: input.target_table_name.clone(),
+                item,
+                ..Default::default()
+            })?;
+        }
+        let table_desc = self
+            .handle_describe_table(DescribeTableInput {
+                table_name: input.target_table_name,
+            })
+            .ok()
+            .and_then(|d| d.table)
+            .or(created.table_description)
+            .unwrap_or_default();
+        Ok(RestoreTableFromBackupOutput {
+            table_description: table_desc,
+        })
+    }
+
+    /// Handle `RestoreTableToPointInTime`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn handle_restore_table_to_point_in_time(
+        &self,
+        input: RestoreTableToPointInTimeInput,
+    ) -> Result<RestoreTableToPointInTimeOutput, DynamoDBError> {
+        let source_name = input
+            .source_table_name
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DynamoDBError::validation("SourceTableName is required"))?;
+        let (attrs, schema, billing, items) = {
+            let _operation = self.begin_operation()?;
+            let table = self.state.require_table(&source_name)?;
+            let pitr_enabled = table
+                .point_in_time_recovery
+                .read()
+                .point_in_time_recovery_enabled;
+            if !pitr_enabled {
+                return Err(DynamoDBError::validation(format!(
+                    "Point-in-time recovery is not enabled for table '{source_name}'"
+                )));
+            }
+            let (scanned, _) = table.storage.scan(None, None, None, None);
+            (
+                table.attribute_definitions.read().clone(),
+                table.key_schema_elements.clone(),
+                table.billing_mode.read().clone(),
+                scanned,
+            )
+        };
+        let created = self.handle_create_table(CreateTableInput {
+            table_name: input.target_table_name.clone(),
+            attribute_definitions: attrs,
+            key_schema: schema,
+            billing_mode: Some(billing),
+            ..Default::default()
+        })?;
+        for item in items {
+            self.handle_put_item(PutItemInput {
+                table_name: input.target_table_name.clone(),
+                item,
+                ..Default::default()
+            })?;
+        }
+        let table_desc = self
+            .handle_describe_table(DescribeTableInput {
+                table_name: input.target_table_name,
+            })
+            .ok()
+            .and_then(|d| d.table)
+            .or(created.table_description)
+            .unwrap_or_default();
+        Ok(RestoreTableToPointInTimeOutput {
+            table_description: table_desc,
+        })
+    }
+}
+
+fn backup_record_to_description(rec: &TableBackupRecord, status: &str) -> BackupDescription {
+    BackupDescription {
+        backup_details: BackupDetails {
+            backup_arn: rec.backup_arn.clone(),
+            backup_name: rec.backup_name.clone(),
+            backup_size_bytes: rec.size_bytes,
+            backup_status: status.to_owned(),
+            backup_type: "USER".to_owned(),
+            backup_creation_date_time: rec.created_at_secs,
+        },
+        source_table_details: SourceTableDetails {
+            table_name: rec.table_name.clone(),
+            table_arn: rec.table_arn.clone(),
+            item_count: i64::try_from(rec.items.len()).unwrap_or(i64::MAX),
+            table_size_bytes: rec.size_bytes,
+            key_schema: rec.key_schema.clone(),
+        },
     }
 }
 
@@ -7230,6 +7490,7 @@ mod tests {
                 start_after_ms: None,
                 duration_ms: None,
                 phase: rustack_core::faults::FaultPhase::PreExecution,
+                waveform: None,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 2,
                 },
@@ -7280,6 +7541,7 @@ mod tests {
                 start_after_ms: None,
                 duration_ms: None,
                 phase: rustack_core::faults::FaultPhase::PreExecution,
+                waveform: None,
                 action: FaultAction::PartialBatch {
                     unprocessed_count: 1,
                 },

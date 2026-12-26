@@ -1641,6 +1641,9 @@ fn capability(name: &'static str) -> Capability {
         "bedrock-runtime" => {
             "Deterministic InvokeModel, Converse & ConverseStream mock/chaos runtime"
         }
+        "apigateway" => {
+            "REST API v1 control plane, API keys/usage plans & live /_user_request_ execution"
+        }
         _ => "partial AWS compatibility; see service capability documentation",
     };
     Capability {

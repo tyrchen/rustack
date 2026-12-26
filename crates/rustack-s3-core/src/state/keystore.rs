@@ -824,6 +824,7 @@ mod tests {
             checksum: None,
             parts_count: None,
             part_etags: Vec::new(),
+            part_sizes: Vec::new(),
         }
     }
 

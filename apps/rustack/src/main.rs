@@ -31,6 +31,7 @@
 //! | `RUST_LOG` | *(unset)* | Fine-grained tracing filter (overrides `LOG_LEVEL`) |
 //! | `RUSTACK_SNAPSHOT_DIR` | `.rustack/snapshots` | Snapshot storage root |
 
+mod apigateway_v1;
 mod bedrock;
 mod cli_tools;
 mod cognito;
@@ -423,7 +424,7 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                 target_rps,
             }))
         }
-        "chaos" => {
+        "chaos" | "gameday" => {
             if rest.first().map(String::as_str) != Some("run") {
                 return Some(CliAction::UnknownFlag(
                     "chaos requires `run <scenario.yaml>` or `run --preset <name>`".to_owned(),
@@ -1023,7 +1024,8 @@ const fn is_service_compiled_in(id: rustack_core::ServiceId) -> bool {
         ServiceId::CognitoIdp
         | ServiceId::Fis
         | ServiceId::Scheduler
-        | ServiceId::BedrockRuntime => true,
+        | ServiceId::BedrockRuntime
+        | ServiceId::ApiGateway => true,
     }
 }
 
@@ -1351,7 +1353,10 @@ fn build_services_with_runtime(
         let listen =
             settings::var("GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:4566".to_owned());
         let issuer_base = format!("http://{listen}");
-        let provider = Arc::new(cognito::RustackCognito::new(region, account, issuer_base));
+        let provider = Arc::new(
+            cognito::RustackCognito::new(region, account, issuer_base)
+                .with_faults(Arc::clone(faults)),
+        );
         workers.register_resettable(
             rustack_core::ServiceId::CognitoIdp,
             Arc::clone(&provider),
@@ -1389,13 +1394,16 @@ fn build_services_with_runtime(
         if let Some((_, ref kms)) = kms_provider_arc {
             let iam_enforce =
                 settings::var("RUSTACK_IAM_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("enforce"));
-            ssm = ssm.with_kms_crypto(Arc::new(kms_bridge::LocalKmsCryptoBridge::new(
-                Arc::clone(kms),
-                "alias/aws/ssm",
-                #[cfg(feature = "iam")]
-                workers.iam.clone(),
-                iam_enforce,
-            )));
+            ssm = ssm.with_kms_crypto(Arc::new(
+                kms_bridge::LocalKmsCryptoBridge::new(
+                    Arc::clone(kms),
+                    "alias/aws/ssm",
+                    #[cfg(feature = "iam")]
+                    workers.iam.clone(),
+                    iam_enforce,
+                )
+                .with_faults(Arc::clone(faults)),
+            ));
         }
         let ssm_provider = Arc::new(ssm);
         providers.register_ssm(Arc::clone(&ssm_provider));
@@ -1639,6 +1647,24 @@ fn build_services_with_runtime(
         )));
     }
 
+    // ----- Amazon API Gateway REST API v1 (register before S3 catch-all) -----
+    #[cfg_attr(not(feature = "lambda"), allow(unused_variables))]
+    let apigw_v1_provider: Option<Arc<apigateway_v1::RustackApiGatewayV1>> =
+        if is_enabled("apigateway") {
+            let provider = Arc::new(apigateway_v1::RustackApiGatewayV1::new());
+            workers.register_resettable(
+                rustack_core::ServiceId::ApiGateway,
+                Arc::clone(&provider),
+                apigateway_v1::RustackApiGatewayV1::reset,
+            );
+            services.push(Box::new(apigateway_v1::ApiGatewayV1ServiceRouter::new(
+                Arc::clone(&provider),
+            )));
+            Some(provider)
+        } else {
+            None
+        };
+
     // ----- Amazon Bedrock Runtime (deterministic GenAI mock + chaos runtime) -----
     if is_enabled("bedrock-runtime") {
         let bedrock_provider = Arc::new(bedrock::RustackBedrock::new());
@@ -1737,13 +1763,16 @@ fn build_services_with_runtime(
         if let Some((_, ref kms)) = kms_provider_arc {
             let iam_enforce =
                 settings::var("RUSTACK_IAM_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("enforce"));
-            sm = sm.with_kms_crypto(Arc::new(kms_bridge::LocalKmsCryptoBridge::new(
-                Arc::clone(kms),
-                "alias/aws/secretsmanager",
-                #[cfg(feature = "iam")]
-                workers.iam.clone(),
-                iam_enforce,
-            )));
+            sm = sm.with_kms_crypto(Arc::new(
+                kms_bridge::LocalKmsCryptoBridge::new(
+                    Arc::clone(kms),
+                    "alias/aws/secretsmanager",
+                    #[cfg(feature = "iam")]
+                    workers.iam.clone(),
+                    iam_enforce,
+                )
+                .with_faults(Arc::clone(faults)),
+            ));
         }
         let sm_provider = Arc::new(sm);
         workers.register_resettable(
@@ -1906,6 +1935,9 @@ fn build_services_with_runtime(
         #[cfg(feature = "s3")]
         if let Some(ref sink) = s3_event_sink {
             let _ = sink.lambda.set(Arc::clone(&lambda_provider));
+        }
+        if let Some(ref apigw_v1) = apigw_v1_provider {
+            apigw_v1.attach_lambda(Arc::clone(&lambda_provider));
         }
         providers.register_lambda(Arc::clone(&lambda_provider));
         workers.register_resettable(

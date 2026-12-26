@@ -130,6 +130,36 @@ fn dispatch(
             let output = provider.handle_update_continuous_backups(input)?;
             serialize(&output, &request_id)
         }
+        DynamoDBOperation::CreateBackup => {
+            let input = deserialize(body)?;
+            let output = provider.handle_create_backup(input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::DescribeBackup => {
+            let input = deserialize(body)?;
+            let output = provider.handle_describe_backup(input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::ListBackups => {
+            let input = deserialize(body)?;
+            let output = provider.handle_list_backups(input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::DeleteBackup => {
+            let input = deserialize(body)?;
+            let output = provider.handle_delete_backup(input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::RestoreTableFromBackup => {
+            let input = deserialize(body)?;
+            let output = provider.handle_restore_table_from_backup(input)?;
+            serialize(&output, &request_id)
+        }
+        DynamoDBOperation::RestoreTableToPointInTime => {
+            let input = deserialize(body)?;
+            let output = provider.handle_restore_table_to_point_in_time(input)?;
+            serialize(&output, &request_id)
+        }
         DynamoDBOperation::ListTables => {
             let input = deserialize(body)?;
             let output = provider.handle_list_tables(input)?;

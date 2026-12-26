@@ -619,3 +619,72 @@ pub struct DescribeLimitsInput {}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DescribeEndpointsInput {}
+
+// ---------------------------------------------------------------------------
+// Backup & Point-in-Time Recovery operations
+// ---------------------------------------------------------------------------
+
+/// Input for `CreateBackup`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CreateBackupInput {
+    /// Source table name.
+    pub table_name: String,
+    /// User-chosen backup name.
+    pub backup_name: String,
+}
+
+/// Input for `DescribeBackup`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DescribeBackupInput {
+    /// Backup ARN.
+    pub backup_arn: String,
+}
+
+/// Input for `ListBackups`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ListBackupsInput {
+    /// Optional table name filter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<String>,
+    /// Optional limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i32>,
+}
+
+/// Input for `DeleteBackup`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DeleteBackupInput {
+    /// Backup ARN to delete.
+    pub backup_arn: String,
+}
+
+/// Input for `RestoreTableFromBackup`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RestoreTableFromBackupInput {
+    /// Target new table name.
+    pub target_table_name: String,
+    /// Backup ARN to restore from.
+    pub backup_arn: String,
+}
+
+/// Input for `RestoreTableToPointInTime`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RestoreTableToPointInTimeInput {
+    /// Source table name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_table_name: Option<String>,
+    /// Target new table name.
+    pub target_table_name: String,
+    /// Restore to latest restorable time when `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_latest_restorable_time: Option<bool>,
+    /// Optional epoch-seconds restore timestamp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_date_time: Option<f64>,
+}

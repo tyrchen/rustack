@@ -460,6 +460,7 @@ fn translate_fis_action(
         start_after_ms: None,
         duration_ms,
         phase,
+        waveform: None,
         action,
     })
 }
