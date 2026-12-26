@@ -424,62 +424,131 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                 target_rps,
             }))
         }
-        "chaos" | "gameday" => {
-            if rest.first().map(String::as_str) != Some("run") {
-                return Some(CliAction::UnknownFlag(
-                    "chaos requires `run <scenario.yaml>` or `run --preset <name>`".to_owned(),
-                ));
-            }
-            let mut scenario_path = None;
-            let mut preset = None;
-            let mut endpoint = "http://127.0.0.1:4566".to_owned();
-            let mut admin_token = None;
-            let mut junit_path = None;
-            let mut markdown_path = None;
-            let mut i = 1;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--preset" if i + 1 < rest.len() => {
-                        preset = Some(rest[i + 1].clone());
-                        i += 2;
+        "chaos" | "gameday" => match rest.first().map(String::as_str) {
+            Some("run") => {
+                let mut scenario_path = None;
+                let mut preset = None;
+                let mut endpoint = "http://127.0.0.1:4566".to_owned();
+                let mut admin_token = None;
+                let mut junit_path = None;
+                let mut markdown_path = None;
+                let mut i = 1;
+                while i < rest.len() {
+                    match rest[i].as_str() {
+                        "--preset" if i + 1 < rest.len() => {
+                            preset = Some(rest[i + 1].clone());
+                            i += 2;
+                        }
+                        "--endpoint" if i + 1 < rest.len() => {
+                            endpoint.clone_from(&rest[i + 1]);
+                            i += 2;
+                        }
+                        "--admin-token" if i + 1 < rest.len() => {
+                            admin_token = Some(rest[i + 1].clone());
+                            i += 2;
+                        }
+                        "--junit" if i + 1 < rest.len() => {
+                            junit_path = Some(std::path::PathBuf::from(&rest[i + 1]));
+                            i += 2;
+                        }
+                        "--markdown" if i + 1 < rest.len() => {
+                            markdown_path = Some(std::path::PathBuf::from(&rest[i + 1]));
+                            i += 2;
+                        }
+                        other if !other.starts_with('-') && scenario_path.is_none() => {
+                            scenario_path = Some(std::path::PathBuf::from(other));
+                            i += 1;
+                        }
+                        other => return Some(CliAction::UnknownFlag(other.to_owned())),
                     }
-                    "--endpoint" if i + 1 < rest.len() => {
-                        endpoint.clone_from(&rest[i + 1]);
-                        i += 2;
-                    }
-                    "--admin-token" if i + 1 < rest.len() => {
-                        admin_token = Some(rest[i + 1].clone());
-                        i += 2;
-                    }
-                    "--junit" if i + 1 < rest.len() => {
-                        junit_path = Some(std::path::PathBuf::from(&rest[i + 1]));
-                        i += 2;
-                    }
-                    "--markdown" if i + 1 < rest.len() => {
-                        markdown_path = Some(std::path::PathBuf::from(&rest[i + 1]));
-                        i += 2;
-                    }
-                    other if !other.starts_with('-') && scenario_path.is_none() => {
-                        scenario_path = Some(std::path::PathBuf::from(other));
-                        i += 1;
-                    }
-                    other => return Some(CliAction::UnknownFlag(other.to_owned())),
                 }
+                if scenario_path.is_none() && preset.is_none() {
+                    return Some(CliAction::MissingFlagValue(
+                        "chaos run requires <scenario.yaml> or --preset <name>".to_owned(),
+                    ));
+                }
+                Some(CliAction::Subcommand(cli_tools::Subcommand::ChaosRun {
+                    scenario_path,
+                    preset,
+                    endpoint,
+                    admin_token,
+                    junit_path,
+                    markdown_path,
+                }))
             }
-            if scenario_path.is_none() && preset.is_none() {
-                return Some(CliAction::MissingFlagValue(
-                    "chaos run requires <scenario.yaml> or --preset <name>".to_owned(),
-                ));
+            Some("explore") => {
+                let mut workload = None;
+                let mut invariant = None;
+                let mut endpoint = "http://127.0.0.1:4566".to_owned();
+                let mut admin_token = None;
+                let mut faults = Vec::new();
+                let mut max_steps = 24usize;
+                let mut output_repro = None;
+                let mut i = 1;
+                while i < rest.len() {
+                    match rest[i].as_str() {
+                        "--workload" if i + 1 < rest.len() => {
+                            workload = Some(rest[i + 1].clone());
+                            i += 2;
+                        }
+                        "--invariant" if i + 1 < rest.len() => {
+                            invariant = Some(rest[i + 1].clone());
+                            i += 2;
+                        }
+                        "--endpoint" if i + 1 < rest.len() => {
+                            endpoint.clone_from(&rest[i + 1]);
+                            i += 2;
+                        }
+                        "--admin-token" if i + 1 < rest.len() => {
+                            admin_token = Some(rest[i + 1].clone());
+                            i += 2;
+                        }
+                        "--faults" if i + 1 < rest.len() => {
+                            faults = rest[i + 1]
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .collect();
+                            i += 2;
+                        }
+                        "--max-steps" if i + 1 < rest.len() => {
+                            max_steps = rest[i + 1].parse().unwrap_or(24);
+                            i += 2;
+                        }
+                        "--output-repro" if i + 1 < rest.len() => {
+                            output_repro = Some(std::path::PathBuf::from(&rest[i + 1]));
+                            i += 2;
+                        }
+                        other => return Some(CliAction::UnknownFlag(other.to_owned())),
+                    }
+                }
+                let Some(workload) = workload else {
+                    return Some(CliAction::MissingFlagValue(
+                        "chaos explore requires --workload <cmd>".to_owned(),
+                    ));
+                };
+                let Some(invariant) = invariant else {
+                    return Some(CliAction::MissingFlagValue(
+                        "chaos explore requires --invariant <cmd>".to_owned(),
+                    ));
+                };
+                Some(CliAction::Subcommand(cli_tools::Subcommand::ChaosExplore {
+                    workload,
+                    invariant,
+                    endpoint,
+                    admin_token,
+                    faults,
+                    max_steps,
+                    output_repro,
+                }))
             }
-            Some(CliAction::Subcommand(cli_tools::Subcommand::ChaosRun {
-                scenario_path,
-                preset,
-                endpoint,
-                admin_token,
-                junit_path,
-                markdown_path,
-            }))
-        }
+            _ => Some(CliAction::UnknownFlag(
+                "chaos requires `run <scenario.yaml>` / `run --preset <name>` or `explore \
+                 --workload <cmd> --invariant <cmd>`"
+                    .to_owned(),
+            )),
+        },
         "tls" => {
             if rest.first().map(String::as_str) != Some("trust") {
                 return Some(CliAction::UnknownFlag(
@@ -865,9 +934,9 @@ async fn serve(
                     continue;
                 }
                 let (permit, svc) = if let Ok(permit) = Arc::clone(&connections).try_acquire_owned() {
-                    (permit, service.clone())
+                    (permit, service.for_new_connection())
                 } else if let Ok(permit) = Arc::clone(&diagnostics).try_acquire_owned() {
-                    (permit, service.clone().health_only())
+                    (permit, service.for_new_connection().health_only())
                 } else {
                     warn!(peer = %peer_addr, "gateway rejected connection: business and diagnostic capacity both exhausted");
                     drop(stream);

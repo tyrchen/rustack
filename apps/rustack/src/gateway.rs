@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -84,6 +84,7 @@ pub(crate) struct GatewayService {
     budgets: RuntimeBudgets,
     state: Arc<RuntimeStatus>,
     control: Arc<ControlPlane>,
+    conn_requests: Arc<AtomicU64>,
     health_only: bool,
     admin_only: bool,
 }
@@ -116,9 +117,18 @@ impl GatewayService {
                 workers,
             }),
             control,
+            conn_requests: Arc::new(AtomicU64::new(0)),
             health_only: false,
             admin_only: false,
         }
+    }
+
+    /// Clone this gateway service with a fresh per-TCP-connection request sequence counter
+    /// (used for `StaleConnectionReset` Keep-Alive pool poisoning).
+    pub(crate) fn for_new_connection(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.conn_requests = Arc::new(AtomicU64::new(0));
+        cloned
     }
 
     pub(crate) fn with_budgets(mut self, budgets: RuntimeBudgets) -> Self {
@@ -415,9 +425,16 @@ impl Service<http::Request<Incoming>> for GatewayService {
             }
         }
 
+        let in_flight_guard = self.control.faults.enter_in_flight();
+
         // Evaluate physics latency and chaos fault action (both zero-cost when idle).
+        let conn_req_seq = if self.control.faults.has_active_rules() {
+            self.conn_requests.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            0
+        };
         let (physics_delay_us, injected_fault) = match meta.as_ref() {
-            Some(m) => self.evaluate_middleware(m),
+            Some(m) => self.evaluate_middleware(m, conn_req_seq),
             None => (0, None),
         };
 
@@ -439,6 +456,7 @@ impl Service<http::Request<Incoming>> for GatewayService {
             let mut resp = Response::new(gateway_body_from_string(""));
             *resp.status_mut() = StatusCode::BAD_REQUEST;
             return Box::pin(async move {
+                drop(in_flight_guard);
                 Ok(wrap_response_body(
                     resp,
                     &budget,
@@ -470,6 +488,7 @@ impl Service<http::Request<Incoming>> for GatewayService {
                 );
             }
             return Box::pin(async move {
+                drop(in_flight_guard);
                 drop(permit);
                 Ok(response)
             });
@@ -503,6 +522,7 @@ impl Service<http::Request<Incoming>> for GatewayService {
                 );
             }
             return Box::pin(async move {
+                drop(in_flight_guard);
                 drop(permit);
                 Ok(response)
             });
@@ -537,6 +557,7 @@ impl Service<http::Request<Incoming>> for GatewayService {
                 );
             }
             return Box::pin(async move {
+                drop(in_flight_guard);
                 drop(permit);
                 Ok(response)
             });
@@ -652,6 +673,7 @@ impl Service<http::Request<Incoming>> for GatewayService {
                     telemetry.as_ref(),
                 );
             }
+            drop(in_flight_guard);
             Ok(wrap_response_body(
                 response,
                 &budget,
@@ -714,7 +736,11 @@ impl GatewayService {
         None
     }
 
-    fn evaluate_middleware(&self, meta: &RequestMeta) -> (u64, Option<FaultAction>) {
+    fn evaluate_middleware(
+        &self,
+        meta: &RequestMeta,
+        conn_req_seq: u64,
+    ) -> (u64, Option<FaultAction>) {
         let mut delay_us = 0u64;
         if self.control.physics.is_active() {
             if meta.service == "dynamodb" {
@@ -764,7 +790,23 @@ impl GatewayService {
                 region: meta.region.as_deref(),
                 az: meta.az.as_deref(),
             };
-            self.control.faults.evaluate_gateway(&ctx)
+            if let Some(region_fault) = self
+                .control
+                .faults
+                .evaluate_region_fault(&ctx, meta.is_write)
+            {
+                Some(region_fault)
+            } else if self
+                .control
+                .faults
+                .evaluate_stale_connection_reset(&ctx, conn_req_seq)
+            {
+                Some(FaultAction::TcpReset)
+            } else if let Some(meta_fault) = self.control.faults.evaluate_metastable(&ctx) {
+                Some(meta_fault)
+            } else {
+                self.control.faults.evaluate_gateway(&ctx)
+            }
         } else {
             None
         };
@@ -954,7 +996,13 @@ fn extract_request_meta(
         None
     };
     let region = if iam_active || faults_active {
-        extract_sigv4_region(req)
+        req.headers()
+            .get("x-rustack-region")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(Box::from)
+            .or_else(|| extract_sigv4_region(req))
+            .or_else(|| Some(Box::from("us-east-1")))
     } else {
         None
     };
