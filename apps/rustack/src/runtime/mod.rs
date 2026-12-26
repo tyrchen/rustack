@@ -15,8 +15,11 @@ mod workers;
 )))]
 use std::future::{Ready, ready};
 use std::{
+    any::Any,
     collections::{BTreeMap, BTreeSet},
     fmt,
+    future::Future,
+    pin::Pin,
     sync::Arc,
 };
 
@@ -40,6 +43,100 @@ use tokio::runtime::Handle;
 pub(crate) use workers::EventSchedulerHandle;
 #[cfg(feature = "dynamodb")]
 pub(crate) use workers::TtlReaperHandle;
+
+/// Opaque type-erased in-memory snapshot payload for one service.
+pub(crate) type SnapshotBlob = Arc<dyn Any + Send + Sync>;
+
+/// Boxed future returned by async hot-snapshot participants.
+pub(crate) type SnapshotBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Uniform lifecycle boundary for any service participating in microsecond
+/// in-memory hot snapshots (`/_rustack/snapshots/hot/{name}/take|restore`).
+pub(crate) trait HotSnapshotParticipant: Send + Sync {
+    fn service_id(&self) -> ServiceId;
+    fn capture(&self) -> SnapshotBoxFuture<'_, Result<SnapshotBlob>>;
+    fn restore(&self, blob: SnapshotBlob) -> SnapshotBoxFuture<'_, Result<()>>;
+}
+
+struct SyncHotSnapshotAdapter<T, S> {
+    service_id: ServiceId,
+    provider: Arc<T>,
+    export_fn: fn(&T) -> S,
+    import_fn: fn(&T, S),
+}
+
+impl<T, S> HotSnapshotParticipant for SyncHotSnapshotAdapter<T, S>
+where
+    T: Send + Sync + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    fn service_id(&self) -> ServiceId {
+        self.service_id
+    }
+
+    fn capture(&self) -> SnapshotBoxFuture<'_, Result<SnapshotBlob>> {
+        let snap = (self.export_fn)(self.provider.as_ref());
+        Box::pin(async move { Ok(Arc::new(snap) as SnapshotBlob) })
+    }
+
+    fn restore(&self, blob: SnapshotBlob) -> SnapshotBoxFuture<'_, Result<()>> {
+        let id = self.service_id;
+        let result = blob
+            .downcast_ref::<S>()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("hot snapshot type mismatch for service '{id}'"));
+        match result {
+            Ok(snap) => {
+                (self.import_fn)(self.provider.as_ref(), snap);
+                Box::pin(async { Ok(()) })
+            }
+            Err(err) => Box::pin(async move { Err(err) }),
+        }
+    }
+}
+
+#[cfg(feature = "stepfunctions")]
+pub(crate) struct StepFunctionsHotSnapshotParticipant {
+    api: Arc<crate::stepfunctions_api::StepFunctionsApi>,
+}
+
+#[cfg(feature = "stepfunctions")]
+impl StepFunctionsHotSnapshotParticipant {
+    pub(crate) const fn new(api: Arc<crate::stepfunctions_api::StepFunctionsApi>) -> Self {
+        Self { api }
+    }
+}
+
+#[cfg(feature = "stepfunctions")]
+impl HotSnapshotParticipant for StepFunctionsHotSnapshotParticipant {
+    fn service_id(&self) -> ServiceId {
+        ServiceId::StepFunctions
+    }
+
+    fn capture(&self) -> SnapshotBoxFuture<'_, Result<SnapshotBlob>> {
+        Box::pin(async move {
+            let machines = self
+                .api
+                .export_hot_snapshot()
+                .await
+                .map_err(|err| anyhow::anyhow!(err))?;
+            Ok(Arc::new(machines) as SnapshotBlob)
+        })
+    }
+
+    fn restore(&self, blob: SnapshotBlob) -> SnapshotBoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let machines = blob
+                .downcast_ref::<Vec<rustack_stepfunctions_core::MachineSnapshot>>()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("stepfunctions hot snapshot type mismatch"))?;
+            self.api
+                .import_hot_snapshot(machines)
+                .await
+                .map_err(|err| anyhow::anyhow!(err))
+        })
+    }
+}
 
 /// Zero-boilerplate adapter binding any `Arc<T>` service provider to the
 /// [`ResettableService`] lifecycle boundary.
@@ -67,6 +164,9 @@ pub(crate) struct RuntimeWorkers {
     /// Typed resettable service registry closing `POST /_rustack/admin/reset`
     /// across every stateful AWS service.
     pub(crate) resettables: Vec<Arc<dyn ResettableService>>,
+    /// Uniform in-memory hot-snapshot participants closing
+    /// `/_rustack/snapshots/hot/{name}/take|restore` across all 31 stateful services.
+    pub(crate) hot_snapshot_participants: Vec<Arc<dyn HotSnapshotParticipant>>,
     #[cfg(feature = "stepfunctions")]
     pub(crate) workflows: Option<crate::workflows::WorkflowStatus>,
     #[cfg(feature = "dynamodb")]
@@ -100,16 +200,17 @@ pub(crate) struct RuntimeWorkers {
     #[cfg(feature = "secretsmanager")]
     pub(crate) secretsmanager:
         Option<Arc<rustack_secretsmanager_core::provider::RustackSecretsManager>>,
-    pub(crate) cognito: Option<Arc<crate::cognito::RustackCognito>>,
-    pub(crate) scheduler: Option<Arc<crate::scheduler::RustackScheduler>>,
-    pub(crate) bedrock: Option<Arc<crate::bedrock::RustackBedrock>>,
-    pub(crate) firehose: Option<Arc<crate::firehose::RustackFirehose>>,
-    pub(crate) pipes: Option<Arc<crate::pipes::RustackPipes>>,
-    pub(crate) appconfig: Option<Arc<crate::appconfig::RustackAppConfig>>,
-    pub(crate) xray: Option<Arc<crate::xray::RustackXRay>>,
-    pub(crate) route53: Option<Arc<crate::route53::RustackRoute53>>,
-    pub(crate) cognito_identity: Option<Arc<crate::cognito_identity::RustackCognitoIdentity>>,
-    pub(crate) bedrock_agent: Option<Arc<crate::bedrock_agent::RustackBedrockAgent>>,
+    pub(crate) cognito: Option<Arc<crate::services::cognito::RustackCognito>>,
+    pub(crate) scheduler: Option<Arc<crate::services::scheduler::RustackScheduler>>,
+    pub(crate) bedrock: Option<Arc<crate::services::bedrock::RustackBedrock>>,
+    pub(crate) firehose: Option<Arc<crate::services::firehose::RustackFirehose>>,
+    pub(crate) pipes: Option<Arc<crate::services::pipes::RustackPipes>>,
+    pub(crate) appconfig: Option<Arc<crate::services::appconfig::RustackAppConfig>>,
+    pub(crate) xray: Option<Arc<crate::services::xray::RustackXRay>>,
+    pub(crate) route53: Option<Arc<crate::services::route53::RustackRoute53>>,
+    pub(crate) cognito_identity:
+        Option<Arc<crate::services::cognito_identity::RustackCognitoIdentity>>,
+    pub(crate) bedrock_agent: Option<Arc<crate::services::bedrock_agent::RustackBedrockAgent>>,
     pub(crate) hot_snapshots: tokio::sync::Mutex<BTreeMap<String, HotSnapshotEntry>>,
 }
 
@@ -149,6 +250,35 @@ pub(crate) struct WorkerDiagnostics {
 }
 
 impl RuntimeWorkers {
+    /// Register a synchronous stateful service provider into in-memory hot snapshots.
+    pub(crate) fn register_hot_snapshot<T, S>(
+        &mut self,
+        service_id: ServiceId,
+        provider: Arc<T>,
+        export_fn: fn(&T) -> S,
+        import_fn: fn(&T, S),
+    ) where
+        T: Send + Sync + 'static,
+        S: Clone + Send + Sync + 'static,
+    {
+        self.hot_snapshot_participants
+            .push(Arc::new(SyncHotSnapshotAdapter {
+                service_id,
+                provider,
+                export_fn,
+                import_fn,
+            }));
+    }
+
+    /// Register a custom async hot-snapshot participant.
+    #[cfg(feature = "stepfunctions")]
+    pub(crate) fn register_async_hot_snapshot(
+        &mut self,
+        participant: Arc<dyn HotSnapshotParticipant>,
+    ) {
+        self.hot_snapshot_participants.push(participant);
+    }
+
     /// Register a stateful service provider into the typed [`ResettableService`]
     /// closure so `POST /_rustack/admin/reset` and `GET /_rustack/lifecycle`
     /// observe it uniformly.

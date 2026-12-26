@@ -132,6 +132,13 @@ impl CronField {
 }
 
 /// Stateful pure-Rust `EventBridge` Scheduler provider.
+/// In-memory hot snapshot of EventBridge Scheduler state.
+#[derive(Debug, Clone)]
+pub(crate) struct SchedulerSnapshot {
+    groups: Vec<(String, ScheduleGroupRecord)>,
+    schedules: Vec<((String, String), ScheduleRecord)>,
+}
+
 pub(crate) struct RustackScheduler {
     region: String,
     account_id: String,
@@ -194,6 +201,32 @@ impl RustackScheduler {
         self.schedules.clear();
         self.groups.clear();
         self.seed_default_group();
+    }
+
+    pub(crate) fn export_snapshot(&self) -> SchedulerSnapshot {
+        SchedulerSnapshot {
+            groups: self
+                .groups
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            schedules: self
+                .schedules
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn import_snapshot(&self, snapshot: SchedulerSnapshot) {
+        self.schedules.clear();
+        self.groups.clear();
+        for (k, v) in snapshot.groups {
+            self.groups.insert(k, v);
+        }
+        for (k, v) in snapshot.schedules {
+            self.schedules.insert(k, v);
+        }
     }
 
     fn seed_default_group(&self) {

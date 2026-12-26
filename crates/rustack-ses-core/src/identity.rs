@@ -71,6 +71,23 @@ impl IdentityStore {
         self.identities.clear();
     }
 
+    /// Export all stored identities.
+    #[must_use]
+    pub fn export_entries(&self) -> Vec<(String, IdentityRecord)> {
+        self.identities
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect()
+    }
+
+    /// Replace stored identities from a snapshot.
+    pub fn import_entries(&self, entries: Vec<(String, IdentityRecord)>) {
+        self.clear();
+        for (k, v) in entries {
+            self.identities.insert(k, v);
+        }
+    }
+
     /// Add an email identity. Auto-verifies in local dev mode.
     #[must_use]
     pub fn verify_email(&self, email: &str) -> IdentityRecord {

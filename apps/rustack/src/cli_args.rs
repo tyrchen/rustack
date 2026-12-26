@@ -386,6 +386,8 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
             };
             let mut endpoint = "http://127.0.0.1:4566".to_owned();
             let mut speed = 1.0f64;
+            let mut save_baseline = None;
+            let mut diff_baseline = None;
             let mut i = 1;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -397,6 +399,14 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                         speed = rest[i + 1].parse().unwrap_or(1.0);
                         i += 2;
                     }
+                    "--save-baseline" if i + 1 < rest.len() => {
+                        save_baseline = Some(std::path::PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    "--diff-baseline" if i + 1 < rest.len() => {
+                        diff_baseline = Some(std::path::PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
                     other => return Some(CliAction::UnknownFlag(other.to_owned())),
                 }
             }
@@ -404,6 +414,8 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                 trace_path: std::path::PathBuf::from(trace),
                 endpoint,
                 speed,
+                save_baseline,
+                diff_baseline,
             }))
         }
         _ => None,

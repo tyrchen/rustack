@@ -103,6 +103,14 @@ pub(crate) struct BedrockRuleRecord {
 }
 
 /// Stateful pure-Rust Amazon Bedrock Runtime provider.
+/// In-memory hot snapshot of Bedrock Runtime programmable rules and counters.
+#[derive(Debug, Clone)]
+pub(crate) struct BedrockSnapshot {
+    rules: Vec<BedrockRuleRecord>,
+    total_invocations: u64,
+    throttled_invocations: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct RustackBedrock {
     rules: RwLock<Vec<BedrockRuleRecord>>,
@@ -162,6 +170,31 @@ impl RustackBedrock {
         guard.clear();
         self.total_invocations.store(0, Ordering::Relaxed);
         self.throttled_invocations.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn export_snapshot(&self) -> BedrockSnapshot {
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        BedrockSnapshot {
+            rules,
+            total_invocations: self.total_invocations.load(Ordering::Relaxed),
+            throttled_invocations: self.throttled_invocations.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn import_snapshot(&self, snapshot: BedrockSnapshot) {
+        let mut guard = self
+            .rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = snapshot.rules;
+        self.total_invocations
+            .store(snapshot.total_invocations, Ordering::Relaxed);
+        self.throttled_invocations
+            .store(snapshot.throttled_invocations, Ordering::Relaxed);
     }
 
     fn match_rule(&self, model_id: &str, prompt: &str) -> Option<BedrockRuleSpec> {

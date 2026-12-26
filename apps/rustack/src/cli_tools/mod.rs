@@ -77,11 +77,13 @@ pub(crate) enum Subcommand {
         output_repro: Option<PathBuf>,
     },
     /// Replay a recorded JSONL request trace (with `X-Amz-Target` and body)
-    /// against a target Rustack endpoint.
+    /// against a target Rustack endpoint, optionally saving or diffing a baseline.
     Replay {
         trace_path: PathBuf,
         endpoint: String,
         speed: f64,
+        save_baseline: Option<PathBuf>,
+        diff_baseline: Option<PathBuf>,
     },
     /// Generate a local TLS certificate + key and print OS/SDK trust instructions.
     TlsTrust { dir: PathBuf },
@@ -181,7 +183,18 @@ pub(crate) async fn run_subcommand(cmd: Subcommand) -> Result<()> {
             trace_path,
             endpoint,
             speed,
-        } => run_replay(&trace_path, &endpoint, speed).await,
+            save_baseline,
+            diff_baseline,
+        } => {
+            run_replay(
+                &trace_path,
+                &endpoint,
+                speed,
+                save_baseline.as_deref(),
+                diff_baseline.as_deref(),
+            )
+            .await
+        }
         Subcommand::TlsTrust { dir } => run_tls_trust(&dir).await,
         Subcommand::Deploy {
             template_path,

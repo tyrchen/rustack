@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    cognito::RustackCognito,
     service::{GatewayBody, ServiceRouter, gateway_body_from_string},
+    services::cognito::RustackCognito,
 };
 
 const MAX_COG_IDENTITY_BODY_BYTES: usize = 1024 * 1024;

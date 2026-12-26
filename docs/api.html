@@ -26,7 +26,7 @@
             </svg>
             <span>Rustack</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.20.0</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.21.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
@@ -85,7 +85,7 @@
                 <tr><td><code>rustack chaos run &lt;scenario.yaml&gt; | --preset &lt;name&gt; [--junit out.xml] [--markdown out.md]</code></td><td>Execute declarative chaos drills or golden presets (<code>hot-partition</code>, <code>az-brownout</code>, <code>kms-blast-radius</code>, <code>ramp-up-circuit-breaker</code>, <code>barrier-race</code>, <code>credential-expiry-storm</code>, <code>sqs-duplicate-storm</code>) and assert Resilience Scorecard &amp; business invariants. Also aliased as <code>rustack gameday run</code>.</td></tr>
                 <tr><td><code>rustack chaos explore --workload &lt;cmd&gt; --invariant &lt;cmd&gt; [--faults post_exec_500,credential_expiry,sqs_duplicate] [--combo-size 2] [--shrink] [--output-repro repro.json]</code></td><td>Deterministic fault-cutpoint explorer 2.0: snapshots state, records AWS steps, explores single/multi-fault semantic cutpoints with Delta-Debugging shrinking, and exports minimal repro bundles on invariant violation.</td></tr>
                 <tr><td><code>rustack deploy &lt;stack.yaml&gt; [--snapshot baseline]</code></td><td>Provision declarative AWS resources directly against Rustack and optionally capture a named snapshot.</td></tr>
-                <tr><td><code>rustack replay &lt;trace.jsonl&gt; [--speed 1.0]</code></td><td>Replay recorded AWS JSONL traffic traces for regression testing.</td></tr>
+                <tr><td><code>rustack replay &lt;trace.jsonl&gt; [--speed 1.0] [--save-baseline base.json] [--diff-baseline base.json]</code></td><td>Replay recorded AWS JSONL traffic traces with deterministic baseline save/diff CI regression gating.</td></tr>
                 <tr><td><code>rustack tls trust [--dir .rustack/tls]</code></td><td>Generate a local self-signed TLS cert + key with OS/SDK trust setup instructions.</td></tr>
               </tbody>
             </table>
@@ -117,7 +117,7 @@
                 <tr><td><code>GET /_rustack/chaos/scorecard</code> · <code>POST .../reset</code></td><td>Quantitative Resilience Scorecard (<code>resilienceScore</code>, <code>grade</code>, <code>retryAmplificationRatio</code>, recommendations).</td></tr>
                 <tr><td><code>GET /_rustack/clock</code> · <code>POST /_rustack/clock/{advance|freeze|resume|reset}</code></td><td>Deterministic virtual time-travel across all 33 services (with optional <code>reapTtl: true</code>).</td></tr>
                 <tr><td><code>GET/PUT /_rustack/physics</code> · <code>GET /_rustack/physics/hot-partitions</code></td><td>Configure AWS Physics profiles / custom per-partition WCU/RCU budgets and inspect live hot-partition throttles.</td></tr>
-                <tr><td><code>POST /_rustack/snapshots/hot/{name}/{take|restore}</code> · <code>GET .../{a}/diff/{b}</code></td><td>Microsecond in-memory hot snapshots across 11 core stateful services (DynamoDB, Streams, S3, SSM, SQS, IAM, Lambda, Secrets Manager, Route 53, Bedrock Agent, Cognito Identity) and structural state diffing.</td></tr>
+                <tr><td><code>POST /_rustack/snapshots/hot/{name}/{take|restore}</code> · <code>GET .../{a}/diff/{b}</code></td><td>Microsecond in-memory hot snapshots across all 31 stateful AWS services and structural state diffing.</td></tr>
                 <tr><td><code>GET /_rustack/finops/{report|what-if|diff}</code> · <code>POST .../baseline</code></td><td>Live 30-day projected AWS USD bill attribution, baseline regression diff, and What-If optimizer.</td></tr>
                 <tr><td><code>PUT /_rustack/iam/mode</code> · <code>GET /_rustack/iam/audit</code></td><td>Switch IAM enforcement (<code>off</code>/<code>audit</code>/<code>enforce</code>) and export auto-synthesized Least-Privilege IAM policies.</td></tr>
                 <tr><td><code>POST/GET/DELETE /_rustack/bedrock/rules</code></td><td>Program deterministic Bedrock 2.0 responses, <code>toolUse</code> payloads, and AI Agent chaos rules.</td></tr>

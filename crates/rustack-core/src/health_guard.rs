@@ -8,7 +8,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -16,6 +16,7 @@ use std::{
 use serde::Serialize;
 
 const PROBE_INTERVAL_MS: u64 = 250;
+const STALL_WINDOW_SLOTS: usize = 16; // 16 * 250ms = 4s rolling window
 const STALL_THRESHOLD_US: u64 = 50_000; // 50 ms Tokio wake-up overshoot
 const FD_WARNING_THRESHOLD: u64 = 4_096;
 
@@ -25,7 +26,9 @@ const FD_WARNING_THRESHOLD: u64 = 4_096;
 pub struct HealthGuardSnapshot {
     /// Most recent Tokio timer wake-up overshoot in microseconds.
     pub scheduler_stall_us: u64,
-    /// Peak Tokio timer overshoot observed since startup or reset.
+    /// Peak Tokio timer overshoot observed within the rolling 4-second window.
+    pub window_max_scheduler_stall_us: u64,
+    /// Lifetime peak Tokio timer overshoot observed since startup or reset.
     pub max_scheduler_stall_us: u64,
     /// Current count of open file descriptors (best-effort, `0` if unavailable).
     pub open_fds: u64,
@@ -44,6 +47,8 @@ pub struct HealthGuardSnapshot {
 pub struct BenchmarkHealthGuard {
     scheduler_stall_us: AtomicU64,
     max_scheduler_stall_us: AtomicU64,
+    recent_stalls: [AtomicU64; STALL_WINDOW_SLOTS],
+    recent_cursor: AtomicUsize,
     open_fds: AtomicU64,
     spill_active: AtomicBool,
 }
@@ -65,6 +70,8 @@ impl BenchmarkHealthGuard {
         self.scheduler_stall_us.store(stall_us, Ordering::Relaxed);
         self.max_scheduler_stall_us
             .fetch_max(stall_us, Ordering::Relaxed);
+        let slot = self.recent_cursor.fetch_add(1, Ordering::Relaxed) % STALL_WINDOW_SLOTS;
+        self.recent_stalls[slot].store(stall_us, Ordering::Relaxed);
     }
 
     /// Refresh open file-descriptor count asynchronously without blocking Tokio workers.
@@ -74,10 +81,14 @@ impl BenchmarkHealthGuard {
         }
     }
 
-    /// Reset peak stall counters (e.g. on `/_rustack/admin/reset`).
+    /// Reset peak stall counters and rolling window (e.g. on `/_rustack/admin/reset`).
     pub fn reset(&self) {
         self.scheduler_stall_us.store(0, Ordering::Relaxed);
         self.max_scheduler_stall_us.store(0, Ordering::Relaxed);
+        for slot in &self.recent_stalls {
+            slot.store(0, Ordering::Relaxed);
+        }
+        self.recent_cursor.store(0, Ordering::Relaxed);
         self.spill_active.store(false, Ordering::Release);
     }
 
@@ -86,6 +97,12 @@ impl BenchmarkHealthGuard {
     pub fn snapshot(&self, internal_overload_total: u64) -> HealthGuardSnapshot {
         let stall_us = self.scheduler_stall_us.load(Ordering::Relaxed);
         let max_stall_us = self.max_scheduler_stall_us.load(Ordering::Relaxed);
+        let window_max_stall_us = self
+            .recent_stalls
+            .iter()
+            .map(|slot| slot.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0);
         let open_fds = self.open_fds.load(Ordering::Relaxed);
         let spill_active = self.spill_active.load(Ordering::Acquire)
             || crate::memory_governor::GlobalMemoryGovernor::global()
@@ -94,7 +111,7 @@ impl BenchmarkHealthGuard {
                 > 0;
 
         let mut reasons = Vec::new();
-        if max_stall_us > STALL_THRESHOLD_US {
+        if window_max_stall_us > STALL_THRESHOLD_US {
             reasons.push("tokio_scheduler_stall_exceeded_50ms");
         }
         if internal_overload_total > 0 {
@@ -109,6 +126,7 @@ impl BenchmarkHealthGuard {
 
         HealthGuardSnapshot {
             scheduler_stall_us: stall_us,
+            window_max_scheduler_stall_us: window_max_stall_us,
             max_scheduler_stall_us: max_stall_us,
             open_fds,
             spill_active,
@@ -172,7 +190,18 @@ mod tests {
         assert!(stalled.benchmark_distorted);
         assert_eq!(stalled.reasons.len(), 2);
 
+        // After 16 clean ticks (4s rolling window), the transient startup stall ages out
+        // while lifetime max_scheduler_stall_us stays preserved for diagnostics.
+        for _ in 0..STALL_WINDOW_SLOTS {
+            guard.record_stall_us(120);
+        }
+        let recovered = guard.snapshot(0);
+        assert!(!recovered.benchmark_distorted);
+        assert_eq!(recovered.window_max_scheduler_stall_us, 120);
+        assert_eq!(recovered.max_scheduler_stall_us, 75_000);
+
         guard.reset();
         assert!(!guard.snapshot(0).benchmark_distorted);
+        assert_eq!(guard.snapshot(0).max_scheduler_stall_us, 0);
     }
 }

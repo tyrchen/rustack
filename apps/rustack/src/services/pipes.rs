@@ -30,8 +30,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    firehose::RustackFirehose,
     service::{GatewayBody, ServiceRouter, gateway_body_from_string},
+    services::firehose::RustackFirehose,
 };
 
 const MAX_PIPES_BODY_BYTES: usize = 512 * 1024;
@@ -71,6 +71,12 @@ pub(crate) struct PipeSummary {
 }
 
 /// Pure-Rust Amazon `EventBridge` Pipes runtime provider.
+/// In-memory hot snapshot of EventBridge Pipes definitions.
+#[derive(Debug, Clone)]
+pub(crate) struct PipesSnapshot {
+    pipes: Vec<(String, PipeRecord)>,
+}
+
 pub(crate) struct RustackPipes {
     region: String,
     account_id: String,
@@ -139,6 +145,23 @@ impl RustackPipes {
     /// Clear all pipes (`POST /_rustack/admin/reset`).
     pub(crate) fn reset(&self) {
         self.pipes.clear();
+    }
+
+    pub(crate) fn export_snapshot(&self) -> PipesSnapshot {
+        PipesSnapshot {
+            pipes: self
+                .pipes
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn import_snapshot(&self, snapshot: PipesSnapshot) {
+        self.pipes.clear();
+        for (k, v) in snapshot.pipes {
+            self.pipes.insert(k, v);
+        }
     }
 
     /// Snapshot summary of all pipes for Inspector / Chaos Studio.

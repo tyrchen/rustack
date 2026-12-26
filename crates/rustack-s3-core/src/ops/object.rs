@@ -2329,6 +2329,16 @@ mod tests {
         ]
     }
 
+    fn s3_ver_op_strategy() -> impl proptest::strategy::Strategy<Value = (u8, Vec<u8>)> {
+        use proptest::prelude::*;
+        prop_oneof![
+            proptest::collection::vec(any::<u8>(), 0..24).prop_map(|b| (0u8, b)),
+            Just((1u8, Vec::new())),
+            Just((2u8, Vec::new())),
+            Just((3u8, Vec::new())),
+        ]
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
 
@@ -2476,6 +2486,114 @@ mod tests {
                             assert_eq!(&got, expected_body);
                         }
                         None => assert_eq!(res.unwrap_err().code, S3ErrorCode::NoSuchKey),
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn test_should_match_versioning_and_delete_marker_stack_model(
+            ops in proptest::collection::vec(s3_ver_op_strategy(), 1..24)
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let s3 = RustackS3::new(crate::S3Config::default());
+                s3.handle_create_bucket(rustack_s3_model::input::CreateBucketInput {
+                    bucket: "ver-prop".to_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+                s3.state.get_bucket("ver-prop").unwrap().enable_versioning();
+
+                // Stack of `(version_id, Option<bytes>)`, where `None` is a DeleteMarker.
+                let mut stack: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+
+                for (kind, payload) in ops {
+                    match kind {
+                        0 => {
+                            let out = s3
+                                .handle_put_object(PutObjectInput {
+                                    bucket: "ver-prop".to_owned(),
+                                    key: "doc".to_owned(),
+                                    body: Some(StreamingBlob::new(Bytes::from(payload.clone()))),
+                                    ..Default::default()
+                                })
+                                .await
+                                .unwrap();
+                            let vid = out.version_id.expect("version id on versioned bucket");
+                            stack.push((vid, Some(payload)));
+                        }
+                        1 => {
+                            let out = s3
+                                .handle_delete_object(DeleteObjectInput {
+                                    bucket: "ver-prop".to_owned(),
+                                    key: "doc".to_owned(),
+                                    ..Default::default()
+                                })
+                                .await
+                                .unwrap();
+                            assert_eq!(out.delete_marker, Some(true));
+                            let vid = out.version_id.expect("delete marker version id");
+                            stack.push((vid, None));
+                        }
+                        2 => {
+                            let res = s3
+                                .handle_get_object(GetObjectInput {
+                                    bucket: "ver-prop".to_owned(),
+                                    key: "doc".to_owned(),
+                                    ..Default::default()
+                                })
+                                .await;
+                            match stack.last() {
+                                Some((expected_vid, Some(expected_body))) => {
+                                    let out = res.unwrap();
+                                    assert_eq!(out.version_id.as_deref(), Some(expected_vid.as_str()));
+                                    let got = out.body.map(|b| b.data.to_vec()).unwrap_or_default();
+                                    assert_eq!(&got, expected_body);
+                                }
+                                Some((_, None)) | None => {
+                                    assert_eq!(res.unwrap_err().code, S3ErrorCode::NoSuchKey);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some((top_vid, _)) = stack.pop() {
+                                s3.handle_delete_object(DeleteObjectInput {
+                                    bucket: "ver-prop".to_owned(),
+                                    key: "doc".to_owned(),
+                                    version_id: Some(top_vid),
+                                    ..Default::default()
+                                })
+                                .await
+                                .unwrap();
+                            }
+                        }
+                    }
+                }
+
+                // Verify every historical non-marker version remains readable by explicit VersionId.
+                for (vid, body_opt) in &stack {
+                    let res = s3
+                        .handle_get_object(GetObjectInput {
+                            bucket: "ver-prop".to_owned(),
+                            key: "doc".to_owned(),
+                            version_id: Some(vid.clone()),
+                            ..Default::default()
+                        })
+                        .await;
+                    match body_opt {
+                        Some(expected) => {
+                            let out = res.unwrap();
+                            let got = out.body.map(|b| b.data.to_vec()).unwrap_or_default();
+                            assert_eq!(&got, expected);
+                        }
+                        None => {
+                            assert_eq!(res.unwrap_err().code, S3ErrorCode::MethodNotAllowed);
+                        }
                     }
                 }
             });

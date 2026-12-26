@@ -70,6 +70,14 @@ struct SamplingRuleRecord {
 
 /// Pure-Rust AWS X-Ray provider backed by in-memory segment storage and fused
 /// with the gateway's [`TraceStore`] for live service dependency graph generation.
+/// In-memory hot snapshot of AWS X-Ray segments and sampling rules.
+#[derive(Debug, Clone)]
+pub(crate) struct XRaySnapshot {
+    segments_by_trace: Vec<(String, Vec<StoredSegment>)>,
+    sampling_rules: Vec<(String, SamplingRuleRecord)>,
+    telemetry_records_total: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct RustackXRay {
     region: String,
@@ -124,6 +132,35 @@ impl RustackXRay {
         self.sampling_rules.clear();
         self.telemetry_records_total.store(0, Ordering::Relaxed);
         self.seed_default_sampling_rule();
+    }
+
+    pub(crate) fn export_snapshot(&self) -> XRaySnapshot {
+        XRaySnapshot {
+            segments_by_trace: self
+                .segments_by_trace
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            sampling_rules: self
+                .sampling_rules
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            telemetry_records_total: self.telemetry_records_total.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn import_snapshot(&self, snapshot: XRaySnapshot) {
+        self.segments_by_trace.clear();
+        self.sampling_rules.clear();
+        for (k, v) in snapshot.segments_by_trace {
+            self.segments_by_trace.insert(k, v);
+        }
+        for (k, v) in snapshot.sampling_rules {
+            self.sampling_rules.insert(k, v);
+        }
+        self.telemetry_records_total
+            .store(snapshot.telemetry_records_total, Ordering::Relaxed);
     }
 
     /// Summary metrics for `/_rustack/admin/stats` and Chaos Studio.

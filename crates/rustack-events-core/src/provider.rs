@@ -56,6 +56,7 @@ fn resolve_page_size(limit: Option<i32>) -> usize {
 // Internal state types
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
 struct EventBusState {
     name: String,
     arn: String,
@@ -65,6 +66,7 @@ struct EventBusState {
     rules: HashMap<String, RuleState>,
 }
 
+#[derive(Debug, Clone)]
 struct RuleState {
     name: String,
     arn: String,
@@ -87,6 +89,17 @@ type TargetState = Target;
 // ---------------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------------
+
+/// In-memory hot snapshot of EventBridge buses, rules, targets, and metadata.
+#[derive(Debug, Clone)]
+pub struct EventsSnapshot {
+    buses: Vec<(String, EventBusState)>,
+    archives: Vec<(String, serde_json::Value)>,
+    connections: Vec<(String, serde_json::Value)>,
+    api_destinations: Vec<(String, serde_json::Value)>,
+    endpoints: Vec<(String, serde_json::Value)>,
+    replays: Vec<(String, serde_json::Value)>,
+}
 
 /// The EventBridge provider. Manages event buses, rules, targets, and event
 /// routing using `DashMap` for concurrent access.
@@ -157,6 +170,71 @@ impl RustackEvents {
         self.endpoints.clear();
         self.replays.clear();
         self.create_default_bus();
+    }
+
+    /// Export an in-memory snapshot of all EventBridge buses, rules, and metadata.
+    #[must_use]
+    pub fn export_snapshot(&self) -> EventsSnapshot {
+        EventsSnapshot {
+            buses: self
+                .buses
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            archives: self
+                .archives
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            connections: self
+                .connections
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            api_destinations: self
+                .api_destinations
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            endpoints: self
+                .endpoints
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            replays: self
+                .replays
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    /// Restore EventBridge buses, rules, and metadata from a snapshot.
+    pub fn import_snapshot(&self, snapshot: EventsSnapshot) {
+        self.buses.clear();
+        self.archives.clear();
+        self.connections.clear();
+        self.api_destinations.clear();
+        self.endpoints.clear();
+        self.replays.clear();
+        for (k, v) in snapshot.buses {
+            self.buses.insert(k, v);
+        }
+        for (k, v) in snapshot.archives {
+            self.archives.insert(k, v);
+        }
+        for (k, v) in snapshot.connections {
+            self.connections.insert(k, v);
+        }
+        for (k, v) in snapshot.api_destinations {
+            self.api_destinations.insert(k, v);
+        }
+        for (k, v) in snapshot.endpoints {
+            self.endpoints.insert(k, v);
+        }
+        for (k, v) in snapshot.replays {
+            self.replays.insert(k, v);
+        }
     }
 
     /// Return cumulative delivery outcomes; API acceptance is not delivery success.
@@ -832,6 +910,25 @@ impl RustackEvents {
             return Err(EventsError::validation(format!(
                 "PutEvents supports a maximum of {MAX_PUT_EVENTS_ENTRIES} entries per request.",
             )));
+        }
+        if rustack_core::settings::is_strict_aws() {
+            const MAX_BATCH_BYTES: usize = 256 * 1024;
+            let total_bytes: usize = input
+                .entries
+                .iter()
+                .map(|e| {
+                    e.source.as_deref().map_or(0, str::len)
+                        + e.detail_type.as_deref().map_or(0, str::len)
+                        + e.detail.as_deref().map_or(0, str::len)
+                        + e.resources.iter().map(String::len).sum::<usize>()
+                })
+                .sum();
+            if total_bytes > MAX_BATCH_BYTES {
+                return Err(EventsError::validation(format!(
+                    "Total PutEvents request entry size ({total_bytes} bytes) exceeds AWS limit \
+                     of {MAX_BATCH_BYTES} bytes (256 KiB)."
+                )));
+            }
         }
 
         let mut result_entries = Vec::with_capacity(input.entries.len());

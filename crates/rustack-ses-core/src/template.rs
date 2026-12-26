@@ -47,6 +47,23 @@ impl TemplateStore {
         self.templates.clear();
     }
 
+    /// Export all stored templates.
+    #[must_use]
+    pub fn export_entries(&self) -> Vec<(String, StoredTemplate)> {
+        self.templates
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect()
+    }
+
+    /// Replace stored templates from a snapshot.
+    pub fn import_entries(&self, entries: Vec<(String, StoredTemplate)>) {
+        self.clear();
+        for (k, v) in entries {
+            self.templates.insert(k, v);
+        }
+    }
+
     /// Create a new template.
     ///
     /// # Errors

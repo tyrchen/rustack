@@ -83,6 +83,8 @@ pub enum RegistryCommand {
     Untag(StateMachineArn, Tags),
     /// Stop active executions and wipe all state machines, executions, and name claims.
     Reset,
+    /// Stop active executions, clear state, and restore a captured set of state machine snapshots.
+    ImportMachines(Vec<MachineSnapshot>),
 }
 impl fmt::Debug for RegistryCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -574,7 +576,7 @@ impl RegistryCommand {
             Self::Execution(arn) | Self::Stop(arn, _) | Self::Redrive(arn) => {
                 arn.machine().check(scope)
             }
-            Self::Machines | Self::Reset => Ok(()),
+            Self::Machines | Self::Reset | Self::ImportMachines(_) => Ok(()),
         }
     }
 }

@@ -188,7 +188,7 @@ struct ClientRecord {
     pool_id: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct UserPoolRecord {
     id: String,
     name: String,
@@ -200,6 +200,15 @@ struct UserPoolRecord {
     clients: HashMap<String, ClientRecord>,
     users: HashMap<String, UserRecord>,
     groups: HashMap<String, GroupRecord>,
+}
+
+/// In-memory hot snapshot of Cognito User Pools state.
+#[derive(Debug, Clone)]
+pub(crate) struct CognitoSnapshot {
+    pools: Vec<(String, UserPoolRecord)>,
+    client_to_pool: Vec<(String, String)>,
+    refresh_tokens: Vec<(String, (String, String, String))>,
+    revoked_tokens: Vec<String>,
 }
 
 /// Pure-Rust in-memory Amazon Cognito User Pools provider.
@@ -243,6 +252,47 @@ impl RustackCognito {
         self.client_to_pool.clear();
         self.refresh_tokens.clear();
         self.revoked_tokens.clear();
+    }
+
+    pub(crate) fn export_snapshot(&self) -> CognitoSnapshot {
+        CognitoSnapshot {
+            pools: self
+                .pools
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            client_to_pool: self
+                .client_to_pool
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            refresh_tokens: self
+                .refresh_tokens
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            revoked_tokens: self
+                .revoked_tokens
+                .iter()
+                .map(|e| e.key().clone())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn import_snapshot(&self, snapshot: CognitoSnapshot) {
+        self.reset();
+        for (k, v) in snapshot.pools {
+            self.pools.insert(k, v);
+        }
+        for (k, v) in snapshot.client_to_pool {
+            self.client_to_pool.insert(k, v);
+        }
+        for (k, v) in snapshot.refresh_tokens {
+            self.refresh_tokens.insert(k, v);
+        }
+        for k in snapshot.revoked_tokens {
+            self.revoked_tokens.insert(k, ());
+        }
     }
 
     /// Cryptographically verify an RS256 JWT issued by any local Cognito User Pool

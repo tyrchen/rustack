@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.21.0](https://github.com/tyrchen/rustack/compare/v0.20.0...v0.21.0) - 2026-12-26
+
+### Features
+
+- **Rustack V10 Architecture, Performance & Full-Closure Evolution (`clade:DES-516`)**:
+  - **Phase 0 — Deep Architecture Refactor & `< 2ms` In-Process Embedded Engine**:
+    - Organized all 12 built-in pure-Rust services into `apps/rustack/src/services/`, lifted server bootstrap into `rustack_cli` (`apps/rustack/src/server.rs`), and slimmed `apps/rustack/src/main.rs` to an 18-line thin entrypoint eliminating duplicate lib/bin compilation.
+    - Exported **`rustack_cli::embedded::InProcessRustack`** (`InProcessRustack::builder()...start().await`) for zero-subprocess, `< 2ms` in-process Rust tests with direct white-box + black-box access to `.endpoint()`, `.faults()`, `.physics()`, `.traces()`, `.lifecycle_report()`, `.reset()`, `.take_hot_snapshot()`, `.restore_hot_snapshot()`, and `.shutdown()`.
+  - **Phase 1 — O(1) Zero-Allocation Gateway & Rolling-Window `BenchmarkHealthGuard`**:
+    - Added L1-cache-resident `RouteDispatchTable` eliminating 33-router linear scans on AWS JSON (`X-Amz-Target`), SigV4 Query (`IAM`/`STS`/`SNS`/`SES`/`CloudWatch`), and S3 data-plane requests while preserving seamless fallback.
+    - Upgraded `BenchmarkHealthGuard` to a 16-slot (4-second) lock-free rolling window (`windowMaxSchedulerStallUs`), eliminating permanent false-positive `benchmarkDistorted: true` latching from transient startup jitter.
+  - **Phase 2 — 31/31 Full-Stack Hot Snapshots & `rustack replay --diff-baseline`**:
+    - Introduced uniform `HotSnapshotParticipant` registry and closed in-memory hot snapshots across **all 31/31 stateful services** (adding SNS, Step Functions, EventBridge, CloudWatch Logs, KMS, Kinesis, SES, API Gateway v1 & v2, CloudWatch Metrics/Alarms/Dashboards, STS, CloudFront, Cognito User Pools, FIS, Scheduler, Bedrock Runtime, Firehose, Pipes, AppConfig, and X-Ray).
+    - Upgraded `rustack replay` with `--save-baseline <file>` and `--diff-baseline <file>` for deterministic step-by-step HTTP status & AWS error regression gating in CI.
+  - **Phase 3 — `--strict-aws` 2.0 & Deep Stateful Model Checking**:
+    - Added zero-dependency SigV4 `X-Amz-Date` 15-minute `SimClock` skew enforcement (`403 RequestTimeTooSkewed`), S3 `ListObjects`/`ListObjectsV2` `MaxKeys <= 1000` capping, Lambda async `Event` 256 KiB payload limit, and EventBridge `PutEvents` 256 KiB total batch limit under `--strict-aws`.
+    - Expanded `proptest` stateful model checking to cover IAM Policy Evaluator (Explicit Deny > Allow & Implicit Deny invariants), S3 Versioning + DeleteMarker stack semantics, and DynamoDB Sparse GSI consistency.
+  - **Phase 4 — Verification & Docs**: Added `e2e_v10_architecture_perf_closure` suite bringing total black-box runtime E2E coverage to **1,621 passing tests** across 12 suites with 31/31 reset & hot-snapshot closure (`closed: true`, `closureGaps: []`).
+
 ## [0.20.0](https://github.com/tyrchen/rustack/compare/v0.19.0...v0.20.0) - 2026-12-26
 
 ### Features

@@ -1493,7 +1493,11 @@ impl RustackLambda {
         validate_invoke_payload(
             payload,
             if invocation_type == InvokeKind::Event {
-                1024 * 1024
+                if rustack_core::settings::is_strict_aws() {
+                    256 * 1024
+                } else {
+                    1024 * 1024
+                }
             } else {
                 MAX_SYNC_PAYLOAD
             },

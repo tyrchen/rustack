@@ -167,6 +167,17 @@ impl fmt::Debug for RustackSns {
     }
 }
 
+/// In-memory hot snapshot of all SNS topics, platform endpoints, and SMS attributes.
+#[derive(Debug, Clone)]
+pub struct SnsSnapshot {
+    topics: crate::state::TopicStoreSnapshot,
+    platform_apps: Vec<(String, PlatformApplicationRecord)>,
+    platform_endpoints: Vec<(String, PlatformEndpointRecord)>,
+    sms_attributes: HashMap<String, String>,
+    opted_out_numbers: HashSet<String>,
+    sandbox_phones: Vec<(String, SandboxPhoneRecord)>,
+}
+
 impl RustackSns {
     /// Create a new SNS provider.
     #[must_use]
@@ -198,6 +209,48 @@ impl RustackSns {
         self.sms_attributes.write().clear();
         self.opted_out_numbers.write().clear();
         self.sandbox_phones.clear();
+    }
+
+    /// Export an in-memory snapshot of all SNS state.
+    #[must_use]
+    pub fn export_snapshot(&self) -> SnsSnapshot {
+        SnsSnapshot {
+            topics: self.topics.export_snapshot(),
+            platform_apps: self
+                .platform_apps
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            platform_endpoints: self
+                .platform_endpoints
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            sms_attributes: self.sms_attributes.read().clone(),
+            opted_out_numbers: self.opted_out_numbers.read().clone(),
+            sandbox_phones: self
+                .sandbox_phones
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+        }
+    }
+
+    /// Restore all SNS topics, platform endpoints, and SMS settings from a snapshot.
+    pub fn import_snapshot(&self, snapshot: SnsSnapshot) {
+        self.reset();
+        self.topics.import_snapshot(snapshot.topics);
+        for (k, v) in snapshot.platform_apps {
+            self.platform_apps.insert(k, v);
+        }
+        for (k, v) in snapshot.platform_endpoints {
+            self.platform_endpoints.insert(k, v);
+        }
+        *self.sms_attributes.write() = snapshot.sms_attributes;
+        *self.opted_out_numbers.write() = snapshot.opted_out_numbers;
+        for (k, v) in snapshot.sandbox_phones {
+            self.sandbox_phones.insert(k, v);
+        }
     }
 
     /// Return cumulative target-attempt outcomes, including cancellation failures.

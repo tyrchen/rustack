@@ -507,6 +507,24 @@ impl State {
                 self.resources.machines.clear();
                 Ok(RegistryResult::Deleted)
             }
+            RegistryCommand::ImportMachines(machines) => {
+                let reason = crate::TaskFailure(crate::ExecutionFailure::fields(
+                    Some("Rustack.HotSnapshotRestore".to_owned()),
+                    Some("Execution stopped by hot snapshot restore".to_owned()),
+                ));
+                for entry in self.executions.records.values() {
+                    entry.record.handle.request_stop(reason.clone());
+                }
+                self.executions.records.clear();
+                self.executions.claims.clear();
+                self.resources.machines.clear();
+                for machine in machines {
+                    self.resources
+                        .machines
+                        .insert(machine.identity.arn.as_str().into(), machine.clone());
+                }
+                Ok(RegistryResult::Restored)
+            }
         }
     }
     fn list_executions(&self, arn: &StateMachineArn) -> Result<RegistryResult, RegistryError> {

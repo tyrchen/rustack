@@ -125,6 +125,15 @@ struct UsagePlanRecord {
 }
 
 /// Stateful pure-Rust Amazon API Gateway REST API v1 provider.
+/// In-memory hot snapshot of API Gateway REST API v1 state.
+#[derive(Debug, Clone)]
+pub(crate) struct ApiGatewayV1Snapshot {
+    apis: Vec<(String, RestApiRecord)>,
+    api_keys: Vec<(String, ApiKeyRecord)>,
+    usage_plans: Vec<(String, UsagePlanRecord)>,
+    key_usage_counts: Vec<(String, u64)>,
+}
+
 pub(crate) struct RustackApiGatewayV1 {
     apis: DashMap<String, RestApiRecord>,
     api_keys: DashMap<String, ApiKeyRecord>,
@@ -174,6 +183,47 @@ impl RustackApiGatewayV1 {
         self.api_keys.clear();
         self.usage_plans.clear();
         self.key_usage_counts.clear();
+    }
+
+    pub(crate) fn export_snapshot(&self) -> ApiGatewayV1Snapshot {
+        ApiGatewayV1Snapshot {
+            apis: self
+                .apis
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            api_keys: self
+                .api_keys
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            usage_plans: self
+                .usage_plans
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            key_usage_counts: self
+                .key_usage_counts
+                .iter()
+                .map(|e| (e.key().clone(), e.value().load(Ordering::Relaxed)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn import_snapshot(&self, snapshot: ApiGatewayV1Snapshot) {
+        self.reset();
+        for (k, v) in snapshot.apis {
+            self.apis.insert(k, v);
+        }
+        for (k, v) in snapshot.api_keys {
+            self.api_keys.insert(k, v);
+        }
+        for (k, v) in snapshot.usage_plans {
+            self.usage_plans.insert(k, v);
+        }
+        for (k, v) in snapshot.key_usage_counts {
+            self.key_usage_counts.insert(k, AtomicU64::new(v));
+        }
     }
 
     fn handle_control(&self, method: &Method, path: &str, body: &Value) -> (StatusCode, Value) {

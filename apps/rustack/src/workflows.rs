@@ -3,11 +3,6 @@
 use std::{error::Error, fmt, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use rustack_cli::stepfunctions_api::{ApiError, ApiLimits, ApiSupervisor, StepFunctionsApi};
-#[cfg(feature = "lambda")]
-use rustack_cli::stepfunctions_bridge::{
-    BridgeError, BridgeLimits, LambdaBridgeSupervisor, StepFunctionsLambdaBridge,
-};
 use rustack_core::settings::RuntimeBudgets;
 #[cfg(feature = "lambda")]
 use rustack_lambda_core::{executor::ExecutorBackend, provider::RustackLambda};
@@ -22,7 +17,14 @@ use rustack_stepfunctions_core::{
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::snapshot::workflows::{ArchiveSupervisor, WorkflowArchive};
+#[cfg(feature = "lambda")]
+use crate::stepfunctions_bridge::{
+    BridgeError, BridgeLimits, LambdaBridgeSupervisor, StepFunctionsLambdaBridge,
+};
+use crate::{
+    snapshot::workflows::{ArchiveSupervisor, WorkflowArchive},
+    stepfunctions_api::{ApiError, ApiLimits, ApiSupervisor, StepFunctionsApi},
+};
 
 /// Shared health reads never acquire business admission or unique controllers.
 #[derive(Debug, Clone)]
@@ -165,7 +167,7 @@ impl WorkflowRuntime {
         budgets: RuntimeBudgets,
         #[cfg(feature = "lambda")] provider: Option<Arc<RustackLambda>>,
         #[cfg(feature = "lambda")] aws_sdk: Option<
-            Arc<dyn rustack_cli::stepfunctions_bridge::AwsSdkTaskExecutor>,
+            Arc<dyn crate::stepfunctions_bridge::AwsSdkTaskExecutor>,
         >,
     ) -> Result<Self> {
         budgets.validate().context("validate workflow budgets")?;

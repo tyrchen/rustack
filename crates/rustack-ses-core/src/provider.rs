@@ -105,6 +105,14 @@ pub struct RustackSes {
     pub(crate) config: Arc<SesConfig>,
 }
 
+/// In-memory hot snapshot of SES identities, captured emails, and templates.
+#[derive(Debug, Clone)]
+pub struct SesSnapshot {
+    identities: Vec<(String, crate::identity::IdentityRecord)>,
+    emails: Vec<(String, crate::retrospection::SentEmail)>,
+    templates: Vec<(String, crate::template::StoredTemplate)>,
+}
+
 #[allow(clippy::needless_pass_by_value)]
 impl RustackSes {
     /// Create a new SES provider with the given configuration.
@@ -128,6 +136,24 @@ impl RustackSes {
         self.templates.clear();
         self.config_sets.clear();
         self.receipt_rules.clear();
+    }
+
+    /// Export an in-memory snapshot of SES identities, sent emails, and templates.
+    #[must_use]
+    pub fn export_snapshot(&self) -> SesSnapshot {
+        SesSnapshot {
+            identities: self.identities.export_entries(),
+            emails: self.emails.export_entries(),
+            templates: self.templates.export_entries(),
+        }
+    }
+
+    /// Restore SES identities, sent emails, and templates from a snapshot.
+    pub fn import_snapshot(&self, snapshot: SesSnapshot) {
+        self.reset();
+        self.identities.import_entries(snapshot.identities);
+        self.emails.import_entries(snapshot.emails);
+        self.templates.import_entries(snapshot.templates);
     }
 
     /// Get a reference to the email store for retrospection.

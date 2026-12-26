@@ -22,7 +22,7 @@ pub struct LocalTargetDelivery {
     #[cfg(feature = "kinesis")]
     kinesis: OnceLock<Arc<rustack_kinesis_core::provider::RustackKinesis>>,
     #[cfg(feature = "stepfunctions")]
-    stepfunctions: OnceLock<Arc<rustack_cli::stepfunctions_api::StepFunctionsApi>>,
+    stepfunctions: OnceLock<Arc<crate::stepfunctions_api::StepFunctionsApi>>,
     faults: Option<Arc<FaultRegistry>>,
 }
 impl LocalTargetDelivery {
@@ -69,7 +69,7 @@ impl LocalTargetDelivery {
 
     /// Attach a Step Functions API handle to enable `EventBridge → Step Functions` delivery.
     #[cfg(feature = "stepfunctions")]
-    pub fn attach_stepfunctions(&self, api: Arc<rustack_cli::stepfunctions_api::StepFunctionsApi>) {
+    pub fn attach_stepfunctions(&self, api: Arc<crate::stepfunctions_api::StepFunctionsApi>) {
         let _ = self.stepfunctions.set(api);
     }
 

@@ -87,6 +87,17 @@ pub struct RustackCloudWatch {
     config: Arc<CloudWatchConfig>,
 }
 
+/// In-memory hot snapshot of CloudWatch metrics, alarms, and dashboards.
+#[derive(Debug, Clone)]
+pub struct CloudWatchSnapshot {
+    metrics: Vec<(
+        crate::metric_store::MetricKey,
+        crate::metric_store::MetricSeries,
+    )>,
+    alarms: crate::alarm_store::AlarmStoreSnapshot,
+    dashboards: Vec<(String, crate::dashboard_store::DashboardRecord)>,
+}
+
 #[allow(clippy::needless_pass_by_value)] // Input structs are passed by value following AWS SDK conventions
 impl RustackCloudWatch {
     /// Create a new `RustackCloudWatch` provider with the given configuration.
@@ -120,6 +131,24 @@ impl RustackCloudWatch {
         self.insight_store.clear();
         self.anomaly_store.clear();
         self.metric_stream_store.clear();
+    }
+
+    /// Export an in-memory snapshot of CloudWatch metrics, alarms, and dashboards.
+    #[must_use]
+    pub fn export_snapshot(&self) -> CloudWatchSnapshot {
+        CloudWatchSnapshot {
+            metrics: self.metric_store.export_entries(),
+            alarms: self.alarm_store.export_snapshot(),
+            dashboards: self.dashboard_store.export_entries(),
+        }
+    }
+
+    /// Restore CloudWatch metrics, alarms, and dashboards from a snapshot.
+    pub fn import_snapshot(&self, snapshot: CloudWatchSnapshot) {
+        self.reset();
+        self.metric_store.import_entries(snapshot.metrics);
+        self.alarm_store.import_snapshot(snapshot.alarms);
+        self.dashboard_store.import_entries(snapshot.dashboards);
     }
 
     // ── Metric Data ──────────────────────────────────────────────────

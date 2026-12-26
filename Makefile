@@ -77,6 +77,7 @@ test-e2e:
 		--test e2e_v7_evolution \
 		--test e2e_v8_evolution \
 		--test e2e_v9_hardening \
+		--test e2e_v10_architecture_perf_closure \
 		-- --test-threads=8
 
 check-lifecycle:

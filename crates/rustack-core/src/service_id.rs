@@ -314,7 +314,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: true,
                     sim_clock_aware: false,
                     chaos_aware: true,
@@ -350,7 +350,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: true,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -368,7 +368,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: true,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -386,7 +386,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: true,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -404,7 +404,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: false,
                     chaos_aware: true,
@@ -422,7 +422,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: false,
                     chaos_aware: true,
@@ -458,7 +458,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: false,
                     chaos_aware: true,
@@ -476,7 +476,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: false,
                     chaos_aware: true,
@@ -512,7 +512,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: false,
                     chaos_aware: true,
@@ -548,7 +548,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -566,7 +566,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: false,
                     chaos_aware: true,
@@ -602,7 +602,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -620,7 +620,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -638,7 +638,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -656,7 +656,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -674,7 +674,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -692,7 +692,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -710,7 +710,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -728,7 +728,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: true,
                     chaos_aware: true,
@@ -746,7 +746,7 @@ impl ServiceId {
                 stateful: true,
                 lifecycle: LifecycleCapabilities {
                     resettable: true,
-                    hot_snapshot: false,
+                    hot_snapshot: true,
                     cold_snapshot: false,
                     sim_clock_aware: true,
                     chaos_aware: true,
