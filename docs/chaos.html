@@ -3,8 +3,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Chaos Engineering 4.0 &amp; Explorer — Rustack</title>
-    <meta name="description" content="Chaos Engineering 4.0 in Rustack: MetastableOverload, StaleConnectionReset, Region failover, Waveforms, PostExecution, AWS FIS, and deterministic chaos explore." />
+    <title>Chaos Engineering 5.0 &amp; Explorer — Rustack</title>
+    <meta name="description" content="Chaos Engineering 5.0 in Rustack: BarrierRace concurrency barriers, CredentialExpiry, JWKS/Secret rotation chaos, MetastableOverload, Region failover, and Delta-Debugging chaos explore." />
     <script>
       try {
         const p = new URLSearchParams(location.search);
@@ -26,12 +26,12 @@
             </svg>
             <span>Rustack</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.18.0</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/rustack/releases/latest" target="_blank" rel="noreferrer">v0.19.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
-          <a href="services.html" data-i18n="nav_services">29 Services</a>
-          <a href="chaos.html" class="nav-active" data-i18n="nav_chaos">Chaos 4.0 &amp; Explore</a>
+          <a href="services.html" data-i18n="nav_services">33 Services</a>
+          <a href="chaos.html" class="nav-active" data-i18n="nav_chaos">Chaos 5.0 &amp; Explore</a>
           <a href="api.html" data-i18n="nav_api">CLI &amp; API</a>
           <a href="https://github.com/tyrchen/rustack/releases" target="_blank" rel="noreferrer" data-i18n="nav_rel">Releases</a>
           <a href="https://github.com/tyrchen/rustack" target="_blank" rel="noreferrer">GitHub</a>
@@ -53,7 +53,7 @@
       <section class="hero-stage">
         <div class="wrap">
           <div class="hero-inner">
-            <div class="hero-kicker"><span class="kicker-dot"></span><span data-i18n="c_kicker">Chaos Engineering 4.0 · Deterministic Fault Exploration</span></div>
+            <div class="hero-kicker"><span class="kicker-dot"></span><span data-i18n="c_kicker">Chaos Engineering 5.0 · Concurrency Races, Rotation &amp; Explorer 2.0</span></div>
             <h1 data-i18n="c_title">Every real AWS failure mode.<br /><span class="hero-accent">Reproducible down to the exact call.</span></h1>
             <p class="hero-lead" data-i18n="c_lead">
               From hysteresis metastable overload collapse and Keep-Alive pool poisoning to automated cutpoint exploration (<code>rustack chaos explore</code>) and native AWS FIS experiments — with 0% overhead when idle.
@@ -122,6 +122,8 @@
                 </tr>
               </thead>
               <tbody>
+                <tr><td><span class="badge badge-accent">Chaos 5.0</span></td><td><code>barrierRace</code></td><td>Deterministic concurrency race barrier: holds the first <code>parties</code> concurrent requests on the same operation/resource and releases them simultaneously on the same microsecond to reliably expose TOCTOU, lost-update, and oversell bugs (bounded by <code>timeoutMs</code>)</td></tr>
+                <tr><td><span class="badge badge-accent">Chaos 5.0</span></td><td><code>credentialExpiry</code> + JWKS / Secret Rotation</td><td>Injects authentic AWS <code>ExpiredTokenException</code> / <code>ExpiredToken</code> mid-flight, or triggers live Cognito JWKS <code>kid</code> rotation (grace/revoke) and Secrets Manager <code>AWSPENDING</code>-&gt;<code>AWSCURRENT</code> rotation storms</td></tr>
                 <tr><td><span class="badge badge-accent">Chaos 4.0</span></td><td><code>metastableOverload</code></td><td>Hysteresis concurrency collapse: once in-flight requests hit <code>concurrencyThreshold</code>, latches into 503 load-shedding + queueing delay until load falls to <code>recoveryThreshold</code> (tests retry storms &amp; circuit breakers)</td></tr>
                 <tr><td><span class="badge badge-accent">Chaos 4.0</span></td><td><code>staleConnectionReset</code></td><td>Poisons HTTP/1.1 Keep-Alive connection pools by silently resetting the TCP connection on its <code>afterRequests</code>-th reused request</td></tr>
                 <tr><td><span class="badge badge-accent">Chaos 4.0</span></td><td><code>regionReadOnly</code> / <code>regionBlackout</code></td><td>Regional failover drills: reject writes while keeping reads alive in a degraded region, or black-hole an entire AWS region</td></tr>
@@ -144,7 +146,7 @@
         <div>Rustack · MITNC-1.0 · Copyright © 2025–2026 Tyr Chen</div>
         <div class="foot-links">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
-          <a href="services.html" data-i18n="nav_services">29 Services</a>
+          <a href="services.html" data-i18n="nav_services">33 Services</a>
           <a href="api.html" data-i18n="nav_api">CLI &amp; API</a>
           <a href="https://github.com/tyrchen/rustack" target="_blank" rel="noreferrer">GitHub</a>
         </div>
@@ -155,11 +157,11 @@
     <script>
       initRustackSite({
         nav_overview: "总览",
-        nav_services: "29 项服务",
-        nav_chaos: "Chaos 4.0 与探索",
+        nav_services: "33 项服务",
+        nav_chaos: "Chaos 5.0 与探索",
         nav_api: "CLI 与 API",
         nav_rel: "版本发布",
-        c_kicker: "Chaos Engineering 4.0 · 确定性故障切点探索",
+        c_kicker: "Chaos Engineering 5.0 · 并发竞态栅栏、凭证轮转与探索器 2.0",
         c_title: "复现每一种真实 AWS 故障。<br /><span class=\"hero-accent\">精确到某一次调用，100% 可复现。</span>",
         c_lead: "从亚稳态并发雪崩与 Keep-Alive 连接池毒化，到自动化故障切点探索器（<code>rustack chaos explore</code>）与原生 AWS FIS 实验——无规则时空闲开销为 0%。",
         ex_kicker: "自动化 Bug 挖掘",

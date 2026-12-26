@@ -25,6 +25,7 @@ fn resource(request: &Request) -> Result<(), HttpError> {
         Request::StopExecution(value) => Some(value.execution_arn.as_str()),
         Request::GetExecutionHistory(value) => Some(value.execution_arn.as_str()),
         Request::DescribeStateMachineForExecution(value) => Some(value.execution_arn.as_str()),
+        Request::RedriveExecution(value) => Some(value.execution_arn.as_str()),
         Request::TagResource(value) => Some(value.resource_arn.as_str()),
         Request::UntagResource(value) => Some(value.resource_arn.as_str()),
         Request::ListTagsForResource(value) => Some(value.resource_arn.as_str()),
@@ -88,6 +89,16 @@ fn details(request: &Request) -> Result<(), HttpError> {
         }
         Request::SendTaskHeartbeat(value) => {
             identifier(&value.task_token, 2048, Code::InvalidToken)
+        }
+        Request::RedriveExecution(value) => {
+            optional_id(value.client_token.as_deref(), 64, Code::ValidationException)
+        }
+        Request::TestState(value) => {
+            text(&value.definition, 1024 * 1024, Code::InvalidDefinition)?;
+            if let Some(ref input) = value.input {
+                payload(input, Code::InvalidExecutionInput)?;
+            }
+            Ok(())
         }
         _ => Ok(()),
     }

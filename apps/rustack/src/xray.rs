@@ -138,6 +138,7 @@ impl RustackXRay {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn put_trace_segments(&self, body: &Value) -> Value {
         let docs = body
             .get("TraceSegmentDocuments")

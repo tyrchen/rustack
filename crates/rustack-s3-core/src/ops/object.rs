@@ -176,6 +176,45 @@ pub(crate) fn check_put_preconditions(
     Ok(())
 }
 
+/// Evaluate S3 Conditional Delete preconditions (`If-Match`,
+/// `x-amz-if-match-last-modified-time`, `x-amz-if-match-size`) while holding the
+/// bucket object lock.
+pub(crate) fn check_delete_preconditions(
+    store: &ObjectStore,
+    key: &str,
+    version_id: Option<&str>,
+    if_match: Option<&str>,
+    if_match_last_modified_time: Option<chrono::DateTime<chrono::Utc>>,
+    if_match_size: Option<i64>,
+) -> Result<(), S3Error> {
+    if if_match.is_none() && if_match_last_modified_time.is_none() && if_match_size.is_none() {
+        return Ok(());
+    }
+    let current = match version_id {
+        Some(vid) => store.get_version(key, vid),
+        None => store.get(key),
+    };
+    let Some(object) = current else {
+        return Err(S3ServiceError::PreconditionFailed.into_s3_error());
+    };
+    if let Some(im) = if_match
+        && !is_valid_if_match(&object.etag, im)
+    {
+        return Err(S3ServiceError::PreconditionFailed.into_s3_error());
+    }
+    if let Some(expected_size) = if_match_size
+        && i64::try_from(object.size).ok() != Some(expected_size)
+    {
+        return Err(S3ServiceError::PreconditionFailed.into_s3_error());
+    }
+    if let Some(expected_ts) = if_match_last_modified_time
+        && object.last_modified.timestamp() != expected_ts.timestamp()
+    {
+        return Err(S3ServiceError::PreconditionFailed.into_s3_error());
+    }
+    Ok(())
+}
+
 /// Check whether Object Lock (legal hold or retention) prevents deletion of a
 /// specific object version.
 ///
@@ -1014,6 +1053,14 @@ impl RustackS3 {
                 // Delete a specific version.
                 let bypass = input.bypass_governance_retention.unwrap_or(false);
                 let mut store = bucket.objects.write();
+                check_delete_preconditions(
+                    &store,
+                    &key,
+                    Some(version_id),
+                    input.if_match.as_deref(),
+                    input.if_match_last_modified_time,
+                    input.if_match_size,
+                )?;
                 check_object_lock_for_delete(&store, &key, version_id, bypass)?;
                 let removed = store.delete_version(&key, version_id);
                 if let Some(ref version) = removed {
@@ -1027,6 +1074,14 @@ impl RustackS3 {
             } else {
                 // Delete without version: in versioned bucket, create delete marker.
                 let mut store = bucket.objects.write();
+                check_delete_preconditions(
+                    &store,
+                    &key,
+                    None,
+                    input.if_match.as_deref(),
+                    input.if_match_last_modified_time,
+                    input.if_match_size,
+                )?;
                 let (dm_id, _had) = store.delete_versioned(&key, &InternalOwner::default());
                 if dm_id.is_none() {
                     // Un-versioned bucket: remove the storage data.
@@ -1087,6 +1142,23 @@ impl RustackS3 {
             for obj_id in objects {
                 let key = obj_id.key;
                 let version_id = obj_id.version_id;
+
+                if let Err(precond_err) = check_delete_preconditions(
+                    &store,
+                    &key,
+                    version_id.as_deref(),
+                    obj_id.e_tag.as_deref(),
+                    obj_id.last_modified_time,
+                    obj_id.size,
+                ) {
+                    errors.push(rustack_s3_model::types::Error {
+                        code: Some(precond_err.code.as_str().to_owned()),
+                        key: Some(key),
+                        message: Some(precond_err.message),
+                        version_id,
+                    });
+                    continue;
+                }
 
                 if let Some(ref vid) = version_id {
                     if let Err(lock_err) = check_object_lock_for_delete(&store, &key, vid, bypass) {

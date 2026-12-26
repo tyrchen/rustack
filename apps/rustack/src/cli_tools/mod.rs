@@ -45,6 +45,9 @@ pub(crate) enum Subcommand {
         concurrency: usize,
         duration_secs: u64,
         target_rps: Option<u64>,
+        save_baseline: Option<PathBuf>,
+        compare_baseline: Option<PathBuf>,
+        max_regression_pct: f64,
     },
     /// Execute a declarative YAML/JSON chaos scenario or built-in Golden Preset
     /// and verify invariants, optionally exporting JUnit XML / Markdown CI reports.
@@ -107,7 +110,22 @@ pub(crate) async fn run_subcommand(cmd: Subcommand) -> Result<()> {
             concurrency,
             duration_secs,
             target_rps,
-        } => run_bench(&workload, &endpoint, concurrency, duration_secs, target_rps).await,
+            save_baseline,
+            compare_baseline,
+            max_regression_pct,
+        } => {
+            run_bench(
+                &workload,
+                &endpoint,
+                concurrency,
+                duration_secs,
+                target_rps,
+                save_baseline.as_deref(),
+                compare_baseline.as_deref(),
+                max_regression_pct,
+            )
+            .await
+        }
         Subcommand::ChaosRun {
             scenario_path,
             preset,
@@ -294,6 +312,37 @@ mod tests {
         let barrier_rule =
             super::chaos::build_explore_fault_rule("dynamodb", "PutItem", 0, "barrier_race");
         assert_eq!(barrier_rule["action"]["type"], "barrierRace");
+    }
+
+    #[test]
+    fn test_should_evaluate_bench_baseline_regression_gate() {
+        let base = super::bench::BenchReport {
+            workload: "ddb-batch".to_owned(),
+            mode: "closed_loop_max_throughput".to_owned(),
+            target_rps: None,
+            endpoint: "http://127.0.0.1:4566".to_owned(),
+            concurrency: 16,
+            duration_secs: 5.0,
+            total_requests: 150_000,
+            ok_requests: 150_000,
+            throttled_requests: 0,
+            error_requests: 0,
+            rps: 30_000.0,
+            p50_us: 380,
+            p95_us: 700,
+            p99_us: 1_200,
+            p999_us: 2_500,
+            benchmark_distorted: Some(false),
+        };
+        let mut regressed = base.clone();
+        regressed.rps = 24_000.0; // -20%
+        let cmp = super::bench::evaluate_bench_regression(&base, &regressed, 10.0);
+        assert_eq!(cmp["passed"], false);
+
+        let mut ok_run = base.clone();
+        ok_run.rps = 29_500.0;
+        let cmp_ok = super::bench::evaluate_bench_regression(&base, &ok_run, 10.0);
+        assert_eq!(cmp_ok["passed"], true);
     }
 
     #[test]

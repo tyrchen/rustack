@@ -19,7 +19,7 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Rustack v7.0 Digital Twin, Data Browser &amp; Chaos Studio 4.0</title>
+<title>Rustack v8.0 Digital Twin, Data Browser &amp; Chaos Studio 5.0</title>
 <style>
   :root {
     --bg: #090d12; --panel: #111722; --panel-2: #161f2e; --border: #233044;
@@ -79,7 +79,7 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
 <body>
 <header>
   <div>
-    <h1>Rustack v7.0 Digital Twin, Data Browser &amp; Chaos Studio 4.0 <span id="ver" class="pill">loading...</span></h1>
+    <h1>Rustack v8.0 Digital Twin, Data Browser &amp; Chaos Studio 5.0 <span id="ver" class="pill">loading...</span></h1>
   </div>
   <div class="row" style="margin:0">
     <input id="token" type="password" placeholder="Admin / Read-Only Token" style="width:170px"/>
@@ -120,16 +120,20 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
   </section>
 
   <section class="card">
-    <h2>Interactive Chaos 4.0, L4 &amp; Async-Mesh Injector <button onclick="del('/_rustack/faults')">Clear Faults</button></h2>
+    <h2>Interactive Chaos 5.0, Concurrency &amp; Async-Mesh Injector <button onclick="del('/_rustack/faults')">Clear Faults</button></h2>
     <div class="row">
       <select id="f-svc">
         <option value="dynamodb">dynamodb</option><option value="s3">s3</option>
         <option value="sqs">sqs</option><option value="events">events</option>
         <option value="lambda">lambda</option><option value="kms">kms</option>
-        <option value="cognito-idp">cognito-idp</option><option value="apigateway">apigateway</option>
+        <option value="cognito-idp">cognito-idp</option><option value="cognito-identity">cognito-identity</option>
+        <option value="apigateway">apigateway</option><option value="xray">xray</option>
+        <option value="route53">route53</option>
         <option value="firehose">firehose</option><option value="pipes">pipes</option>
         <option value="appconfig">appconfig</option>
-        <option value="bedrock-runtime">bedrock-runtime</option><option value="tcp">tcp (L4)</option>
+        <option value="bedrock-runtime">bedrock-runtime</option>
+        <option value="bedrock-agent-runtime">bedrock-agent-runtime</option>
+        <option value="tcp">tcp (L4)</option>
         <option value="*">* (all)</option>
       </select>
       <input id="f-op" placeholder="Operation (e.g. GetObject)" style="width:130px"/>
@@ -140,6 +144,8 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
       <select id="f-type">
         <option value="error">Error (503/400)</option>
         <option value="delay">Delay (ms)</option>
+        <option value="barrierRace">BarrierRace (parties)</option>
+        <option value="credentialExpiry">CredentialExpiry (400)</option>
         <option value="metastableOverload">MetastableOverload (concurrency)</option>
         <option value="staleConnectionReset">StaleConnectionReset (nth req)</option>
         <option value="regionReadOnly">RegionReadOnly</option>
@@ -198,7 +204,12 @@ pub(crate) const INSPECTOR_HTML: &str = r##"<!doctype html>
   </section>
 
   <section class="card">
-    <h2>Firehose, EventBridge Pipes &amp; AppConfig Telemetry</h2>
+    <h2>Live X-Ray Service Dependency Graph (SVG) <span id="xray-nodes-pill" class="pill">0 nodes</span></h2>
+    <svg id="xray-graph" class="spark" style="height:140px" viewBox="0 0 440 140"></svg>
+  </section>
+
+  <section class="card">
+    <h2>Route 53 Failover, X-Ray, Mesh &amp; RAG Telemetry</h2>
     <pre id="mesh-stats">Loading...</pre>
   </section>
 
@@ -341,6 +352,8 @@ async function addChaosRule() {
   let action = {type: typ};
   if (typ === 'error') action = {type: 'error', code: svc === 's3' ? 'SlowDown' : 'InternalServerError', statusCode: 503};
   else if (typ === 'delay') action = {type: 'delay', delayMs: num};
+  else if (typ === 'barrierRace') action = {type: 'barrierRace', parties: Math.max(2, num), timeoutMs: 2000};
+  else if (typ === 'credentialExpiry') action = {type: 'credentialExpiry', message: 'Injected expired security token'};
   else if (typ === 'metastableOverload') action = {type: 'metastableOverload', concurrencyThreshold: Math.max(2, num), recoveryThreshold: 1, baseDelayMs: 50, shedProbability: prob};
   else if (typ === 'staleConnectionReset') action = {type: 'staleConnectionReset', afterRequests: Math.max(2, num)};
   else if (typ === 'regionReadOnly') action = {type: 'regionReadOnly', region: az || 'us-east-1'};
@@ -386,8 +399,46 @@ function renderSpark(values) {
   }).join(' ');
   svg.innerHTML = `<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${pts}" />`;
 }
+function renderXRayGraph(graph) {
+  const svg = document.getElementById('xray-graph');
+  const services = (graph && graph.Services) ? graph.Services : [];
+  document.getElementById('xray-nodes-pill').textContent = `${services.length} nodes`;
+  if (!services.length) {
+    svg.innerHTML = '<text x="14" y="74" fill="#8b9db5" font-size="11">Send AWS traffic or X-Ray segments to populate the live dependency graph.</text>';
+    return;
+  }
+  const byId = {};
+  const cx = 220, cy = 70, rx = 165, ry = 46;
+  services.forEach((s, idx) => {
+    const angle = (idx / Math.max(1, services.length)) * Math.PI * 2 - Math.PI / 2;
+    const x = services.length === 1 ? cx : cx + rx * Math.cos(angle);
+    const y = services.length === 1 ? cy : cy + ry * Math.sin(angle);
+    byId[s.ReferenceId] = {x, y, svc: s};
+  });
+  let html = '';
+  services.forEach(s => {
+    const src = byId[s.ReferenceId];
+    (s.Edges || []).forEach(e => {
+      const dst = byId[e.ReferenceId];
+      if (!dst) return;
+      const faults = e.SummaryStatistics && e.SummaryStatistics.FaultStatistics ? e.SummaryStatistics.FaultStatistics.TotalCount : 0;
+      const stroke = faults > 0 ? '#f87171' : '#38bdf8';
+      html += `<line x1="${src.x.toFixed(1)}" y1="${src.y.toFixed(1)}" x2="${dst.x.toFixed(1)}" y2="${dst.y.toFixed(1)}" stroke="${stroke}" stroke-width="1.5" stroke-opacity="0.7"/>`;
+    });
+  });
+  services.forEach(s => {
+    const p = byId[s.ReferenceId];
+    const faults = s.SummaryStatistics && s.SummaryStatistics.FaultStatistics ? s.SummaryStatistics.FaultStatistics.TotalCount : 0;
+    const fill = faults > 0 ? '#7f1d1d' : '#16253b';
+    const border = faults > 0 ? '#f87171' : '#34d399';
+    const label = (s.Name || 'svc').slice(0, 14);
+    html += `<rect x="${(p.x - 42).toFixed(1)}" y="${(p.y - 12).toFixed(1)}" width="84" height="24" rx="5" fill="${fill}" stroke="${border}" stroke-width="1.2"/>`;
+    html += `<text x="${p.x.toFixed(1)}" y="${(p.y + 4).toFixed(1)}" text-anchor="middle" fill="#e6eef8" font-size="10">${label}</text>`;
+  });
+  svg.innerHTML = html;
+}
 async function refreshAll() {
-  const [health, guard, metrics, clock, physics, hotParts, finops, whatIf, iam, faults, scorecard, bedrock, fis, adminStats, wa, traces, ns, snaps] = await Promise.all([
+  const [health, guard, metrics, clock, physics, hotParts, finops, whatIf, iam, faults, scorecard, bedrock, fis, adminStats, xrayGraph, wa, traces, ns, snaps] = await Promise.all([
     getJson('/_health/ready'),
     getJson('/_rustack/health/guard'),
     getJson('/_rustack/metrics/json'),
@@ -402,6 +453,7 @@ async function refreshAll() {
     getJson('/_rustack/bedrock/rules'),
     getJson('/experiments'),
     getJson('/_rustack/admin/stats'),
+    getJson('/_rustack/xray/service-graph'),
     getJson('/_rustack/report/well-architected'),
     getJson('/_rustack/traces?limit=25'),
     getJson('/_rustack/namespaces'),
@@ -459,7 +511,12 @@ async function refreshAll() {
     bedrockRules: bedrock.rules || bedrock,
     fisExperiments: fis.experiments || [],
   }, null, 2);
+  renderXRayGraph(xrayGraph);
   document.getElementById('mesh-stats').textContent = JSON.stringify({
+    route53: adminStats.route53 || {},
+    xray: adminStats.xray || {},
+    cognitoIdentity: adminStats.cognitoIdentity || {},
+    bedrockAgent: adminStats.bedrockAgent || {},
     firehose: adminStats.firehose || [],
     pipes: adminStats.pipes || [],
     appconfig: adminStats.appconfig || {},

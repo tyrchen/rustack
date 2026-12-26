@@ -398,6 +398,9 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
             let mut concurrency = 16usize;
             let mut duration_secs = 10u64;
             let mut target_rps = None;
+            let mut save_baseline = None;
+            let mut compare_baseline = None;
+            let mut max_regression_pct = 10.0f64;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -421,6 +424,18 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                         target_rps = rest[i + 1].parse::<u64>().ok().filter(|&r| r > 0);
                         i += 2;
                     }
+                    "--save-baseline" if i + 1 < rest.len() => {
+                        save_baseline = Some(std::path::PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    "--compare-baseline" if i + 1 < rest.len() => {
+                        compare_baseline = Some(std::path::PathBuf::from(&rest[i + 1]));
+                        i += 2;
+                    }
+                    "--max-regression-pct" if i + 1 < rest.len() => {
+                        max_regression_pct = rest[i + 1].parse().unwrap_or(10.0);
+                        i += 2;
+                    }
                     other => return Some(CliAction::UnknownFlag(other.to_owned())),
                 }
             }
@@ -430,6 +445,9 @@ fn parse_subcommand(tokens: &[String]) -> Option<CliAction> {
                 concurrency,
                 duration_secs,
                 target_rps,
+                save_baseline,
+                compare_baseline,
+                max_regression_pct,
             }))
         }
         "chaos" | "gameday" => match rest.first().map(String::as_str) {

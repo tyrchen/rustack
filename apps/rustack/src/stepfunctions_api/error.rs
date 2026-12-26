@@ -60,6 +60,7 @@ pub(super) fn registry(
         RegistryError::Deleting => Code::StateMachineDeleting,
         RegistryError::ExecutionMissing => Code::ExecutionDoesNotExist,
         RegistryError::ExecutionExists => Code::ExecutionAlreadyExists,
+        RegistryError::NotRedrivable => Code::ExecutionNotRedrivable,
         RegistryError::Capacity => match operation {
             StepFunctionsOperation::CreateStateMachine => Code::StateMachineLimitExceeded,
             StepFunctionsOperation::StartExecution => Code::ExecutionLimitExceeded,

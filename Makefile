@@ -75,6 +75,7 @@ test-e2e:
 		--test e2e_v5_evolution \
 		--test e2e_v6_evolution \
 		--test e2e_v7_evolution \
+		--test e2e_v8_evolution \
 		-- --test-threads=8
 
 check-lifecycle:
