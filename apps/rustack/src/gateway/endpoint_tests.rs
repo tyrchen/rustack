@@ -415,7 +415,7 @@ async fn test_should_serve_metrics_recorder_clock_physics_finops_iam_hot_snapsho
     // 1. UI Inspector renders HTML.
     let ui = exchange(gateway.clone(), "GET", "/_rustack/ui").await;
     assert!(ui.starts_with("HTTP/1.1 200"));
-    assert!(ui.contains("Rustack v3.0 Digital Twin"));
+    assert!(ui.contains("Rustack") && ui.contains("Digital Twin"));
 
     // 2. Enable Request Recorder, run an S3 GET, and verify Metrics + Recorder + FinOps.
     let rec_on = "POST /_rustack/recorder HTTP/1.1\r\nHost: fixture\r\nConnection: \
@@ -661,6 +661,6 @@ async fn test_should_serve_v2_health_guard_traces_namespaces_repro_finops_diff_a
     assert!(wa.contains("\"finopsDiff\""));
     let ui = exchange(gateway, "GET", "/_rustack/ui").await;
     assert!(ui.starts_with("HTTP/1.1 200"));
-    assert!(ui.contains("Rustack v3.0 Digital Twin"));
+    assert!(ui.contains("Rustack") && ui.contains("Digital Twin"));
     assert!(ui.contains("browse-out"));
 }

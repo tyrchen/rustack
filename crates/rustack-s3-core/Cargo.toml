@@ -62,3 +62,4 @@ typed-builder = { workspace = true }
 
 [dev-dependencies]
 tokio-test = { workspace = true }
+proptest = { workspace = true }

@@ -1474,4 +1474,138 @@ mod v4_tests {
         assert_eq!(received.messages.len(), 3);
         sqs.shutdown_all().await;
     }
+
+    #[derive(Debug, Clone)]
+    enum SqsFifoOp {
+        Send { group: u8, dedup: u8, payload: u16 },
+        ReceiveAndDelete,
+    }
+
+    fn sqs_fifo_op_strategy() -> impl proptest::strategy::Strategy<Value = SqsFifoOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            3 => (0u8..3, 0u8..6, 0u16..1000).prop_map(|(group, dedup, payload)| SqsFifoOp::Send {
+                group,
+                dedup,
+                payload,
+            }),
+            2 => Just(SqsFifoOp::ReceiveAndDelete),
+        ]
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn test_should_preserve_fifo_dedup_and_delivery_invariants_under_random_sequences(
+            ops in proptest::collection::vec(sqs_fifo_op_strategy(), 1..25)
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let sqs = RustackSqs::new(SqsConfig::default());
+                let queue_url = sqs
+                    .create_queue(CreateQueueInput {
+                        queue_name: "prop-orders.fifo".to_owned(),
+                        attributes: HashMap::from([(
+                            "FifoQueue".to_owned(),
+                            "true".to_owned(),
+                        )]),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .queue_url
+                    .unwrap();
+
+                let mut accepted_dedups: std::collections::HashSet<u8> =
+                    std::collections::HashSet::new();
+                let mut expected_bodies: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                let mut delivered_bodies: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+
+                for op in ops {
+                    match op {
+                        SqsFifoOp::Send {
+                            group,
+                            dedup,
+                            payload,
+                        } => {
+                            let body = format!("g{group}-d{dedup}-p{payload}");
+                            sqs.send_message(SendMessageInput {
+                                queue_url: queue_url.clone(),
+                                message_body: body.clone(),
+                                message_group_id: Some(format!("grp-{group}")),
+                                message_deduplication_id: Some(format!("dedup-{dedup}")),
+                                ..Default::default()
+                            })
+                            .await
+                            .unwrap();
+                            if accepted_dedups.insert(dedup) {
+                                expected_bodies.insert(body);
+                            }
+                        }
+                        SqsFifoOp::ReceiveAndDelete => {
+                            let out = sqs
+                                .receive_message(ReceiveMessageInput {
+                                    queue_url: queue_url.clone(),
+                                    max_number_of_messages: Some(5),
+                                    visibility_timeout: Some(30),
+                                    ..Default::default()
+                                })
+                                .await
+                                .unwrap();
+                            for msg in out.messages {
+                                let body = msg.body.expect("body");
+                                // Never deliver duplicates or unknown payloads.
+                                assert!(
+                                    delivered_bodies.insert(body.clone()),
+                                    "duplicate FIFO delivery detected: {body}"
+                                );
+                                assert!(expected_bodies.contains(&body));
+                                sqs.delete_message(DeleteMessageInput {
+                                    queue_url: queue_url.clone(),
+                                    receipt_handle: msg.receipt_handle.expect("receipt handle"),
+                                })
+                                .await
+                                .unwrap();
+                            }
+                        }
+                    }
+                }
+
+                // Drain all remaining messages and verify exact 1-to-1 set equivalence.
+                loop {
+                    let out = sqs
+                        .receive_message(ReceiveMessageInput {
+                            queue_url: queue_url.clone(),
+                            max_number_of_messages: Some(10),
+                            visibility_timeout: Some(30),
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    if out.messages.is_empty() {
+                        break;
+                    }
+                    for msg in out.messages {
+                        let body = msg.body.expect("body");
+                        assert!(delivered_bodies.insert(body));
+                        sqs.delete_message(DeleteMessageInput {
+                            queue_url: queue_url.clone(),
+                            receipt_handle: msg.receipt_handle.expect("receipt handle"),
+                        })
+                        .await
+                        .unwrap();
+                    }
+                }
+
+                assert_eq!(delivered_bodies, expected_bodies);
+                sqs.shutdown_all().await;
+            });
+        }
+    }
 }
