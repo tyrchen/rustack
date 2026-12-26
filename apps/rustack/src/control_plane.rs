@@ -649,6 +649,7 @@ impl ControlPlane {
             StatusCode::OK,
             &serde_json::json!({
                 "schedulerStallUs": guard.scheduler_stall_us,
+                "windowMaxSchedulerStallUs": guard.window_max_scheduler_stall_us,
                 "maxSchedulerStallUs": guard.max_scheduler_stall_us,
                 "openFds": guard.open_fds,
                 "spillActive": guard.spill_active,
