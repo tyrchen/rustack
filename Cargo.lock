@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-apigatewayv2-core"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3172,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-apigatewayv2-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "http 1.5.0",
@@ -3223,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-cli"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3330,7 +3330,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-cloudfront-core"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "chrono",
  "dashmap",
@@ -3347,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-cloudfront-dataplane"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "bytes",
  "dashmap",
@@ -3372,7 +3372,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-cloudfront-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-cloudwatch-core"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3430,7 +3430,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-cloudwatch-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "ciborium",
@@ -3463,7 +3463,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-core"
-version = "0.13.3"
+version = "0.13.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodb-core"
-version = "0.15.3"
+version = "0.15.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3513,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodb-http"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -3536,7 +3536,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodb-model"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodbstreams-core"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3571,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodbstreams-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-dynamodbstreams-model"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytes",
  "http 1.5.0",
@@ -3605,7 +3605,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-events-core"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3629,7 +3629,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-events-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3660,7 +3660,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-iam-core"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3682,7 +3682,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-iam-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "form_urlencoded",
@@ -3759,7 +3759,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-kinesis-core"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3784,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-kinesis-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3818,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-kms-core"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3842,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-kms-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3876,7 +3876,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-lambda-core"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3944,7 +3944,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-lambda-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "http 1.5.0",
@@ -4018,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-logs-core"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4040,7 +4040,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-logs-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -4071,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-s3-core"
-version = "0.15.3"
+version = "0.15.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4108,7 +4108,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-s3-http"
-version = "0.13.3"
+version = "0.13.4"
 dependencies = [
  "bytes",
  "chrono",
@@ -4159,7 +4159,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-secretsmanager-core"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4179,7 +4179,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-secretsmanager-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -4213,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-ses-core"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4237,7 +4237,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-ses-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "form_urlencoded",
@@ -4269,7 +4269,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-sns-core"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4295,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-sns-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "form_urlencoded",
@@ -4325,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-sqs-core"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4351,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-sqs-http"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -4384,7 +4384,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-ssm-core"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4406,7 +4406,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-ssm-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -4437,7 +4437,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-stepfunctions-core"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4466,7 +4466,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-stepfunctions-http"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4504,7 +4504,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-sts-core"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4523,7 +4523,7 @@ dependencies = [
 
 [[package]]
 name = "rustack-sts-http"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "bytes",
  "form_urlencoded",

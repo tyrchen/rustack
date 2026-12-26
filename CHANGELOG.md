@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.17.0](https://github.com/tyrchen/rustack/compare/v0.16.0...v0.17.0) - 2026-12-25
+
+### Features
+
+- **Rustack V6 Architecture Evolution — Chaos 3.0, Full `SimClock`, APIGW v1, S3/DDB Parity, Bedrock 2.0 & Chaos Studio (#126)**:
+  - **Chaos Engineering 3.0 & `rustack gameday`**: Added deterministic `SimClock`-driven incident probability waveforms (`FaultWaveform::{Constant, RampUp, Sawtooth, Spike}`), cascading blast-radius faults (`FaultAction::DependencyOutage` propagating KMS outages to SSM `SecureString` / Secrets Manager and `cognito-idp` outages to JWT verification), async consumer failure modes (`FaultAction::PoisonPill`, `FaultAction::SqsLeaseExpiryRace`), and `rustack gameday run` with Scorecard CI assertions (`minResilienceScore`, `maxRetryAmplification`, `maxErrorsDuringChaos`) and golden presets (`kms-blast-radius`, `ramp-up-circuit-breaker`).
+  - **Full `SimClock` Unification**: Migrated remaining wall-clock/monotonic timers in `rustack-sns-core` (FIFO 5-min dedup window), `rustack-kms-core` (`PendingDeletion` expiry enforcement on `resolve_key_id`), and `rustack-secretsmanager-core` to `rustack_core::clock::global()`.
+  - **API Gateway REST API v1 (`ServiceId::ApiGateway`, `apigateway`)**: Added pure-Rust REST API v1 control plane (`/restapis`, `/resources`, `/methods`, `/integration`, `/deployments`, `/stages`, `/apikeys`, `/usageplans`, `/usageplans/{id}/keys`) and live execution data plane (`/restapis/{apiId}/{stage}/_user_request_[/{path...}]`) supporting `MOCK`, live `AWS_PROXY` Lambda invocation, `x-api-key` validation, Usage Plan quota `429`, and full 9-dimension lifecycle & reset closure.
+  - **S3 `partNumber` Exact Slicing & DynamoDB Backup/PITR**: Persisted multipart `part_sizes` on `CompleteMultipartUpload` and implemented exact `GetObject`/`HeadObject(partNumber)` slicing with `Content-Range`, `PartsCount`, and `416 InvalidRange`; added DynamoDB `CreateBackup`, `DescribeBackup`, `ListBackups`, `DeleteBackup`, `RestoreTableFromBackup`, and `RestoreTableToPointInTime`.
+  - **Bedrock 2.0 Tool Calling, Agent Chaos & Guardrails**: Extended `/_rustack/bedrock/rules` with deterministic `toolUse` synthesis (`toolUseName`, `toolUseInput`), `malformedToolJson`, `contextOverflow` (`400 ValidationException`), and `maxTokensTruncate` (`stopReason: "max_tokens"`), plus `POST /guardrail/{id}/version/{ver}/apply` (`ApplyGuardrail`) for PII and prompt-injection evaluation.
+  - **Dedicated Hot-Partitions API & Chaos Studio UI**: Added `GET /_rustack/physics/hot-partitions` (read-only token guarded) and upgraded `/_rustack/ui` into a full-width Chaos Studio featuring Chaos 3.0 waveforms/actions/phases, live Chaos Resilience Scorecard, Bedrock 2.0 Studio & AWS FIS panel, and live hot-partition telemetry.
+  - **26-Service Full Lifecycle Closure & 1,587 E2E Tests**: All 26 canonical `ServiceId`s verified healthy and 100% lifecycle-closed (`closed: true`, `closureGaps: []`) across 1,587 black-box runtime E2E tests.
+
 ## [0.16.0](https://github.com/tyrchen/rustack/compare/v0.15.2...v0.16.0) - 2026-12-25
 
 ### Features
