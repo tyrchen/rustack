@@ -541,6 +541,26 @@ impl Service<http::Request<Incoming>> for GatewayService {
         let selected_idx = self.dispatch.resolve(&self.services, &req);
         let selected = selected_idx.map(|idx| &self.services[idx]);
         let selected_name = selected.map(|service| service.name());
+        if rustack_core::settings::is_strict_aws()
+            && let Some(svc) = selected_name
+            && let Some(skew_secs) = check_strict_amz_date_skew(req.headers())
+        {
+            let msg = format!(
+                "The difference between the request time and the current time is too large \
+                 ({skew_secs}s exceeds AWS 15-minute window)"
+            );
+            let resp = build_fault_error_response(
+                svc,
+                "RequestTimeTooSkewed",
+                Some(&msg),
+                Some(403),
+                None,
+            );
+            return Box::pin(async move {
+                drop(permit);
+                Ok(resp)
+            });
+        }
         if selected_name == Some("s3") {
             rewrite_s3_namespace_uri(&mut req);
         }
@@ -1334,6 +1354,47 @@ fn extract_request_meta(
         az,
         trace,
     }
+}
+
+/// Parse SigV4 `X-Amz-Date` (`YYYYMMDDTHHMMSSZ`) in zero allocations and return
+/// `Some(abs_skew_secs)` if it deviates from `SimClock::global()` by more than AWS's
+/// 15-minute (900s) window.
+fn check_strict_amz_date_skew(headers: &http::HeaderMap) -> Option<i64> {
+    let raw = headers.get("x-amz-date")?.to_str().ok()?;
+    let req_secs = parse_amz_date_utc_secs(raw)?;
+    let now_secs = rustack_core::clock::global().now_secs();
+    let skew = (now_secs - req_secs).abs();
+    (skew > 900).then_some(skew)
+}
+
+fn parse_amz_date_utc_secs(raw: &str) -> Option<i64> {
+    let b = raw.as_bytes();
+    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
+        return None;
+    }
+    let year: i64 = raw.get(0..4)?.parse().ok()?;
+    let month: u32 = raw.get(4..6)?.parse().ok()?;
+    let day: u32 = raw.get(6..8)?.parse().ok()?;
+    let hour: i64 = raw.get(9..11)?.parse().ok()?;
+    let min: i64 = raw.get(11..13)?.parse().ok()?;
+    let sec: i64 = raw.get(13..15)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse (exact proleptic Gregorian -> Unix epoch days).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
 fn rewrite_s3_namespace_uri(req: &mut http::Request<Incoming>) {

@@ -38,6 +38,9 @@ fn validate_max_keys(max_keys: Option<i32>) -> Result<i32, S3Error> {
         }
         .into_s3_error());
     }
+    if rustack_core::settings::is_strict_aws() && value > DEFAULT_MAX_KEYS {
+        return Ok(DEFAULT_MAX_KEYS);
+    }
     Ok(value)
 }
 

@@ -911,6 +911,25 @@ impl RustackEvents {
                 "PutEvents supports a maximum of {MAX_PUT_EVENTS_ENTRIES} entries per request.",
             )));
         }
+        if rustack_core::settings::is_strict_aws() {
+            const MAX_BATCH_BYTES: usize = 256 * 1024;
+            let total_bytes: usize = input
+                .entries
+                .iter()
+                .map(|e| {
+                    e.source.as_deref().map_or(0, str::len)
+                        + e.detail_type.as_deref().map_or(0, str::len)
+                        + e.detail.as_deref().map_or(0, str::len)
+                        + e.resources.iter().map(String::len).sum::<usize>()
+                })
+                .sum();
+            if total_bytes > MAX_BATCH_BYTES {
+                return Err(EventsError::validation(format!(
+                    "Total PutEvents request entry size ({total_bytes} bytes) exceeds AWS limit \
+                     of {MAX_BATCH_BYTES} bytes (256 KiB)."
+                )));
+            }
+        }
 
         let mut result_entries = Vec::with_capacity(input.entries.len());
         let mut failed_count = 0i32;

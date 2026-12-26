@@ -8561,5 +8561,111 @@ mod tests {
                 assert_eq!(got, model.get(&pk).cloned());
             }
         }
+
+        #[test]
+        fn test_should_keep_sparse_gsi_consistent_across_random_mutations(
+            ops in proptest::collection::vec(
+                (0u8..5, proptest::option::of(0u8..3), proptest::prelude::any::<bool>()),
+                1..30,
+            )
+        ) {
+            let ddb = RustackDynamoDB::new(DynamoDBConfig::default());
+            ddb.handle_create_table(CreateTableInput {
+                table_name: "sparse-gsi-prop".to_owned(),
+                key_schema: vec![KeySchemaElement {
+                    attribute_name: "pk".to_owned(),
+                    key_type: KeyType::Hash,
+                }],
+                attribute_definitions: vec![
+                    AttributeDefinition {
+                        attribute_name: "pk".to_owned(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                    AttributeDefinition {
+                        attribute_name: "gsi_pk".to_owned(),
+                        attribute_type: ScalarAttributeType::S,
+                    },
+                ],
+                global_secondary_indexes: vec![rustack_dynamodb_model::types::GlobalSecondaryIndex {
+                    index_name: "by_gsi".to_owned(),
+                    key_schema: vec![KeySchemaElement {
+                        attribute_name: "gsi_pk".to_owned(),
+                        key_type: KeyType::Hash,
+                    }],
+                    projection: rustack_dynamodb_model::types::Projection {
+                        projection_type: Some(rustack_dynamodb_model::types::ProjectionType::All),
+                        non_key_attributes: Vec::new(),
+                    },
+                    provisioned_throughput: None,
+                }],
+                billing_mode: Some(BillingMode::PayPerRequest),
+                ..Default::default()
+            })
+            .unwrap();
+
+            // Reference model: pk -> Option<gsi_pk> (None means present in table without GSI key).
+            let mut model: std::collections::BTreeMap<String, Option<String>> =
+                std::collections::BTreeMap::new();
+
+            for (k, gsi_opt, is_delete) in ops {
+                let pk = format!("pk-{k}");
+                if is_delete {
+                    ddb.handle_delete_item(DeleteItemInput {
+                        table_name: "sparse-gsi-prop".to_owned(),
+                        key: HashMap::from([("pk".to_owned(), AttributeValue::S(pk.clone()))]),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    model.remove(&pk);
+                } else {
+                    let mut item =
+                        HashMap::from([("pk".to_owned(), AttributeValue::S(pk.clone()))]);
+                    let gsi_str = gsi_opt.map(|g| format!("g-{g}"));
+                    if let Some(ref g) = gsi_str {
+                        item.insert("gsi_pk".to_owned(), AttributeValue::S(g.clone()));
+                    }
+                    ddb.handle_put_item(PutItemInput {
+                        table_name: "sparse-gsi-prop".to_owned(),
+                        item,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    model.insert(pk, gsi_str);
+                }
+            }
+
+            // Every GSI partition query must return the exact set of primary keys currently
+            // carrying that `gsi_pk` (sparse items without `gsi_pk` must never appear).
+            for g in 0u8..3 {
+                let target_g = format!("g-{g}");
+                let expected_pks: std::collections::BTreeSet<String> = model
+                    .iter()
+                    .filter(|(_, g_opt)| g_opt.as_deref() == Some(target_g.as_str()))
+                    .map(|(pk, _)| pk.clone())
+                    .collect();
+                let q = ddb
+                    .handle_query(QueryInput {
+                        table_name: "sparse-gsi-prop".to_owned(),
+                        index_name: Some("by_gsi".to_owned()),
+                        key_condition_expression: Some("gsi_pk = :g".to_owned()),
+                        expression_attribute_values: HashMap::from([(
+                            ":g".to_owned(),
+                            AttributeValue::S(target_g),
+                        )]),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let actual_pks: std::collections::BTreeSet<String> = q
+                    .items
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|item| match item.get("pk") {
+                        Some(AttributeValue::S(s)) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(actual_pks, expected_pks);
+            }
+        }
     }
 }

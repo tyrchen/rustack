@@ -745,4 +745,113 @@ mod tests {
         assert_eq!(report.denied, 1);
         assert_eq!(report.recent_violations[0].reason, "implicit_deny");
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn test_should_uphold_iam_explicit_deny_and_implicit_deny_invariants(
+            allow_s3_get in proptest::prelude::any::<bool>(),
+            allow_s3_put in proptest::prelude::any::<bool>(),
+            allow_star in proptest::prelude::any::<bool>(),
+            deny_s3_get in proptest::prelude::any::<bool>(),
+            deny_all_s3 in proptest::prelude::any::<bool>(),
+        ) {
+            let eval = IamEvaluator::new(IamMode::Enforce);
+            let mut statements = Vec::new();
+            if allow_s3_get {
+                statements.push(PolicyStatement {
+                    sid: None,
+                    effect: "Allow".to_owned(),
+                    action: Some(StringOrVec::One("s3:GetObject".to_owned())),
+                    not_action: None,
+                    resource: Some(StringOrVec::One("arn:aws:s3:::bucket/*".to_owned())),
+                    not_resource: None,
+                    condition: BTreeMap::new(),
+                });
+            }
+            if allow_s3_put {
+                statements.push(PolicyStatement {
+                    sid: None,
+                    effect: "Allow".to_owned(),
+                    action: Some(StringOrVec::One("s3:PutObject".to_owned())),
+                    not_action: None,
+                    resource: Some(StringOrVec::One("arn:aws:s3:::bucket/*".to_owned())),
+                    not_resource: None,
+                    condition: BTreeMap::new(),
+                });
+            }
+            if allow_star {
+                statements.push(PolicyStatement {
+                    sid: None,
+                    effect: "Allow".to_owned(),
+                    action: Some(StringOrVec::One("s3:*".to_owned())),
+                    not_action: None,
+                    resource: Some(StringOrVec::One("*".to_owned())),
+                    not_resource: None,
+                    condition: BTreeMap::new(),
+                });
+            }
+            if deny_s3_get {
+                statements.push(PolicyStatement {
+                    sid: None,
+                    effect: "Deny".to_owned(),
+                    action: Some(StringOrVec::One("s3:GetObject".to_owned())),
+                    not_action: None,
+                    resource: Some(StringOrVec::One("arn:aws:s3:::bucket/*".to_owned())),
+                    not_resource: None,
+                    condition: BTreeMap::new(),
+                });
+            }
+            if deny_all_s3 {
+                statements.push(PolicyStatement {
+                    sid: None,
+                    effect: "Deny".to_owned(),
+                    action: Some(StringOrVec::One("s3:*".to_owned())),
+                    not_action: None,
+                    resource: Some(StringOrVec::One("*".to_owned())),
+                    not_resource: None,
+                    condition: BTreeMap::new(),
+                });
+            }
+            eval.put_policy(
+                "prop-policy".to_owned(),
+                PolicyDocument {
+                    version: "2012-10-17".to_owned(),
+                    statement: statements,
+                },
+            );
+
+            // Invariant 1 & 2: Explicit Deny always overrides any Allow; Implicit Deny when no Allow matches.
+            let expected_get = if deny_s3_get || deny_all_s3 {
+                IamDecision::Deny
+            } else if allow_s3_get || allow_star {
+                IamDecision::Allow
+            } else {
+                IamDecision::Deny
+            };
+            assert_eq!(
+                eval.evaluate("user", "s3:GetObject", "arn:aws:s3:::bucket/obj"),
+                expected_get
+            );
+
+            let expected_put = if deny_all_s3 {
+                IamDecision::Deny
+            } else if allow_s3_put || allow_star {
+                IamDecision::Allow
+            } else {
+                IamDecision::Deny
+            };
+            assert_eq!(
+                eval.evaluate("user", "s3:PutObject", "arn:aws:s3:::bucket/obj"),
+                expected_put
+            );
+
+            // Invariant 3: Unrelated service actions are never allowed by s3-scoped policies.
+            assert_eq!(
+                eval.evaluate("user", "dynamodb:DeleteTable", "arn:aws:dynamodb:*:*:table/t"),
+                IamDecision::Deny
+            );
+        }
+    }
 }
