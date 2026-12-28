@@ -14,7 +14,7 @@ use rustack_dynamodb_model::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::provider::RustackDynamoDB;
+use crate::{provider::RustackDynamoDB, storage::compare_number_strings};
 
 /// Wire input for `DynamoDB_20120810.ExecuteStatement`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -473,9 +473,7 @@ fn parse_order_by(raw: &str) -> Option<(String, bool)> {
 fn cmp_attr_opt(a: Option<&AttributeValue>, b: Option<&AttributeValue>) -> std::cmp::Ordering {
     match (a, b) {
         (Some(AttributeValue::N(na)), Some(AttributeValue::N(nb))) => {
-            let fa = na.parse::<f64>().unwrap_or(0.0);
-            let fb = nb.parse::<f64>().unwrap_or(0.0);
-            fa.total_cmp(&fb)
+            compare_number_strings(na, nb)
         }
         (Some(AttributeValue::S(sa)), Some(AttributeValue::S(sb))) => sa.cmp(sb),
         (Some(AttributeValue::Bool(ba)), Some(AttributeValue::Bool(bb))) => ba.cmp(bb),
@@ -887,11 +885,7 @@ fn eval_where_cond(cond: &WhereCond, item: &HashMap<String, AttributeValue>) -> 
 
 fn cmp_attr_same_type(a: &AttributeValue, b: &AttributeValue) -> Option<std::cmp::Ordering> {
     match (a, b) {
-        (AttributeValue::N(na), AttributeValue::N(nb)) => {
-            let fa = na.parse::<f64>().ok()?;
-            let fb = nb.parse::<f64>().ok()?;
-            Some(fa.total_cmp(&fb))
-        }
+        (AttributeValue::N(na), AttributeValue::N(nb)) => Some(compare_number_strings(na, nb)),
         (AttributeValue::S(sa), AttributeValue::S(sb)) => Some(sa.cmp(sb)),
         (AttributeValue::B(ba), AttributeValue::B(bb)) => Some(ba.cmp(bb)),
         _ => None,
