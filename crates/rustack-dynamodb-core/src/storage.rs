@@ -285,7 +285,7 @@ fn normalize_number(s: &str) -> NormalizedNumber {
 
 /// Compare two DynamoDB number strings with arbitrary precision and zero heap
 /// allocations.
-fn compare_number_strings(a: &str, b: &str) -> Ordering {
+pub(crate) fn compare_number_strings(a: &str, b: &str) -> Ordering {
     let na = normalize_number(a);
     let nb = normalize_number(b);
 

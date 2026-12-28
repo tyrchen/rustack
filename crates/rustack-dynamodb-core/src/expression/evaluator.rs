@@ -4,7 +4,7 @@
 //! then evaluates condition expressions to booleans, applies update mutations, or
 //! projects attributes.
 
-use std::collections::HashMap;
+use std::{cmp::Ordering, collections::HashMap};
 
 use rustack_dynamodb_model::AttributeValue;
 
@@ -15,6 +15,7 @@ use super::{
     },
     parser::ExpressionError,
 };
+use crate::storage::compare_number_strings;
 
 // ---------------------------------------------------------------------------
 // Evaluation context
@@ -713,9 +714,10 @@ fn compare_values(
         // Ordered types: support all six comparison operators.
         (AttributeValue::S(a), AttributeValue::S(b)) => Ok(compare_ord(a, b, op)),
         (AttributeValue::N(a), AttributeValue::N(b)) => {
-            let fa = parse_number(a)?;
-            let fb = parse_number(b)?;
-            Ok(compare_f64(fa, fb, op))
+            require_number(a)?;
+            require_number(b)?;
+            let order = compare_number_strings(a, b);
+            Ok(compare_ord(&order, &Ordering::Equal, op))
         }
         (AttributeValue::B(a), AttributeValue::B(b)) => Ok(compare_ord(a, b, op)),
 
@@ -808,14 +810,8 @@ fn deep_equal_values(a: &AttributeValue, b: &AttributeValue) -> bool {
     match (a, b) {
         (AttributeValue::S(a), AttributeValue::S(b)) => a == b,
         (AttributeValue::N(a), AttributeValue::N(b)) => {
-            // Compare numerically to handle "1" == "1.0" etc.
-            let Ok(fa) = a.parse::<f64>() else {
-                return a == b;
-            };
-            let Ok(fb) = b.parse::<f64>() else {
-                return a == b;
-            };
-            (fa - fb).abs() < f64::EPSILON
+            // "1" and "1.0" are the same number.
+            compare_number_strings(a, b) == Ordering::Equal
         }
         (AttributeValue::B(a), AttributeValue::B(b)) => a == b,
         (AttributeValue::Bool(a), AttributeValue::Bool(b))
@@ -843,21 +839,12 @@ fn compare_ord<T: Ord>(a: &T, b: &T, op: CompareOp) -> bool {
     }
 }
 
-/// Floating-point comparison for DynamoDB number values.
-fn compare_f64(a: f64, b: f64, op: CompareOp) -> bool {
-    match op {
-        CompareOp::Eq => (a - b).abs() < f64::EPSILON,
-        CompareOp::Ne => (a - b).abs() >= f64::EPSILON,
-        CompareOp::Lt => a < b,
-        CompareOp::Le => a <= b,
-        CompareOp::Gt => a > b,
-        CompareOp::Ge => a >= b,
+/// Rejects a string that is not a number.
+fn require_number(s: &str) -> Result<(), ExpressionError> {
+    if s.parse::<f64>().is_ok() {
+        return Ok(());
     }
-}
-
-/// Parse a DynamoDB number string to f64.
-fn parse_number(s: &str) -> Result<f64, ExpressionError> {
-    s.parse::<f64>().map_err(|_| ExpressionError::TypeMismatch {
+    Err(ExpressionError::TypeMismatch {
         message: format!("'{s}' is not a valid number"),
     })
 }
@@ -1725,6 +1712,32 @@ mod tests {
             values: &values,
         };
         assert!(ctx.evaluate(&expr).unwrap());
+    }
+
+    #[test]
+    fn test_should_compare_numbers_beyond_f64_precision() {
+        let number = |n: &str| AttributeValue::N(n.to_owned());
+        let stored = "117862457009766400";
+        for (other, order) in [
+            ("117862457009766399", Ordering::Greater),
+            ("117862457009766400.0", Ordering::Equal),
+            ("1.178624570097664e17", Ordering::Equal),
+            ("117862457009766401", Ordering::Less),
+        ] {
+            for (op, holds) in [
+                (CompareOp::Eq, order == Ordering::Equal),
+                (CompareOp::Ne, order != Ordering::Equal),
+                (CompareOp::Lt, order == Ordering::Less),
+                (CompareOp::Le, order != Ordering::Greater),
+                (CompareOp::Gt, order == Ordering::Greater),
+                (CompareOp::Ge, order != Ordering::Less),
+            ] {
+                let found = compare_values(&number(stored), &number(other), op).unwrap();
+                assert_eq!(found, holds, "{stored} {op:?} {other}");
+            }
+            let same = deep_equal_values(&number(stored), &number(other));
+            assert_eq!(same, order == Ordering::Equal, "{stored} and {other}");
+        }
     }
 
     #[test]

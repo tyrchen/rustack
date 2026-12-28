@@ -87,7 +87,7 @@ const MAX_SIGNIFICANT_DIGITS: usize = 38;
 ///
 /// Returns `Ok(())` if the number is valid, or an error with an appropriate
 /// message for invalid format, overflow, underflow, or precision violations.
-fn validate_number_string(s: &str) -> Result<(), DynamoDBError> {
+pub(crate) fn validate_number_string(s: &str) -> Result<(), DynamoDBError> {
     // Reject leading/trailing spaces.
     if s != s.trim() {
         return Err(DynamoDBError::validation(
@@ -227,7 +227,7 @@ fn validate_numbers_in_item(item: &HashMap<String, AttributeValue>) -> Result<()
 }
 
 /// Recursively validate number-type values in an `AttributeValue`.
-fn validate_numbers_in_value(val: &AttributeValue) -> Result<(), DynamoDBError> {
+pub(crate) fn validate_numbers_in_value(val: &AttributeValue) -> Result<(), DynamoDBError> {
     match val {
         AttributeValue::N(s) => validate_number_string(s),
         AttributeValue::Ns(nums) => {
@@ -1453,8 +1453,9 @@ impl RustackDynamoDB {
             input.return_values_on_condition_check_failure.as_deref(),
         )?;
 
-        // Validate numbers in item.
+        // Validate numbers in item and in expression attribute values.
         validate_numbers_in_item(&input.item)?;
+        validate_numbers_in_item(&input.expression_attribute_values)?;
 
         // Validate item size.
         let size = calculate_item_size(&input.item);
@@ -1752,6 +1753,9 @@ impl RustackDynamoDB {
             merge_expression_names(&mut input.expression_attribute_names, names);
             merge_expression_values(&mut input.expression_attribute_values, values);
         }
+
+        // Validate numbers in expression attribute values.
+        validate_numbers_in_item(&input.expression_attribute_values)?;
 
         // Reject empty condition expression.
         validate_condition_not_empty(input.condition_expression.as_deref())?;
@@ -2270,6 +2274,9 @@ impl RustackDynamoDB {
             }
         }
 
+        // Validate numbers in expression attribute values.
+        validate_numbers_in_item(&input.expression_attribute_values)?;
+
         // Parse key condition expression (must exist for Query).
         let key_condition = input.key_condition_expression.as_deref().ok_or_else(|| {
             DynamoDBError::validation("KeyConditionExpression is required for Query")
@@ -2621,6 +2628,9 @@ impl RustackDynamoDB {
                 input.projection_expression = Some(convert_attributes_to_get(atg));
             }
         }
+
+        // Validate numbers in expression attribute values.
+        validate_numbers_in_item(&input.expression_attribute_values)?;
 
         // Reject empty filter expression (before parsing attempt).
         validate_filter_not_empty(input.filter_expression.as_deref())?;

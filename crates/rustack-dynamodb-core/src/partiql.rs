@@ -14,7 +14,10 @@ use rustack_dynamodb_model::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::provider::RustackDynamoDB;
+use crate::{
+    provider::{RustackDynamoDB, validate_number_string, validate_numbers_in_value},
+    storage::compare_number_strings,
+};
 
 /// Wire input for `DynamoDB_20120810.ExecuteStatement`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -130,6 +133,9 @@ pub fn execute_statement(
     let stmt = input.statement.trim().trim_end_matches(';').trim();
     if stmt.is_empty() {
         return Err(DynamoDBError::validation("Statement must not be empty"));
+    }
+    for parameter in &input.parameters {
+        validate_numbers_in_value(parameter)?;
     }
     let upper = stmt.to_ascii_uppercase();
     let mut param_idx = 0usize;
@@ -473,9 +479,7 @@ fn parse_order_by(raw: &str) -> Option<(String, bool)> {
 fn cmp_attr_opt(a: Option<&AttributeValue>, b: Option<&AttributeValue>) -> std::cmp::Ordering {
     match (a, b) {
         (Some(AttributeValue::N(na)), Some(AttributeValue::N(nb))) => {
-            let fa = na.parse::<f64>().unwrap_or(0.0);
-            let fb = nb.parse::<f64>().unwrap_or(0.0);
-            fa.total_cmp(&fb)
+            compare_number_strings(na, nb)
         }
         (Some(AttributeValue::S(sa)), Some(AttributeValue::S(sb))) => sa.cmp(sb),
         (Some(AttributeValue::Bool(ba)), Some(AttributeValue::Bool(bb))) => ba.cmp(bb),
@@ -887,11 +891,7 @@ fn eval_where_cond(cond: &WhereCond, item: &HashMap<String, AttributeValue>) -> 
 
 fn cmp_attr_same_type(a: &AttributeValue, b: &AttributeValue) -> Option<std::cmp::Ordering> {
     match (a, b) {
-        (AttributeValue::N(na), AttributeValue::N(nb)) => {
-            let fa = na.parse::<f64>().ok()?;
-            let fb = nb.parse::<f64>().ok()?;
-            Some(fa.total_cmp(&fb))
-        }
+        (AttributeValue::N(na), AttributeValue::N(nb)) => Some(compare_number_strings(na, nb)),
         (AttributeValue::S(sa), AttributeValue::S(sb)) => Some(sa.cmp(sb)),
         (AttributeValue::B(ba), AttributeValue::B(bb)) => Some(ba.cmp(bb)),
         _ => None,
@@ -971,6 +971,7 @@ fn parse_value_expr(
         return Ok(AttributeValue::L(list));
     }
     if s.parse::<f64>().is_ok() {
+        validate_number_string(s)?;
         return Ok(AttributeValue::N(s.to_owned()));
     }
     Err(DynamoDBError::validation(format!(
@@ -1073,6 +1074,80 @@ mod tests {
 
     use super::*;
     use crate::config::DynamoDBConfig;
+
+    #[test]
+    fn test_should_refuse_an_operand_that_is_not_a_number() {
+        fn input<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+            serde_json::from_value(value).unwrap()
+        }
+        let ddb = RustackDynamoDB::new(DynamoDBConfig::default());
+        ddb.handle_create_table(input(serde_json::json!({
+            "TableName": "numbers",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        })))
+        .unwrap();
+        let item = serde_json::json!({"pk": {"S": "a"}, "n": {"N": "0"}});
+        ddb.handle_put_item(input(
+            serde_json::json!({"TableName": "numbers", "Item": item}),
+        ))
+        .unwrap();
+
+        for (operand, is_number) in [("NaN", false), ("inf", false), ("", false), ("0.0", true)] {
+            for value in [
+                serde_json::json!({"N": operand}),
+                serde_json::json!({"L": [{"N": operand}]}),
+            ] {
+                let request = |extra: serde_json::Value| {
+                    let mut request = serde_json::json!({
+                        "TableName": "numbers",
+                        "ExpressionAttributeValues": {":v": value}
+                    });
+                    request
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(extra.as_object().unwrap().clone());
+                    request
+                };
+                let condition = "n = :v OR n <> :v";
+                let key = serde_json::json!({"pk": {"S": "absent"}});
+                let put = ddb.handle_put_item(input(request(
+                    serde_json::json!({"Item": item, "ConditionExpression": condition}),
+                )));
+                let delete = ddb.handle_delete_item(input(request(
+                    serde_json::json!({"Key": key, "ConditionExpression": "n <> :v OR attribute_not_exists(n)"}),
+                )));
+                let scan = ddb.handle_scan(input(request(
+                    serde_json::json!({"FilterExpression": condition}),
+                )));
+                let mut by_key = request(serde_json::json!({
+                    "KeyConditionExpression": "pk = :pk",
+                    "FilterExpression": condition
+                }));
+                by_key["ExpressionAttributeValues"][":pk"] = serde_json::json!({"S": "a"});
+                let query = ddb.handle_query(input(by_key));
+                let select = execute_statement(
+                    &ddb,
+                    input(serde_json::json!({
+                        "Statement": "SELECT * FROM \"numbers\" WHERE n = ?",
+                        "Parameters": [value]
+                    })),
+                );
+                assert_eq!(put.is_ok(), is_number, "put {value}");
+                assert_eq!(delete.is_ok(), is_number, "delete {value}");
+                assert_eq!(scan.is_ok(), is_number, "scan {value}");
+                assert_eq!(query.is_ok(), is_number, "query {value}");
+                assert_eq!(select.is_ok(), is_number, "select {value}");
+            }
+        }
+        for literal in ["NaN", "inf"] {
+            let statement = format!("SELECT * FROM \"numbers\" WHERE n = {literal}");
+            let select =
+                execute_statement(&ddb, input(serde_json::json!({"Statement": statement})));
+            assert!(select.is_err(), "literal {literal}");
+        }
+    }
 
     #[test]
     fn test_should_execute_partiql_crud_and_batch_statements() {
