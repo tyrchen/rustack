@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.21.1](https://github.com/tyrchen/rustack/compare/v0.21.0...v0.21.1) - 2026-12-28
+
+### Bug Fixes
+
+- **DynamoDB**: condition, filter and key expressions, deep equality and PartiQL compare numbers exactly. Numbers that differ only beyond 53 bits, such as `117862457009766399` and `117862457009766400`, were equal before (#131).
+- **DynamoDB**: `PutItem`, `DeleteItem`, `Query`, `Scan` and PartiQL refuse an expression value or parameter that is not a number, such as `NaN`, with a `ValidationException` (#131).
+
 ## [0.21.0](https://github.com/tyrchen/rustack/compare/v0.20.0...v0.21.0) - 2026-12-26
 
 ### Features
