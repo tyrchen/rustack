@@ -457,8 +457,9 @@ pub fn parse_realtime_log_config(n: &Node) -> RealtimeLogConfig {
     }
 }
 
-/// Parse a tagging payload supporting both `<Tags><Items><Tag>...</Tag></Items></Tags>`
-/// (standard CloudFront wire format) and `<TagSet><Tag>...</Tag></TagSet>`.
+/// Parse a tagging payload supporting `<Tags><Items><Tag>...</Tag></Items></Tags>`
+/// (standard CloudFront wire format), `<Tags><TagSet><Tag>...</Tag></TagSet></Tags>`,
+/// and `<TagSet><Tag>...</Tag></TagSet>`.
 pub fn parse_tag_set(n: &Node) -> TagSet {
     let container = if n.name == "Tags" || n.name == "TagSet" {
         Some(n)
@@ -467,7 +468,10 @@ pub fn parse_tag_set(n: &Node) -> TagSet {
     };
     container
         .map(|ts| {
-            let holder = ts.child("Items").unwrap_or(ts);
+            let holder = ts
+                .child("Items")
+                .or_else(|| ts.child("TagSet"))
+                .unwrap_or(ts);
             holder
                 .children_named("Tag")
                 .map(|t| Tag {

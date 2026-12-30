@@ -25,7 +25,7 @@ jobs:
           fetch-depth: 0
           submodules: recursive
       - name: Install Rust
-        run: rustup show active-toolchain && rustup component add llvm-tools-preview
+        run: rustc --version && cargo --version && rustup component add llvm-tools-preview
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
       - name: Install nextest

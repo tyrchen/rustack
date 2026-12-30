@@ -9,7 +9,10 @@ class ActionError(Exception):
 
 SERVICES = frozenset(("s3", "dynamodb", "dynamodbstreams", "sqs", "ssm", "sns", "lambda",
                       "stepfunctions", "events", "logs", "kms", "kinesis", "secretsmanager",
-                      "ses", "apigatewayv2", "cloudwatch", "iam", "sts", "cloudfront"))
+                      "ses", "apigatewayv2", "cloudwatch", "iam", "sts", "cloudfront",
+                      "cognito-idp", "fis", "scheduler", "apigateway", "bedrock-runtime",
+                      "firehose", "pipes", "appconfig", "xray", "route53",
+                      "cognito-identity", "bedrock-agent-runtime"))
 FLAGS = ("s3", "dynamodb", "sqs", "ssm", "sns", "lambda", "stepfunctions")
 DEFAULTS = {"image-tag": "latest", "port": "4566", "default-region": "us-east-1",
             "log-level": "info", "wait-timeout": "30", "access-key": "test", "secret-key": "test",
@@ -68,7 +71,7 @@ class Settings:
             if values[key] not in ("true", "false"):
                 raise ActionError("input-" + key)
         selected = values["services"].split(",") if values["services"] else []
-        if len(selected) > 32 or len(selected) != len(set(selected)) or any(s not in SERVICES for s in selected):
+        if len(selected) > 64 or len(selected) != len(set(selected)) or any(s not in SERVICES for s in selected):
             raise ActionError("input-services")
         access, secret = values["access-key"], values["secret-key"]
         if bool(access) != bool(secret):

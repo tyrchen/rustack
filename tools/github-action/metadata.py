@@ -153,7 +153,7 @@ def readiness(raw):
     if not isinstance(value, dict) or value.get("ready") is not True:
         raise ActionError("http-not-ready")
     services = value.get("services")
-    if not isinstance(services, dict) or not 1 <= len(services) <= 32:
+    if not isinstance(services, dict) or not 1 <= len(services) <= 64:
         raise ActionError("http-services")
     for name, state in services.items():
         if (not isinstance(name, str) or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", name) is None

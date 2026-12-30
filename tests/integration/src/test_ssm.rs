@@ -128,12 +128,25 @@ mod tests {
             .await
             .expect("put secure string");
 
-        let get = client
+        // Without decryption, KMS-backed SecureString returns ciphertext.
+        let encrypted = client
             .get_parameter()
             .name(&name)
             .send()
             .await
-            .expect("get");
+            .expect("get encrypted");
+        let encrypted_value = encrypted.parameter().unwrap().value().unwrap();
+        assert_ne!(encrypted_value, "my-secret");
+        assert_ne!(encrypted_value, "");
+
+        // With decryption, returns the original plaintext.
+        let get = client
+            .get_parameter()
+            .name(&name)
+            .with_decryption(true)
+            .send()
+            .await
+            .expect("get decrypted");
         let param = get.parameter().unwrap();
         assert_eq!(param.value(), Some("my-secret"));
 
