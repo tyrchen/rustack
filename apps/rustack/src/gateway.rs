@@ -141,25 +141,35 @@ impl RouteDispatchTable {
 
     #[inline]
     fn fast_candidate_parts(&self, headers: &http::HeaderMap, path: &str) -> Option<usize> {
-        if let Some(target) = headers.get("x-amz-target").and_then(|v| v.to_str().ok()) {
-            let prefix = target.split_once('.').map_or(target, |(p, _)| p);
-            return match prefix {
-                p if p.starts_with("DynamoDB_") => self.dynamodb,
-                p if p.starts_with("DynamoDBStreams_") => self.dynamodbstreams,
-                "AmazonSQS" => self.sqs,
-                "AmazonSSM" => self.ssm,
-                "AWSStepFunctions" => self.stepfunctions,
-                "AWSEvents" => self.events,
-                "Logs_20140328" => self.logs,
-                "TrentService" => self.kms,
-                "Kinesis_20131202" => self.kinesis,
-                "secretsmanager" => self.secretsmanager,
-                "GraniteServiceVersion20100801" => self.cloudwatch,
-                "AWSCognitoIdentityProviderService" => self.cognito_idp,
-                "AWSCognitoIdentityService" => self.cognito_identity,
-                "Firehose_20150804" => self.firehose,
-                _ => None,
-            };
+        let mut targets = headers.get_all("x-amz-target").iter();
+        if let Some(first) = targets.next() {
+            // Multiple X-Amz-Target headers (for example conflicting DynamoDB + StepFunctions
+            // targets) must fall back to priority-ordered routing so higher-priority routers can
+            // reject the ambiguous envelope.
+            if targets.next().is_some() {
+                return None;
+            }
+            if let Ok(target) = first.to_str() {
+                let prefix = target.split_once('.').map_or(target, |(p, _)| p);
+                return match prefix {
+                    p if p.starts_with("DynamoDB_") => self.dynamodb,
+                    p if p.starts_with("DynamoDBStreams_") => self.dynamodbstreams,
+                    "AmazonSQS" => self.sqs,
+                    "AmazonSSM" => self.ssm,
+                    "AWSStepFunctions" => self.stepfunctions,
+                    "AWSEvents" => self.events,
+                    "Logs_20140328" => self.logs,
+                    "TrentService" => self.kms,
+                    "Kinesis_20131202" => self.kinesis,
+                    "secretsmanager" => self.secretsmanager,
+                    "GraniteServiceVersion20100801" => self.cloudwatch,
+                    "AWSCognitoIdentityProviderService" => self.cognito_idp,
+                    "AWSCognitoIdentityService" => self.cognito_identity,
+                    "Firehose_20150804" => self.firehose,
+                    _ => None,
+                };
+            }
+            return None;
         }
         if let Some(auth) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
             && let Some(rest) = auth.split("Credential=").nth(1)
@@ -2085,6 +2095,17 @@ mod tests {
             "AWSStepFunctions.StartExecution".parse().unwrap(),
         );
         assert_eq!(table.fast_candidate_parts(&h, "/"), Some(2));
+
+        let mut conflicting = http::HeaderMap::new();
+        conflicting.append(
+            "x-amz-target",
+            "DynamoDB_20120810.ListTables".parse().unwrap(),
+        );
+        conflicting.append(
+            "x-amz-target",
+            "AWSStepFunctions.ListStateMachines".parse().unwrap(),
+        );
+        assert_eq!(table.fast_candidate_parts(&conflicting, "/"), None);
 
         let mut sig_s3 = http::HeaderMap::new();
         sig_s3.insert(

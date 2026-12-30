@@ -415,11 +415,23 @@ impl RuntimeWorkers {
     pub(crate) async fn fire_due_events_now(&self, now_ms: i64) -> usize {
         let mut fired = 0usize;
         #[cfg(feature = "events")]
+        let mut events_fired = 0usize;
+        #[cfg(feature = "events")]
         if let Some(events) = &self.events {
-            fired = fired.saturating_add(events.fire_due_scheduled_rules(now_ms));
+            events_fired = events.fire_due_scheduled_rules(now_ms);
+            fired = fired.saturating_add(events_fired);
         }
-        if let Some(scheduler) = &self.scheduler {
-            fired = fired.saturating_add(scheduler.fire_due_schedules(now_ms).await);
+        let scheduler_fired = if let Some(scheduler) = &self.scheduler {
+            scheduler.fire_due_schedules(now_ms).await
+        } else {
+            0
+        };
+        fired = fired.saturating_add(scheduler_fired);
+        #[cfg(feature = "events")]
+        if (events_fired > 0 || scheduler_fired > 0)
+            && let Some(events) = &self.events
+        {
+            events.flush_deliveries().await;
         }
         if let Some(pipes) = &self.pipes {
             fired = fired.saturating_add(pipes.poll_running_pipes().await);

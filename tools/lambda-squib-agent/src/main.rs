@@ -12,6 +12,7 @@
 #![warn(missing_debug_implementations, rust_2024_compatibility)]
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs::{self, File},
     io::Cursor,
@@ -262,7 +263,8 @@ fn extract_zip(zip_bytes: &[u8], target: &Path) -> Result<()> {
             .by_index(index)
             .with_context(|| format!("open zip entry {index}"))?;
         let Some(enclosed) = entry.enclosed_name() else {
-            bail!("zip entry has invalid path: {}", entry.name());
+            let name = entry.name().unwrap_or(Cow::Borrowed("<invalid-utf8>"));
+            bail!("zip entry has invalid path: {name}");
         };
         let output = target.join(enclosed);
         if entry.is_dir() {

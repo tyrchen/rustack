@@ -15,15 +15,15 @@ import time
 import urllib.request
 
 
-CLI = "3.273.0"
-AWS = "7.52.1"
+CLI = "3.284.0"
+AWS = "7.58.0"
 COMPRESSED = 512 * 1024 * 1024
 EXPANDED = 2 * 1024 * 1024 * 1024
 HASHES = {
-    "arm64": ("c2e1b600b37d9d84551259b6f391f5035e336dfe63c49412f22d855a91995ed5",
-              "1976366b71dc08d8827a04fbb8eaf50a0d1ec5757726e593b6d7c27e7636daf8"),
-    "amd64": ("ec08f86671fd58f0a186540e1cee00066393beaf5c6716b0075f690919800432",
-              "2e705824a2103dd6e3dc66744ba2d55cad55d665476b3ffcd8ce024cf4cab081"),
+    "arm64": ("c6fb7d0578c8ec1b8064114b61d11208bc4cf99decbee20e174361709bbca6eb",
+              "51a556018c9007c18d0fa5d70be067c0b40618a7fbdc857c0090e70ceae381cd"),
+    "amd64": ("99a2fbfe3ba54abc18f9be7683344a584ac0d16e1ae388ed4cc285847461e85b",
+              "c423797907048e0ef424116421f73a25760c059ca502bb92198c395a5d8214d1"),
 }
 SELECTED = {"pulumi/pulumi": "bin/pulumi", "pulumi/pulumi-language-nodejs": "bin/pulumi-language-nodejs"}
 PROVIDER = "plugins/resource-aws-v" + AWS + "/pulumi-resource-aws"

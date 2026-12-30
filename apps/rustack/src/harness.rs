@@ -8,7 +8,7 @@
 //! use rustack_cli::harness::RustackTestServer;
 //!
 //! let server = RustackTestServer::builder()
-//!     .binary(env!("CARGO_BIN_EXE_rustack"))
+//!     .binary(option_env!("CARGO_BIN_EXE_rustack").unwrap_or("rustack"))
 //!     .enable_faults(true)
 //!     .spawn()
 //!     .await?;

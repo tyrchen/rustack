@@ -14,7 +14,7 @@ from lambda_fault_support import Metadata, invoke_json, poll_response
 from node_image_sdk import deployed
 from pulumi_archive import Archive, checkpoint, document, evidence_directory, private, require
 
-VERSIONS = {"cli": "3.273.0", "provider": "7.52.1", "sdk": "3.273.0", "aws": "7.52.1",
+VERSIONS = {"cli": "3.284.0", "provider": "7.58.0", "sdk": "3.284.0", "aws": "7.58.0",
             "node": "24.22.1", "dynamodb": "3.1105.0"}
 COMMANDS = ("version", "login", "init", "create", "refresh-created", "update", "refresh-updated",
             "reject-publish", "recover-publish", "settle-publish", "reject-logging", "recover-logging", "settle-logging",
@@ -252,7 +252,7 @@ class Driver:
             if label.startswith("reject-"):
                 require(b"ValidationException" in stdout + stderr)
             elif label == "version":
-                require(stdout.strip() == b"v3.273.0")
+                require(stdout.strip() == b"v3.284.0")
         self.audit_stages.append(stage)
 
     def exercise(self):

@@ -188,6 +188,7 @@ mod tests {
                     Err(error) => panic!("fixture accept failed: {error}"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(EXCHANGE)).unwrap();
             stream.set_write_timeout(Some(EXCHANGE)).unwrap();
             let mut request = [0; 1];
@@ -245,6 +246,7 @@ mod tests {
                         Err(error) => panic!("fixture accept failed: {error}"),
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(EXCHANGE)).unwrap();
                 stream.set_write_timeout(Some(EXCHANGE)).unwrap();
                 let mut received = vec![0; bytes.len()];

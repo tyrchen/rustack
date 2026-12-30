@@ -22,10 +22,10 @@ module.exports = (async () => {
         skipCredentialsValidation: true, skipMetadataApiCheck: true, skipRegionValidation: true,
         skipRequestingAccountId: true, sharedConfigFiles: [config.emptyConfig],
         sharedCredentialsFiles: [config.emptyConfig],
-    }, { version: "7.52.1" });
+    }, { version: "7.58.0" });
     const value = Number(process.env.RUSTACK_IAC_VALUE);
     const args = support.resourceArgs(config, value, process.env.RUSTACK_IAC_UNSUPPORTED);
-    const machine = new aws.sfn.StateMachine("target", args, { provider, version: "7.52.1" });
+    const machine = new aws.sfn.StateMachine("target", args, { provider, version: "7.58.0" });
     const ordinal = Number(process.env.RUSTACK_IAC_COMMAND);
     const stage = process.env.RUSTACK_IAC_GATE;
     return { targetArn: machine.arn.apply(arn => support.gateResource(arn, config, {

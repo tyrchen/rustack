@@ -54,6 +54,11 @@ class MetadataControls(unittest.TestCase):
 
     def test_should_require_structured_ready_and_local_canonical_identity(self):
         metadata.readiness(b'{"ready":true,"services":{"stepfunctions":"running"}}')
+        all_33 = json.dumps({
+            "ready": True,
+            "services": {f"svc-{i}": "running" for i in range(33)},
+        }).encode("utf-8")
+        metadata.readiness(all_33)
         for body in [b'{"ready":false,"services":{"s3":"running"}}', b'{"ready":true,"services":{}}',
                      b'{"ready":true,"services":{"s3":"starting"}}', b'{"message":"ok"}']:
             with self.assertRaises(ActionError):

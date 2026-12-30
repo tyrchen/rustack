@@ -13,7 +13,7 @@ import time
 
 
 SOURCE = Path(__file__).resolve().parent.parent / "lambda-fixtures" / "pulumi"
-VERSIONS = {"@pulumi/aws": "7.52.1", "@pulumi/pulumi": "3.273.0", "glob": "14.0.3", "minimatch": "11.0.3"}
+VERSIONS = {"@pulumi/aws": "7.58.0", "@pulumi/pulumi": "3.284.0"}
 
 
 def manifest():

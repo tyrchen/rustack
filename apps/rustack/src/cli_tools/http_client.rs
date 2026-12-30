@@ -52,6 +52,17 @@ impl KeepAliveClient {
         headers: &[(&str, &str)],
         body: Option<Bytes>,
     ) -> Result<(StatusCode, Bytes)> {
+        if tokio::time::timeout(Duration::from_secs(10), self.sender.ready())
+            .await
+            .context("connection ready timeout")?
+            .is_err()
+        {
+            // Idle keep-alive socket was closed before sending; reconnect once safely.
+            *self = Self::connect(&self.authority).await?;
+            tokio::time::timeout(Duration::from_secs(10), self.sender.ready())
+                .await
+                .context("connection ready timeout")??;
+        }
         let mut req_builder = Request::builder()
             .method(method)
             .uri(path)
@@ -129,4 +140,85 @@ pub(super) fn percentile(sorted: &[u64], p: f64) -> u64 {
     )]
     let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use http::Response;
+    use hyper::{server::conn::http1, service::service_fn};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_should_reuse_keep_alive_connection_across_back_to_back_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = http1::Builder::new()
+                .keep_alive(true)
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(|req| async move {
+                        let path = req.uri().path().to_owned();
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(path))))
+                    }),
+                )
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut client = KeepAliveClient::connect(&endpoint).await.unwrap();
+        for i in 0..32 {
+            let path = format!("/step/{i}");
+            let (status, body) = client
+                .request(Method::POST, &path, &[], Some(Bytes::from_static(b"{}")))
+                .await
+                .expect("back-to-back keep-alive request must succeed");
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body.as_ref(), path.as_bytes());
+        }
+        drop(client);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn test_should_reconnect_when_server_closes_keep_alive_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(|_| async move {
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut client = KeepAliveClient::connect(&endpoint).await.unwrap();
+        let (st1, b1) = client
+            .request(Method::GET, "/one", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(b1.as_ref(), b"ok");
+        let (st2, b2) = client
+            .request(Method::GET, "/two", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(b2.as_ref(), b"ok");
+        drop(client);
+        let _ = server.await;
+    }
 }

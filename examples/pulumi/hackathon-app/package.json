@@ -10,8 +10,8 @@
     "destroy": "pulumi destroy"
   },
   "dependencies": {
-    "@pulumi/aws": "7.30.0",
-    "@pulumi/pulumi": "3.261.0"
+    "@pulumi/aws": "7.58.0",
+    "@pulumi/pulumi": "3.284.0"
   },
   "devDependencies": {
     "typescript": "5.9.3"

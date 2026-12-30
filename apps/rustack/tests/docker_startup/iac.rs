@@ -106,10 +106,10 @@ fn validate(mode: Mode, observed: &Value) -> Result<()> {
             && value.mode == mode.name()
             && value.physical_stop != positive
             && value.actual_destroy == positive
-            && value.versions.cli == "3.273.0"
-            && value.versions.sdk == "3.273.0"
-            && value.versions.provider == "7.52.1"
-            && value.versions.aws == "7.52.1"
+            && value.versions.cli == "3.284.0"
+            && value.versions.sdk == "3.284.0"
+            && value.versions.provider == "7.58.0"
+            && value.versions.aws == "7.58.0"
             && value.versions.node == "24.22.1"
             && value.versions.dynamodb == "3.1105.0",
         "IaC semantic or source versions differ"
@@ -168,7 +168,7 @@ fn validate(mode: Mode, observed: &Value) -> Result<()> {
         "invalid IaC invocation or independent execution identities"
     );
     eprintln!(
-        "actual managed IaC CLI3.273.0/provider7.52.1: {}",
+        "actual managed IaC CLI3.284.0/provider7.58.0: {}",
         mode.name()
     );
     Ok(())

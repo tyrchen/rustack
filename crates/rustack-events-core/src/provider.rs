@@ -243,6 +243,12 @@ impl RustackEvents {
         self.delivery_queue.stats()
     }
 
+    /// Wait until all previously submitted delivery jobs have been processed by
+    /// the background worker (used after virtual clock advances).
+    pub async fn flush_deliveries(&self) {
+        self.delivery_queue.flush().await;
+    }
+
     /// Stop new events and drain accepted delivery batches.
     ///
     /// # Errors
