@@ -159,7 +159,7 @@ class Session {
         const up = ["up", "--yes", "--skip-preview", ...shared];
         const refresh = ["refresh", "--yes", "--expect-no-changes", ...shared];
         const version = await this.command("version", ["version"]);
-        check(version.trim() === "v3.273.0");
+        check(version.trim() === "v3.284.0");
         await this.command("login", ["login", this.environment.PULUMI_BACKEND_URL, "--non-interactive"]);
         await this.command("init", ["stack", "init", STACK, "--secrets-provider", "passphrase", "--non-interactive"]);
         await this.command("create", up, 21, "none", "created");

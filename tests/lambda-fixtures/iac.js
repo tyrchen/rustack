@@ -26,8 +26,8 @@ exports.handler = async (event, context) => {
         stage = "provenance";
         const versions = await runtime.source(deadline);
         stage = "versions";
-        runtime.check(versions.cli === "3.273.0" && versions.sdk === "3.273.0" && versions.aws === "7.52.1" &&
-            versions.provider === "7.52.1" && versions.dynamodb === "3.1105.0" && versions.node === "24.22.1");
+        runtime.check(versions.cli === "3.284.0" && versions.sdk === "3.284.0" && versions.aws === "7.58.0" &&
+            versions.provider === "7.58.0" && versions.dynamodb === "3.1105.0" && versions.node === "24.22.1");
         if (probe) {
             return { probe: true, requestId: context.awsRequestId, versions, counter, architecture: process.arch };
         }

@@ -158,7 +158,7 @@ def checkpoint(files, observation, stage, target_arn, secrets):
     require(isinstance(latest, dict) and isinstance(latest.get("manifest"), dict))
     manifest = latest["manifest"]
     version = manifest.get("version")
-    require(version in ("3.273.0", "v3.273.0") and
+    require(version in ("3.284.0", "v3.284.0") and
             manifest.get("magic") == hashlib.sha256(version.encode()).hexdigest())
     stamp = manifest.get("time")
     require(isinstance(stamp, str) and len(stamp) <= 64 and

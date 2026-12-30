@@ -9,11 +9,11 @@ const { performance } = require("node:perf_hooks");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const TOOLS = "/opt/pulumi";
-const PROVIDER = "plugins/resource-aws-v7.52.1/pulumi-resource-aws";
+const PROVIDER = "plugins/resource-aws-v7.58.0/pulumi-resource-aws";
 const FILES = ["bin/pulumi", "bin/pulumi-language-nodejs", PROVIDER];
 const ARCHIVES = {
-    arm64: ["c2e1b600b37d9d84551259b6f391f5035e336dfe63c49412f22d855a91995ed5", "1976366b71dc08d8827a04fbb8eaf50a0d1ec5757726e593b6d7c27e7636daf8"],
-    x64: ["ec08f86671fd58f0a186540e1cee00066393beaf5c6716b0075f690919800432", "2e705824a2103dd6e3dc66744ba2d55cad55d665476b3ffcd8ce024cf4cab081"],
+    arm64: ["c6fb7d0578c8ec1b8064114b61d11208bc4cf99decbee20e174361709bbca6eb", "51a556018c9007c18d0fa5d70be067c0b40618a7fbdc857c0090e70ceae381cd"],
+    x64: ["99a2fbfe3ba54abc18f9be7683344a584ac0d16e1ae388ed4cc285847461e85b", "c423797907048e0ef424116421f73a25760c059ca502bb92198c395a5d8214d1"],
 };
 function check(value) { if (!value) throw new Error("bounded IaC runtime validation failed"); }
 function fresh(deadline) { check(Number.isFinite(deadline) && performance.now() < deadline); }
@@ -49,7 +49,7 @@ async function source(deadline) {
     fresh(deadline);
     check(process.getuid() === 1000 && ARCHIVES[process.arch] !== undefined);
     const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await bytes(TOOLS + "/manifest.json", 16384)));
-    check(data.schemaVersion === 1 && data.cli === "3.273.0" && data.provider === "7.52.1" &&
+    check(data.schemaVersion === 1 && data.cli === "3.284.0" && data.provider === "7.58.0" &&
         data.architecture === (process.arch === "x64" ? "amd64" : "arm64") &&
         JSON.stringify(data.archives) === JSON.stringify(ARCHIVES[process.arch]) &&
         Array.isArray(data.files) && data.files.length === 3 &&
@@ -62,7 +62,7 @@ async function source(deadline) {
         const actual = await hash(file, 2 * 1024 ** 3, deadline);
         check(actual.bytes === entry.bytes && actual.sha256 === entry.sha256);
     }
-    return { cli: "3.273.0", provider: "7.52.1", sdk: require("@pulumi/pulumi/package.json").version,
+    return { cli: "3.284.0", provider: "7.58.0", sdk: require("@pulumi/pulumi/package.json").version,
         aws: require("@pulumi/aws/package.json").version, node: process.versions.node,
         dynamodb: require("@aws-sdk/client-dynamodb/package.json").version };
 }

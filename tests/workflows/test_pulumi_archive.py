@@ -14,7 +14,7 @@ from pulumi_archive import CAP, SIGNATURE, SECRET, checkpoint, document, evidenc
 SECRETS = (b"local-key", b"local-secret")
 PATH = "backend/.pulumi/stacks/rustack-iac/fixture.json"
 ARN = "arn:aws:states:us-east-1:000000000000:stateMachine:Target"
-MANIFEST = {"version": "3.273.0", "magic": hashlib.sha256(b"3.273.0").hexdigest(), "time": "2026-10-31T07:00:00Z"}
+MANIFEST = {"version": "3.284.0", "magic": hashlib.sha256(b"3.284.0").hexdigest(), "time": "2026-10-31T07:00:00Z"}
 STACK = "organization/rustack-iac/fixture"
 
 
