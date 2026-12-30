@@ -1098,7 +1098,7 @@ impl RustackSqs {
         let config = Arc::clone(&self.config);
         let max_per_sec = input.max_number_of_messages_per_second;
 
-        tokio::spawn(async move {
+        let move_task_fut = async move {
             let mut remaining_budget = to_move.max(1000);
             while remaining_budget > 0 {
                 if cancel.load(Ordering::Acquire) {
@@ -1186,7 +1186,13 @@ impl RustackSqs {
             } else {
                 "COMPLETED".clone_into(&mut status.write());
             }
-        });
+        };
+
+        if max_per_sec.is_some_and(|rps| rps > 0) {
+            tokio::spawn(move_task_fut);
+        } else {
+            move_task_fut.await;
+        }
 
         Ok(StartMessageMoveTaskOutput {
             task_handle: Some(task_handle),
@@ -1448,7 +1454,7 @@ mod v4_tests {
             .unwrap();
         assert!(started.task_handle.is_some());
 
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        // Unthrottled moves complete deterministically before StartMessageMoveTask returns.
         let listed = sqs
             .list_message_move_tasks(ListMessageMoveTasksInput {
                 source_arn: "arn:aws:sqs:us-east-1:000000000000:orders-dlq".to_owned(),
@@ -1472,6 +1478,63 @@ mod v4_tests {
             .await
             .unwrap();
         assert_eq!(received.messages.len(), 3);
+        sqs.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn test_should_allow_cancelling_rate_limited_message_move_task() {
+        let sqs = RustackSqs::new(SqsConfig::default());
+        let _src_url = sqs
+            .create_queue(CreateQueueInput {
+                queue_name: "cancel-dst".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .queue_url
+            .unwrap();
+        let dlq_url = sqs
+            .create_queue(CreateQueueInput {
+                queue_name: "cancel-dlq".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .queue_url
+            .unwrap();
+        for i in 0..3 {
+            sqs.send_message(SendMessageInput {
+                queue_url: dlq_url.clone(),
+                message_body: format!("msg-{i}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        let started = sqs
+            .start_message_move_task(StartMessageMoveTaskInput {
+                source_arn: "arn:aws:sqs:us-east-1:000000000000:cancel-dlq".to_owned(),
+                destination_arn: Some("arn:aws:sqs:us-east-1:000000000000:cancel-dst".to_owned()),
+                max_number_of_messages_per_second: Some(1),
+            })
+            .await
+            .unwrap();
+        let handle = started.task_handle.unwrap();
+        let _ = sqs
+            .cancel_message_move_task(CancelMessageMoveTaskInput {
+                task_handle: handle,
+            })
+            .await
+            .unwrap();
+        let listed = sqs
+            .list_message_move_tasks(ListMessageMoveTasksInput {
+                source_arn: "arn:aws:sqs:us-east-1:000000000000:cancel-dlq".to_owned(),
+                max_results: Some(5),
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.results.len(), 1);
+        assert_eq!(listed.results[0].status.as_deref(), Some("CANCELLED"));
         sqs.shutdown_all().await;
     }
 
