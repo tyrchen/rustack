@@ -7,7 +7,8 @@
 //! # Architecture
 //!
 //! ```text
-//! DashMap<PartitionKey, BTreeMap<SortableAttributeValue, StoredItem>>
+//! DashMap<PartitionKey, Partition>
+//! Partition = Hot(BTreeMap<SortableAttributeValue, StoredItem>) | Spilled(file)
 //! ```
 //!
 //! - Partition-level concurrency: different partitions can be read/written concurrently without
@@ -16,20 +17,27 @@
 //!   [`SortableAttributeValue`], which implements [`Ord`] following DynamoDB comparison rules.
 //! - For tables without a sort key, a sentinel value is used as the single BTreeMap key per
 //!   partition.
+//! - Memory pressure: a partition moves to a file and back in place, under the exclusive lock of
+//!   its map entry (see the `partition` module). Counters change under the same lock as the items
+//!   that they count.
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Bound,
-    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
 };
 
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::one::MappedRef};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use rustack_core::memory_governor::GlobalMemoryGovernor;
 use rustack_dynamodb_model::{AttributeValue, types::ScalarAttributeType};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::debug;
+use tracing::{debug, warn};
+
+use crate::partition::{Partition, PartitionItems, PreviousRevision, SpillError, StoredItem};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -53,6 +61,13 @@ pub enum StorageError {
         expected: String,
         /// The actual type descriptor.
         actual: String,
+    },
+    /// A partition was moved to a file under memory pressure and the file cannot be read back.
+    #[error("a partition spilled to disk cannot be read back: {source}")]
+    SpilledPartitionUnreadable {
+        /// Why the file cannot be read.
+        #[source]
+        source: SpillError,
     },
 }
 
@@ -453,95 +468,96 @@ impl SortKeyCondition {
 }
 
 // ---------------------------------------------------------------------------
-// StoredItem
-// ---------------------------------------------------------------------------
-
-/// Previous revision retained only while eventual-consistency lag simulation
-/// is enabled (`rustack_core::physics::global_eventual_consistency_ms() > 0`).
-#[derive(Debug, Clone)]
-struct PreviousRevision {
-    written_at_ms: i64,
-    previous_attributes: Option<HashMap<String, AttributeValue>>,
-}
-
-/// An item stored in the table, containing all attributes and its cached
-/// DynamoDB byte size so reads, pagination, and deletes avoid recomputation.
-#[derive(Debug, Clone)]
-struct StoredItem {
-    /// The full set of attributes for this item, including key attributes.
-    attributes: HashMap<String, AttributeValue>,
-    /// Precomputed DynamoDB item size in bytes.
-    size_bytes: u64,
-    /// Optional previous revision for simulating AWS eventual consistency lag.
-    previous: Option<Box<PreviousRevision>>,
-}
-
-/// Cold partition spilled to a private temporary JSON file under memory pressure.
-struct SpilledPartition {
-    file: Option<tempfile::NamedTempFile>,
-    size_bytes: u64,
-}
-
-impl std::fmt::Debug for SpilledPartition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpilledPartition")
-            .field("size_bytes", &self.size_bytes)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Drop for SpilledPartition {
-    fn drop(&mut self) {
-        if let Some(temp_file) = self.file.take() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || drop(temp_file));
-            } else {
-                drop(temp_file);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // TableStorage
 // ---------------------------------------------------------------------------
 
+/// Items of one `Query` or `Scan` page and the key to continue after, if there are more.
+pub type ItemsPage = (Vec<HashMap<String, AttributeValue>>, Option<PrimaryKey>);
+
+/// The items of a partition that is in memory, locked for reading.
+type HotPartitionRef<'a> = MappedRef<'a, AttributeValue, Partition, PartitionItems>;
+
+/// Change of the bytes in memory below which the memory governor is not told.
+const GOVERNOR_STRIDE_BYTES: u64 = 64 * 1024;
+
+/// Further partitions that a spill tries when one has content that a file cannot hold.
+const SPARE_SPILL_CANDIDATES: usize = 8;
+
+/// Partitions that a table keeps in memory even when the budget is exceeded.
+const MIN_HOT_PARTITIONS: usize = 16;
+
 /// Hybrid in-memory + cold-disk-spill storage for a single DynamoDB table.
 ///
-/// Uses [`DashMap`] for concurrent partition-level access and [`BTreeMap`]
-/// for sort key ordering within each partition. Under memory pressure
-/// (`GlobalMemoryGovernor`), cold partitions can be spilled to private temporary
+/// Uses [`DashMap`] for concurrent partition-level access and
+/// [`BTreeMap`](std::collections::BTreeMap) for sort key ordering within each partition. Under
+/// memory pressure ([`GlobalMemoryGovernor`]), cold partitions can be spilled to private temporary
 /// files and rehydrated transparently on demand.
+///
+/// # Locks
+///
+/// No method takes a second entry of `data` while it holds one exclusively, and none asks for an
+/// exclusive entry while it holds any other. Iterations therefore never bring a partition back
+/// into memory; they read the file of a spilled one ([`Partition::view`]).
 #[derive(Debug)]
 pub struct TableStorage {
-    /// Hot partitions kept in RAM: partition key -> sorted items.
-    data: DashMap<AttributeValue, BTreeMap<SortableAttributeValue, StoredItem>>,
-    /// Cold partitions spilled to private temporary files when memory budget is exceeded.
-    spilled: DashMap<AttributeValue, SpilledPartition>,
-    /// Fast atomic mirror of `spilled.len()` so the hot path avoids scanning DashMap shards.
-    spilled_count: std::sync::atomic::AtomicUsize,
+    /// All partitions, in memory or spilled: partition key -> sorted items.
+    data: DashMap<AttributeValue, Partition>,
+    /// Number of partitions in `data` that are spilled.
+    spilled_count: AtomicUsize,
+    /// Item bytes of the partitions in `data` that are spilled.
+    spilled_bytes: AtomicU64,
+    /// Held shared by [`Self::hold_hot`] and exclusively by a spill, which does not wait for it.
+    spill_gate: RwLock<()>,
+    /// The budget was exceeded and no partition has been spilled for it yet.
+    spill_due: AtomicBool,
     /// The key schema for this table.
     key_schema: KeySchema,
     /// Total number of items in the table (hot + spilled).
     item_count: AtomicU64,
     /// Total size of all items in bytes (approximate, following DynamoDB rules).
     total_size: AtomicU64,
-    /// Last `total_size` checkpoint synced to [`GlobalMemoryGovernor`] (in 64 KiB strides).
-    governor_synced_bytes: AtomicU64,
+    /// The budget that this table's memory counts against.
+    governor: &'static GlobalMemoryGovernor,
+    /// Bytes that `governor` counts for this table; follows the bytes in memory in strides.
+    accounted_bytes: AtomicU64,
+    /// Serializes changes of `accounted_bytes` and of the governor's counter.
+    accounting: Mutex<()>,
+}
+
+/// Partitions stay in memory while this value lives; see [`TableStorage::hold_hot`].
+#[derive(Debug)]
+pub(crate) struct HotHold<'a> {
+    _no_spill: RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for TableStorage {
+    fn drop(&mut self) {
+        self.governor.release(*self.accounted_bytes.get_mut());
+    }
 }
 
 impl TableStorage {
     /// Creates a new empty `TableStorage` with the given key schema.
     #[must_use]
     pub fn new(key_schema: KeySchema) -> Self {
+        Self::with_governor(key_schema, GlobalMemoryGovernor::global())
+    }
+
+    /// Creates a new empty `TableStorage` whose memory counts against `governor`.
+    #[must_use]
+    pub fn with_governor(key_schema: KeySchema, governor: &'static GlobalMemoryGovernor) -> Self {
         Self {
             data: DashMap::new(),
-            spilled: DashMap::new(),
-            spilled_count: std::sync::atomic::AtomicUsize::new(0),
+            spilled_count: AtomicUsize::new(0),
+            spilled_bytes: AtomicU64::new(0),
+            spill_gate: RwLock::new(()),
+            spill_due: AtomicBool::new(false),
             key_schema,
             item_count: AtomicU64::new(0),
             total_size: AtomicU64::new(0),
-            governor_synced_bytes: AtomicU64::new(0),
+            governor,
+            accounted_bytes: AtomicU64::new(0),
+            accounting: Mutex::new(()),
         }
     }
 
@@ -551,165 +567,168 @@ impl TableStorage {
         self.spilled_count.load(AtomicOrdering::Relaxed)
     }
 
-    fn sync_memory_governor(&self, current_total: u64) -> bool {
-        const STRIDE: u64 = 64 * 1024;
-        let synced = self.governor_synced_bytes.load(AtomicOrdering::Relaxed);
-        if current_total >= synced.saturating_add(STRIDE) {
-            let delta = current_total - synced;
-            if self
-                .governor_synced_bytes
-                .compare_exchange(
-                    synced,
-                    current_total,
-                    AtomicOrdering::Relaxed,
-                    AtomicOrdering::Relaxed,
-                )
-                .is_ok()
-            {
-                return rustack_core::memory_governor::GlobalMemoryGovernor::global()
-                    .try_account(delta);
-            }
-        } else if synced >= current_total.saturating_add(STRIDE) {
-            let delta = synced - current_total;
-            if self
-                .governor_synced_bytes
-                .compare_exchange(
-                    synced,
-                    current_total,
-                    AtomicOrdering::Relaxed,
-                    AtomicOrdering::Relaxed,
-                )
-                .is_ok()
-            {
-                rustack_core::memory_governor::GlobalMemoryGovernor::global().release(delta);
-            }
+    /// Item bytes that are in memory, not in spill files.
+    fn hot_bytes(&self) -> u64 {
+        self.total_size
+            .load(AtomicOrdering::Relaxed)
+            .saturating_sub(self.spilled_bytes.load(AtomicOrdering::Relaxed))
+    }
+
+    /// Tell the governor how much memory this table uses, if that changed by a stride, and note
+    /// that a spill is due if the table grew and the budget is exceeded.
+    fn sync_memory_governor(&self) {
+        let accounted = self.accounted_bytes.load(AtomicOrdering::Relaxed);
+        if self.hot_bytes().abs_diff(accounted) < GOVERNOR_STRIDE_BYTES {
+            return;
         }
-        true
+        // Another thread that is here already accounts for this change too, or the next one does.
+        let Some(_accounting) = self.accounting.try_lock() else {
+            return;
+        };
+        let hot = self.hot_bytes();
+        let accounted = self.accounted_bytes.swap(hot, AtomicOrdering::Relaxed);
+        if hot < accounted {
+            self.governor.release(accounted - hot);
+        } else if !self.governor.try_account(hot - accounted) {
+            self.spill_due.store(true, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Spill a partition if one is due and the table has more than it may always keep.
+    ///
+    /// If the partitions are held in memory right now, the spill stays due for a later call.
+    pub(crate) fn relieve_memory_pressure(&self) {
+        if !self.spill_due.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        let hot_partitions = self
+            .data
+            .len()
+            .saturating_sub(self.spilled_partition_count());
+        if hot_partitions <= MIN_HOT_PARTITIONS {
+            self.spill_due.store(false, AtomicOrdering::Relaxed);
+        } else if let Some(gate) = self.spill_gate.try_write() {
+            self.spill_due.store(false, AtomicOrdering::Relaxed);
+            self.spill_behind_gate(1, &gate);
+        }
     }
 
     /// Spill up to `max_partitions` hot partitions to private temporary files to
-    /// reclaim RAM under [`rustack_core::memory_governor::GlobalMemoryGovernor`] pressure.
+    /// reclaim RAM under [`GlobalMemoryGovernor`] pressure.
+    ///
+    /// A partition that cannot be written to a file stays in memory. Nothing is spilled while
+    /// another thread spills or needs the partitions of this table in memory.
     pub fn spill_cold_partitions(&self, max_partitions: usize) -> usize {
-        self.spill_cold_partitions_excluding(max_partitions, None)
+        self.spill_gate
+            .try_write()
+            .map_or(0, |gate| self.spill_behind_gate(max_partitions, &gate))
     }
 
-    fn spill_cold_partitions_excluding(
-        &self,
-        max_partitions: usize,
-        exclude_pk: Option<&AttributeValue>,
-    ) -> usize {
-        if max_partitions == 0 || self.data.is_empty() {
-            return 0;
-        }
+    fn spill_behind_gate(&self, max_partitions: usize, _gate: &RwLockWriteGuard<'_, ()>) -> usize {
         let candidates: Vec<AttributeValue> = self
             .data
             .iter()
-            .filter(|e| exclude_pk.is_none_or(|ex| e.key() != ex))
-            .take(max_partitions)
-            .map(|e| e.key().clone())
+            .filter(|entry| entry.value().hot().is_some())
+            .take(max_partitions.saturating_add(SPARE_SPILL_CANDIDATES))
+            .map(|entry| entry.key().clone())
             .collect();
 
-        let mut spilled_count = 0usize;
-        for pk in candidates {
-            let Some((_, partition)) = self.data.remove(&pk) else {
+        let mut spilled = 0usize;
+        for partition_key in candidates {
+            if spilled == max_partitions {
+                break;
+            }
+            let Some(mut partition) = self.data.get_mut(&partition_key) else {
                 continue;
             };
-            let part_bytes: u64 = partition.values().map(|s| s.size_bytes).sum();
-            let items: Vec<HashMap<String, AttributeValue>> =
-                partition.into_values().map(|s| s.attributes).collect();
-            let Ok(tmp) = tempfile::NamedTempFile::new() else {
-                // Re-insert into RAM if temp file cannot be created.
-                let mut restored = BTreeMap::new();
-                for item in items {
-                    if let Ok(key) = extract_primary_key(&self.key_schema, &item) {
-                        let sk = key.sort_key.unwrap_or(SortableAttributeValue::Sentinel);
-                        let sz = calculate_item_size(&item);
-                        restored.insert(
-                            sk,
-                            StoredItem {
-                                attributes: item,
-                                size_bytes: sz,
-                                previous: None,
-                            },
-                        );
+            match partition.spill(&self.key_schema) {
+                Ok(Some(bytes)) => {
+                    self.spilled_count.fetch_add(1, AtomicOrdering::Relaxed);
+                    self.spilled_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
+                    spilled += 1;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(%error, "a DynamoDB partition cannot be spilled and stays in memory");
+                    if matches!(error, SpillError::Io(_)) {
+                        break; // The disk, not the partition: the next one would fail as well.
                     }
                 }
-                self.data.insert(pk, restored);
-                break;
+            }
+        }
+        self.sync_memory_governor();
+        spilled
+    }
+
+    /// Make the file of every spilled partition unreadable.
+    #[cfg(test)]
+    pub(crate) fn truncate_spill_files(&self) {
+        for partition in &self.data {
+            partition.value().truncate_spill_file();
+        }
+    }
+
+    /// Bring `partition` into memory and apply `f` to its items, under its exclusive lock.
+    fn with_hot<R>(
+        &self,
+        partition: &mut Partition,
+        f: impl FnOnce(&mut PartitionItems) -> R,
+    ) -> Result<R, StorageError> {
+        let spilled_bytes = partition.spilled_bytes();
+        let result = partition.with_hot(&self.key_schema, f)?;
+        if let Some(bytes) = spilled_bytes {
+            self.spilled_count.fetch_sub(1, AtomicOrdering::Relaxed);
+            self.spilled_bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+        }
+        Ok(result)
+    }
+
+    /// The items of a partition, in memory and locked for reading, or `None` if it has none.
+    fn read_partition(
+        &self,
+        partition_key: &AttributeValue,
+    ) -> Result<Option<HotPartitionRef<'_>>, StorageError> {
+        loop {
+            let Some(entry) = self.data.get(partition_key) else {
+                return Ok(None);
             };
-            let mut writer = std::io::BufWriter::new(tmp.as_file());
-            if serde_json::to_writer(&mut writer, &items).is_ok()
-                && std::io::Write::flush(&mut writer).is_ok()
-            {
-                drop(writer);
-                self.spilled.insert(
-                    pk,
-                    SpilledPartition {
-                        file: Some(tmp),
-                        size_bytes: part_bytes,
-                    },
-                );
-                self.spilled_count.fetch_add(1, AtomicOrdering::Release);
-                rustack_core::memory_governor::GlobalMemoryGovernor::global().release(part_bytes);
-                spilled_count += 1;
+            // The shared lock has to go before the exclusive one is taken.
+            match entry.try_map(Partition::hot) {
+                Ok(items) => return Ok(Some(items)),
+                Err(spilled) => drop(spilled),
+            }
+            let Some(mut entry) = self.data.get_mut(partition_key) else {
+                return Ok(None);
+            };
+            self.with_hot(entry.value_mut(), |_| ())?;
+            if let Ok(items) = entry.downgrade().try_map(Partition::hot) {
+                return Ok(Some(items));
             }
         }
-        spilled_count
     }
 
-    fn ensure_partition_hydrated(&self, partition_key: &AttributeValue) {
-        use std::io::Seek as _;
-
-        if self.spilled_count.load(AtomicOrdering::Acquire) == 0 {
-            return;
-        }
-        let Some((pk, mut spilled)) = self.spilled.remove(partition_key) else {
-            return;
+    /// Bring the given partitions into memory and keep every partition of this table that is in
+    /// memory there for as long as the returned value lives.
+    ///
+    /// Reads and writes of these partitions need no file until then, so they cannot fail. A
+    /// request with several writes calls this before the first one.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
+    pub(crate) fn hold_hot<'a>(
+        &self,
+        partition_keys: impl IntoIterator<Item = &'a AttributeValue>,
+    ) -> Result<HotHold<'_>, StorageError> {
+        let hold = HotHold {
+            _no_spill: self.spill_gate.read(),
         };
-        self.spilled_count.fetch_sub(1, AtomicOrdering::Release);
-        let Some(mut temp_file) = spilled.file.take() else {
-            return;
-        };
-        if temp_file
-            .as_file_mut()
-            .seek(std::io::SeekFrom::Start(0))
-            .is_ok()
-        {
-            let reader = std::io::BufReader::new(temp_file.as_file());
-            if let Ok(items) =
-                serde_json::from_reader::<_, Vec<HashMap<String, AttributeValue>>>(reader)
-            {
-                let mut restored = BTreeMap::new();
-                for item in items {
-                    if let Ok(key) = extract_primary_key(&self.key_schema, &item) {
-                        let sk = key.sort_key.unwrap_or(SortableAttributeValue::Sentinel);
-                        let sz = calculate_item_size(&item);
-                        restored.insert(
-                            sk,
-                            StoredItem {
-                                attributes: item,
-                                size_bytes: sz,
-                                previous: None,
-                            },
-                        );
-                    }
-                }
-                let _ = rustack_core::memory_governor::GlobalMemoryGovernor::global()
-                    .try_account(spilled.size_bytes);
-                self.data.insert(pk, restored);
+        if self.spilled_partition_count() > 0 {
+            for partition_key in partition_keys {
+                let _ = self.read_partition(partition_key)?;
             }
         }
-        drop(temp_file);
-    }
-
-    fn ensure_all_hydrated(&self) {
-        if self.spilled_count.load(AtomicOrdering::Acquire) == 0 {
-            return;
-        }
-        let keys: Vec<AttributeValue> = self.spilled.iter().map(|e| e.key().clone()).collect();
-        for pk in keys {
-            self.ensure_partition_hydrated(&pk);
-        }
+        Ok(hold)
     }
 
     /// Returns a reference to the key schema.
@@ -733,15 +752,24 @@ impl TableStorage {
     /// Returns the number of live partition buckets currently allocated (hot + spilled).
     #[must_use]
     pub fn partition_count(&self) -> usize {
-        self.data.len() + self.spilled.len()
+        self.data.len()
     }
 
     /// Visit every stored item with its primary key without cloning item payloads.
-    pub fn for_each_item(&self, mut f: impl FnMut(&PrimaryKey, &HashMap<String, AttributeValue>)) {
-        self.ensure_all_hydrated();
+    ///
+    /// `f` runs under the shared lock of the visited partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back;
+    /// `f` has then not seen every item.
+    pub fn for_each_item(
+        &self,
+        mut f: impl FnMut(&PrimaryKey, &HashMap<String, AttributeValue>),
+    ) -> Result<(), StorageError> {
         for entry in &self.data {
             let pk = entry.key();
-            for (sk, stored) in entry.value() {
+            for (sk, stored) in entry.value().view(&self.key_schema)?.iter() {
                 let primary_key = PrimaryKey {
                     partition_key: pk.clone(),
                     sort_key: if matches!(sk, SortableAttributeValue::Sentinel) {
@@ -753,12 +781,23 @@ impl TableStorage {
                 f(&primary_key, &stored.attributes);
             }
         }
+        Ok(())
     }
 
-    /// Return all items in deterministic scan order for snapshot export.
-    #[must_use]
-    pub fn snapshot_items(&self) -> Vec<HashMap<String, AttributeValue>> {
-        self.scan(None, None, None, None).0
+    /// Return all items in deterministic scan order, without the size limit of a scan page.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
+    pub fn snapshot_items(&self) -> Result<Vec<HashMap<String, AttributeValue>>, StorageError> {
+        let mut partitions: Vec<_> = self.data.iter().collect();
+        partitions.sort_by(|a, b| compare_partition_keys(a.key(), b.key()));
+        let mut items = Vec::new();
+        for partition in &partitions {
+            let view = partition.value().view(&self.key_schema)?;
+            items.extend(view.values().map(|stored| stored.attributes.clone()));
+        }
+        Ok(items)
     }
 
     /// Inserts or replaces an item in the table.
@@ -769,13 +808,14 @@ impl TableStorage {
     ///
     /// Returns `StorageError::MissingKeyAttribute` if a required key attribute
     /// is missing from the item, or `StorageError::InvalidKeyType` if a key
-    /// attribute has the wrong type.
+    /// attribute has the wrong type. Returns `StorageError::SpilledPartitionUnreadable`
+    /// if the partition of the item cannot be read back; nothing is written then.
     pub fn put_item(
         &self,
         item: HashMap<String, AttributeValue>,
     ) -> Result<Option<HashMap<String, AttributeValue>>, StorageError> {
         let primary_key = extract_primary_key(&self.key_schema, &item)?;
-        Ok(self.put_prepared(primary_key, item))
+        self.put_prepared(primary_key, item)
     }
 
     /// Commit an item whose key and value were validated during prepare.
@@ -783,18 +823,8 @@ impl TableStorage {
         &self,
         primary_key: PrimaryKey,
         item: HashMap<String, AttributeValue>,
-    ) -> Option<HashMap<String, AttributeValue>> {
+    ) -> Result<Option<HashMap<String, AttributeValue>>, StorageError> {
         let new_size = calculate_item_size(&item);
-        self.put_prepared_with_size(primary_key, item, new_size)
-    }
-
-    /// Commit an item whose key, value, and encoded byte size were already computed.
-    pub(crate) fn put_prepared_with_size(
-        &self,
-        primary_key: PrimaryKey,
-        item: HashMap<String, AttributeValue>,
-        new_size: u64,
-    ) -> Option<HashMap<String, AttributeValue>> {
         self.put_prepared_with_lag(primary_key, item, new_size, 0)
     }
 
@@ -805,90 +835,100 @@ impl TableStorage {
         item: HashMap<String, AttributeValue>,
         new_size: u64,
         lag_ms: u64,
-    ) -> Option<HashMap<String, AttributeValue>> {
-        self.ensure_partition_hydrated(&primary_key.partition_key);
+    ) -> Result<Option<HashMap<String, AttributeValue>>, StorageError> {
         let sort_key = primary_key
             .sort_key
             .unwrap_or(SortableAttributeValue::Sentinel);
 
         let old_item = {
             let mut partition = self.data.entry(primary_key.partition_key).or_default();
-            let previous = if lag_ms > 0 {
-                let prev_attrs = partition.get(&sort_key).map(|cur| cur.attributes.clone());
-                Some(Box::new(PreviousRevision {
-                    written_at_ms: rustack_core::clock::global().now_millis(),
-                    previous_attributes: prev_attrs,
-                }))
+            let old_item = self.with_hot(partition.value_mut(), |items| {
+                let previous = (lag_ms > 0).then(|| {
+                    Box::new(PreviousRevision {
+                        written_at_ms: rustack_core::clock::global().now_millis(),
+                        previous_attributes: items
+                            .get(&sort_key)
+                            .map(|current| current.attributes.clone()),
+                    })
+                });
+                let stored = StoredItem {
+                    attributes: item,
+                    size_bytes: new_size,
+                    previous,
+                };
+                items.insert(sort_key, stored)
+            })?;
+            self.total_size.fetch_add(new_size, AtomicOrdering::Relaxed);
+            if let Some(old) = &old_item {
+                self.total_size
+                    .fetch_sub(old.size_bytes, AtomicOrdering::Relaxed);
             } else {
-                None
-            };
-            let stored = StoredItem {
-                attributes: item,
-                size_bytes: new_size,
-                previous,
-            };
-            partition.insert(sort_key, stored)
+                self.item_count.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            old_item
         };
 
+        self.sync_memory_governor();
+        self.relieve_memory_pressure();
         if let Some(old) = old_item {
-            let old_size = old.size_bytes;
-            // Update total size: add new, subtract old.
-            self.total_size.fetch_add(new_size, AtomicOrdering::Relaxed);
-            let prev_total = self.total_size.fetch_sub(old_size, AtomicOrdering::Relaxed);
-            let _ = self.sync_memory_governor(prev_total.saturating_sub(old_size));
-            debug!(old_size, new_size, "replaced existing item");
-            Some(old.attributes)
+            debug!(
+                old_size = old.size_bytes,
+                new_size, "replaced existing item"
+            );
+            Ok(Some(old.attributes))
         } else {
-            self.item_count.fetch_add(1, AtomicOrdering::Relaxed);
-            let prev_total = self.total_size.fetch_add(new_size, AtomicOrdering::Relaxed);
-            let within_budget = self.sync_memory_governor(prev_total.saturating_add(new_size));
-            if !within_budget && self.data.len() > 16 {
-                let _ = self.spill_cold_partitions_excluding(1, None);
-            }
             debug!(new_size, "inserted new item");
-            None
+            Ok(None)
         }
     }
 
     /// Retrieves an item by its primary key.
     ///
     /// Returns `None` if the item does not exist.
-    #[must_use]
-    pub fn get_item(&self, key: &PrimaryKey) -> Option<HashMap<String, AttributeValue>> {
-        self.ensure_partition_hydrated(&key.partition_key);
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if the partition cannot be read back.
+    pub fn get_item(
+        &self,
+        key: &PrimaryKey,
+    ) -> Result<Option<HashMap<String, AttributeValue>>, StorageError> {
         let sort_key = key
             .sort_key
             .as_ref()
-            .map_or(&SortableAttributeValue::Sentinel, |sk| sk);
+            .unwrap_or(&SortableAttributeValue::Sentinel);
 
-        self.data
-            .get(&key.partition_key)
-            .and_then(|partition| partition.get(sort_key).map(|item| item.attributes.clone()))
+        Ok(self
+            .read_partition(&key.partition_key)?
+            .and_then(|partition| partition.get(sort_key).map(|item| item.attributes.clone())))
     }
 
     /// Retrieves an item honoring DynamoDB eventual consistency lag when
     /// `consistent_read` is `false` and `lag_ms > 0`.
     ///
     /// Returns `(item, stale_read_served)`.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if the partition cannot be read back.
+    #[allow(clippy::type_complexity)]
     pub fn get_item_with_lag(
         &self,
         key: &PrimaryKey,
         consistent_read: bool,
         lag_ms: u64,
         now_ms: i64,
-    ) -> (Option<HashMap<String, AttributeValue>>, bool) {
-        self.ensure_partition_hydrated(&key.partition_key);
+    ) -> Result<(Option<HashMap<String, AttributeValue>>, bool), StorageError> {
         let sort_key = key
             .sort_key
             .as_ref()
-            .map_or(&SortableAttributeValue::Sentinel, |sk| sk);
+            .unwrap_or(&SortableAttributeValue::Sentinel);
 
-        let Some(partition) = self.data.get(&key.partition_key) else {
-            return (None, false);
+        let Some(partition) = self.read_partition(&key.partition_key)? else {
+            return Ok((None, false));
         };
         let Some(item) = partition.get(sort_key) else {
-            return (None, false);
+            return Ok((None, false));
         };
         if !consistent_read
             && lag_ms > 0
@@ -896,10 +936,10 @@ impl TableStorage {
         {
             let elapsed = now_ms.saturating_sub(prev.written_at_ms);
             if elapsed >= 0 && u64::try_from(elapsed).unwrap_or(u64::MAX) < lag_ms {
-                return (prev.previous_attributes.clone(), true);
+                return Ok((prev.previous_attributes.clone(), true));
             }
         }
-        (Some(item.attributes.clone()), false)
+        Ok((Some(item.attributes.clone()), false))
     }
 
     /// Deletes an item by its primary key.
@@ -907,32 +947,46 @@ impl TableStorage {
     /// Returns the deleted item if it existed. Empty partitions are atomically
     /// reclaimed from the underlying [`DashMap`] so unique-partition deletes do
     /// not leak empty maps.
-    pub fn delete_item(&self, key: &PrimaryKey) -> Option<HashMap<String, AttributeValue>> {
-        self.ensure_partition_hydrated(&key.partition_key);
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if the partition cannot be read back;
+    /// nothing is deleted then.
+    pub fn delete_item(
+        &self,
+        key: &PrimaryKey,
+    ) -> Result<Option<HashMap<String, AttributeValue>>, StorageError> {
         let sort_key = key
             .sort_key
             .as_ref()
-            .map_or(&SortableAttributeValue::Sentinel, |sk| sk);
+            .unwrap_or(&SortableAttributeValue::Sentinel);
 
         let (removed, became_empty) = {
-            let mut partition = self.data.get_mut(&key.partition_key)?;
-            let item = partition.remove(sort_key)?;
-            (item, partition.is_empty())
+            let Some(mut partition) = self.data.get_mut(&key.partition_key) else {
+                return Ok(None);
+            };
+            let (removed, became_empty) = self.with_hot(partition.value_mut(), |items| {
+                (items.remove(sort_key), items.is_empty())
+            })?;
+            let Some(removed) = removed else {
+                return Ok(None);
+            };
+            self.item_count.fetch_sub(1, AtomicOrdering::Relaxed);
+            self.total_size
+                .fetch_sub(removed.size_bytes, AtomicOrdering::Relaxed);
+            (removed, became_empty)
         };
 
         if became_empty {
-            let _ = self
-                .data
-                .remove_if(&key.partition_key, |_, partition| partition.is_empty());
+            // An empty partition is never spilled, and one with a new item stays.
+            let _ = self.data.remove_if(&key.partition_key, |_, partition| {
+                partition.hot().is_some_and(PartitionItems::is_empty)
+            });
         }
 
-        let size = removed.size_bytes;
-        self.item_count.fetch_sub(1, AtomicOrdering::Relaxed);
-        let prev_total = self.total_size.fetch_sub(size, AtomicOrdering::Relaxed);
-        let _ = self.sync_memory_governor(prev_total.saturating_sub(size));
-        debug!(size, "deleted item");
-
-        Some(removed.attributes)
+        self.sync_memory_governor();
+        debug!(size = removed.size_bytes, "deleted item");
+        Ok(Some(removed.attributes))
     }
 
     /// Queries items in a single partition with optional sort key conditions.
@@ -940,7 +994,10 @@ impl TableStorage {
     /// Returns a tuple of (items, last_evaluated_key). The last evaluated key
     /// is `Some` when the result was truncated by the count limit or the 1 MB
     /// response size cap, indicating that more items are available for pagination.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
     pub fn query(
         &self,
         partition_key: &AttributeValue,
@@ -948,7 +1005,7 @@ impl TableStorage {
         scan_forward: bool,
         limit: Option<usize>,
         exclusive_start_key: Option<&SortableAttributeValue>,
-    ) -> (Vec<HashMap<String, AttributeValue>>, Option<PrimaryKey>) {
+    ) -> Result<ItemsPage, StorageError> {
         let (items, last_key, _, _) = self.query_with_lag(
             partition_key,
             sort_condition,
@@ -958,8 +1015,8 @@ impl TableStorage {
             true,
             0,
             0,
-        );
-        (items, last_key)
+        )?;
+        Ok((items, last_key))
     }
 
     /// Queries items in a single partition honoring optional MVCC eventual-consistency
@@ -972,7 +1029,7 @@ impl TableStorage {
     ///
     /// Propagates any error returned by `visit`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn query_projected_with_lag<E>(
+    pub fn query_projected_with_lag<E: From<StorageError>>(
         &self,
         partition_key: &AttributeValue,
         sort_condition: Option<&SortKeyCondition>,
@@ -997,8 +1054,7 @@ impl TableStorage {
         /// DynamoDB caps a single Query response at 1 MB.
         const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
-        self.ensure_partition_hydrated(partition_key);
-        let Some(partition) = self.data.get(partition_key) else {
+        let Some(partition) = self.read_partition(partition_key)? else {
             return Ok((Vec::new(), None, 0, 0));
         };
 
@@ -1074,8 +1130,11 @@ impl TableStorage {
     /// lag (`!consistent_read && lag_ms > 0`).
     ///
     /// Returns `(items, last_evaluated_key, total_scanned_bytes, stale_reads_served)`.
-    #[allow(clippy::too_many_arguments)]
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn query_with_lag(
         &self,
         partition_key: &AttributeValue,
@@ -1086,13 +1145,16 @@ impl TableStorage {
         consistent_read: bool,
         lag_ms: u64,
         now_ms: i64,
-    ) -> (
-        Vec<HashMap<String, AttributeValue>>,
-        Option<PrimaryKey>,
-        u64,
-        u64,
-    ) {
-        let Ok(out) = self.query_projected_with_lag::<std::convert::Infallible>(
+    ) -> Result<
+        (
+            Vec<HashMap<String, AttributeValue>>,
+            Option<PrimaryKey>,
+            u64,
+            u64,
+        ),
+        StorageError,
+    > {
+        self.query_projected_with_lag(
             partition_key,
             sort_condition,
             scan_forward,
@@ -1102,8 +1164,7 @@ impl TableStorage {
             lag_ms,
             now_ms,
             |item| Ok(Some(item.clone())),
-        );
-        out
+        )
     }
 
     /// Scans all items in the table.
@@ -1114,14 +1175,17 @@ impl TableStorage {
     ///
     /// When `segment` and `total_segments` are provided, only items whose
     /// partition key hashes into the given segment are included (parallel scan).
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
     pub fn scan(
         &self,
         limit: Option<usize>,
         exclusive_start_key: Option<&PrimaryKey>,
         segment: Option<u32>,
         total_segments: Option<u32>,
-    ) -> (Vec<HashMap<String, AttributeValue>>, Option<PrimaryKey>) {
+    ) -> Result<ItemsPage, StorageError> {
         let (items, last_key, _, _) = self.scan_with_lag(
             limit,
             exclusive_start_key,
@@ -1130,8 +1194,8 @@ impl TableStorage {
             true,
             0,
             0,
-        );
-        (items, last_key)
+        )?;
+        Ok((items, last_key))
     }
 
     /// Scans all items in the table honoring MVCC eventual-consistency lag and
@@ -1142,7 +1206,7 @@ impl TableStorage {
     ///
     /// Propagates any error returned by `visit`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn scan_projected_with_lag<E>(
+    pub fn scan_projected_with_lag<E: From<StorageError>>(
         &self,
         limit: Option<usize>,
         exclusive_start_key: Option<&PrimaryKey>,
@@ -1166,7 +1230,6 @@ impl TableStorage {
         /// DynamoDB caps a single Scan/Query response at 1 MB.
         const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
-        self.ensure_all_hydrated();
         let parallel_filter = segment.zip(total_segments);
         let mut partition_entries: Vec<_> = self
             .data
@@ -1238,6 +1301,7 @@ impl TableStorage {
                         let start = start_sk.unwrap_or(&SortableAttributeValue::Sentinel);
                         for (sk, item) in entry
                             .value()
+                            .view(&self.key_schema)?
                             .range((Bound::Excluded(start.clone()), Bound::Unbounded))
                         {
                             if !push_stored(pk, sk, item)? {
@@ -1250,7 +1314,7 @@ impl TableStorage {
                 }
             }
 
-            for (sk, item) in entry.value() {
+            for (sk, item) in entry.value().view(&self.key_schema)?.iter() {
                 if !push_stored(pk, sk, item)? {
                     break 'outer;
                 }
@@ -1277,8 +1341,11 @@ impl TableStorage {
     /// lag (`!consistent_read && lag_ms > 0`).
     ///
     /// Returns `(items, last_evaluated_key, total_scanned_bytes, stale_reads_served)`.
-    #[allow(clippy::too_many_arguments)]
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn scan_with_lag(
         &self,
         limit: Option<usize>,
@@ -1288,13 +1355,16 @@ impl TableStorage {
         consistent_read: bool,
         lag_ms: u64,
         now_ms: i64,
-    ) -> (
-        Vec<HashMap<String, AttributeValue>>,
-        Option<PrimaryKey>,
-        u64,
-        u64,
-    ) {
-        let Ok(out) = self.scan_projected_with_lag::<std::convert::Infallible>(
+    ) -> Result<
+        (
+            Vec<HashMap<String, AttributeValue>>,
+            Option<PrimaryKey>,
+            u64,
+            u64,
+        ),
+        StorageError,
+    > {
+        self.scan_projected_with_lag(
             limit,
             exclusive_start_key,
             segment,
@@ -1303,8 +1373,7 @@ impl TableStorage {
             lag_ms,
             now_ms,
             |item| Ok(Some(item.clone())),
-        );
-        out
+        )
     }
 }
 
@@ -1347,7 +1416,7 @@ pub fn partition_key_segment(pk: &AttributeValue, total_segments: u32) -> u32 {
 
 /// Collects items from a partition that match the sort key condition.
 fn collect_matching_items<'a>(
-    partition: &'a BTreeMap<SortableAttributeValue, StoredItem>,
+    partition: &'a PartitionItems,
     sort_condition: Option<&SortKeyCondition>,
     scan_forward: bool,
     limit: Option<usize>,
@@ -1374,7 +1443,7 @@ fn collect_matching_items<'a>(
 
 /// Collects all items in a partition, respecting direction and limit.
 fn collect_all_in_order<'a>(
-    partition: &'a BTreeMap<SortableAttributeValue, StoredItem>,
+    partition: &'a PartitionItems,
     scan_forward: bool,
     limit: usize,
     exclusive_start_key: Option<&SortableAttributeValue>,
@@ -1402,7 +1471,7 @@ fn collect_all_in_order<'a>(
 
 /// Collects items matching a sort key condition.
 fn collect_with_condition<'a>(
-    partition: &'a BTreeMap<SortableAttributeValue, StoredItem>,
+    partition: &'a PartitionItems,
     condition: &SortKeyCondition,
     scan_forward: bool,
     limit: usize,
@@ -1464,7 +1533,7 @@ fn collect_with_condition<'a>(
 
 /// Collects items within a BTreeMap range, respecting direction and pagination.
 fn collect_range<'a>(
-    partition: &'a BTreeMap<SortableAttributeValue, StoredItem>,
+    partition: &'a PartitionItems,
     lower: Bound<SortableAttributeValue>,
     upper: Bound<SortableAttributeValue>,
     scan_forward: bool,
@@ -1518,7 +1587,7 @@ fn collect_range<'a>(
 
 /// Collects items whose string sort key begins with the given prefix.
 fn collect_begins_with_str<'a>(
-    partition: &'a BTreeMap<SortableAttributeValue, StoredItem>,
+    partition: &'a PartitionItems,
     prefix: &str,
     scan_forward: bool,
     limit: usize,
@@ -1566,7 +1635,7 @@ fn collect_begins_with_str<'a>(
 
 /// Collects items whose binary sort key begins with the given byte prefix.
 fn collect_begins_with_bytes<'a>(
-    partition: &'a BTreeMap<SortableAttributeValue, StoredItem>,
+    partition: &'a PartitionItems,
     prefix: &[u8],
     scan_forward: bool,
     limit: usize,
@@ -1874,7 +1943,7 @@ mod tests {
             partition_key: AttributeValue::S("user1".to_owned()),
             sort_key: None,
         };
-        let retrieved = storage.get_item(&key);
+        let retrieved = storage.get_item(&key).unwrap();
         assert!(retrieved.is_some());
         assert_eq!(
             retrieved.as_ref().and_then(|i| i.get("name")),
@@ -1897,7 +1966,7 @@ mod tests {
             partition_key: AttributeValue::S("user1".to_owned()),
             sort_key: None,
         };
-        let deleted = storage.delete_item(&key);
+        let deleted = storage.delete_item(&key).unwrap();
         assert!(deleted.is_some());
         assert_eq!(
             deleted.as_ref().and_then(|i| i.get("name")),
@@ -1905,7 +1974,7 @@ mod tests {
         );
 
         // Item should no longer exist.
-        assert!(storage.get_item(&key).is_none());
+        assert!(storage.get_item(&key).unwrap().is_none());
         assert_eq!(storage.item_count(), 0);
     }
 
@@ -1951,17 +2020,23 @@ mod tests {
             SortableAttributeValue::N("7".to_owned()),
         );
         let pk = AttributeValue::S("partition1".to_owned());
-        let (items, _) = storage.query(&pk, Some(&condition), true, None, None);
+        let (items, _) = storage
+            .query(&pk, Some(&condition), true, None, None)
+            .unwrap();
         assert_eq!(items.len(), 5);
 
         // Gt 8.
         let condition = SortKeyCondition::Gt(SortableAttributeValue::N("8".to_owned()));
-        let (items, _) = storage.query(&pk, Some(&condition), true, None, None);
+        let (items, _) = storage
+            .query(&pk, Some(&condition), true, None, None)
+            .unwrap();
         assert_eq!(items.len(), 2);
 
         // Lt 3.
         let condition = SortKeyCondition::Lt(SortableAttributeValue::N("3".to_owned()));
-        let (items, _) = storage.query(&pk, Some(&condition), true, None, None);
+        let (items, _) = storage
+            .query(&pk, Some(&condition), true, None, None)
+            .unwrap();
         assert_eq!(items.len(), 2);
     }
 
@@ -1980,11 +2055,15 @@ mod tests {
 
         let pk = AttributeValue::S("partition1".to_owned());
         let condition = SortKeyCondition::BeginsWithStr("user#".to_owned());
-        let (items, _) = storage.query(&pk, Some(&condition), true, None, None);
+        let (items, _) = storage
+            .query(&pk, Some(&condition), true, None, None)
+            .unwrap();
         assert_eq!(items.len(), 3);
 
         let condition = SortKeyCondition::BeginsWithStr("order#".to_owned());
-        let (items, _) = storage.query(&pk, Some(&condition), true, None, None);
+        let (items, _) = storage
+            .query(&pk, Some(&condition), true, None, None)
+            .unwrap();
         assert_eq!(items.len(), 2);
     }
 
@@ -2000,7 +2079,7 @@ mod tests {
             storage.put_item(item).ok();
         }
 
-        let (items, last_key) = storage.scan(None, None, None, None);
+        let (items, last_key) = storage.scan(None, None, None, None).unwrap();
         assert_eq!(items.len(), 5);
         assert!(last_key.is_none());
     }
@@ -2017,12 +2096,14 @@ mod tests {
             storage.put_item(item).ok();
         }
 
-        let (items, last_key) = storage.scan(Some(3), None, None, None);
+        let (items, last_key) = storage.scan(Some(3), None, None, None).unwrap();
         assert_eq!(items.len(), 3);
         assert!(last_key.is_some());
 
         // Continue scanning from the last key.
-        let (items2, last_key2) = storage.scan(Some(3), last_key.as_ref(), None, None);
+        let (items2, last_key2) = storage
+            .scan(Some(3), last_key.as_ref(), None, None)
+            .unwrap();
         assert_eq!(items2.len(), 2);
         assert!(last_key2.is_none());
     }
@@ -2113,7 +2194,7 @@ mod tests {
         }
 
         let pk = AttributeValue::S("p1".to_owned());
-        let (items, _) = storage.query(&pk, None, false, None, None);
+        let (items, _) = storage.query(&pk, None, false, None, None).unwrap();
         assert_eq!(items.len(), 5);
 
         // First item in reverse should be the one with sk=5.
@@ -2136,13 +2217,13 @@ mod tests {
         let pk = AttributeValue::S("p1".to_owned());
 
         // First page.
-        let (items, last_key) = storage.query(&pk, None, true, Some(3), None);
+        let (items, last_key) = storage.query(&pk, None, true, Some(3), None).unwrap();
         assert_eq!(items.len(), 3);
         assert!(last_key.is_some());
 
         // Second page using exclusive start key.
         let start_sk = last_key.as_ref().and_then(|k| k.sort_key.as_ref());
-        let (items2, _) = storage.query(&pk, None, true, Some(3), start_sk);
+        let (items2, _) = storage.query(&pk, None, true, Some(3), start_sk).unwrap();
         assert_eq!(items2.len(), 3);
 
         // Verify no overlap between pages.
@@ -2174,12 +2255,12 @@ mod tests {
             partition_key: AttributeValue::S("user1".to_owned()),
             sort_key: Some(SortableAttributeValue::S("profile".to_owned())),
         };
-        let retrieved = storage.get_item(&key);
+        let retrieved = storage.get_item(&key).unwrap();
         assert!(retrieved.is_some());
 
-        let deleted = storage.delete_item(&key);
+        let deleted = storage.delete_item(&key).unwrap();
         assert!(deleted.is_some());
-        assert!(storage.get_item(&key).is_none());
+        assert!(storage.get_item(&key).unwrap().is_none());
     }
 
     #[test]
@@ -2195,7 +2276,7 @@ mod tests {
             partition_key: AttributeValue::S("a".to_owned()),
             sort_key: None,
         };
-        storage.delete_item(&key);
+        storage.delete_item(&key).unwrap();
         assert_eq!(storage.total_size_bytes(), 0);
     }
 
@@ -2233,7 +2314,7 @@ mod tests {
     fn test_should_query_empty_partition() {
         let storage = TableStorage::new(string_key_schema());
         let pk = AttributeValue::S("nonexistent".to_owned());
-        let (items, last_key) = storage.query(&pk, None, true, None, None);
+        let (items, last_key) = storage.query(&pk, None, true, None, None).unwrap();
         assert_eq!(items.len(), 0);
         assert!(last_key.is_none());
     }
@@ -2252,7 +2333,9 @@ mod tests {
 
         let pk = AttributeValue::S("p1".to_owned());
         let condition = SortKeyCondition::Eq(SortableAttributeValue::S("b".to_owned()));
-        let (items, _) = storage.query(&pk, Some(&condition), true, None, None);
+        let (items, _) = storage
+            .query(&pk, Some(&condition), true, None, None)
+            .unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].get("sk"), Some(&AttributeValue::S("b".to_owned())));
     }
@@ -2280,12 +2363,192 @@ mod tests {
                 partition_key: AttributeValue::S(format!("part#{p}")),
                 sort_key: Some(SortableAttributeValue::S("s1".to_owned())),
             };
-            let got = storage.get_item(&key).expect("rehydrated item");
+            let got = storage.get_item(&key).unwrap().expect("rehydrated item");
             assert_eq!(
                 got.get("payload"),
                 Some(&AttributeValue::S(format!("val-{p}")))
             );
         }
         assert_eq!(storage.spilled_partition_count(), 0);
+    }
+
+    fn item_in(
+        partition: usize,
+        sort_key: &str,
+        version: usize,
+    ) -> HashMap<String, AttributeValue> {
+        make_item(&[
+            ("pk", AttributeValue::S(format!("p{partition}"))),
+            ("sk", AttributeValue::S(sort_key.to_owned())),
+            ("version", AttributeValue::N(version.to_string())),
+        ])
+    }
+
+    fn key_of(partition: usize, sort_key: &str) -> PrimaryKey {
+        PrimaryKey {
+            partition_key: AttributeValue::S(format!("p{partition}")),
+            sort_key: Some(SortableAttributeValue::S(sort_key.to_owned())),
+        }
+    }
+
+    #[test]
+    fn test_should_not_bring_partitions_into_memory_to_iterate() {
+        let storage = TableStorage::new(composite_key_schema());
+        for partition in 0..4 {
+            storage.put_item(item_in(partition, "s", 0)).unwrap();
+        }
+        assert_eq!(storage.spill_cold_partitions(3), 3);
+
+        assert_eq!(storage.scan(None, None, None, None).unwrap().0.len(), 4);
+        assert_eq!(storage.snapshot_items().unwrap().len(), 4);
+        let mut visited = 0;
+        storage.for_each_item(|_, _| visited += 1).unwrap();
+        assert_eq!(visited, 4);
+        assert_eq!(storage.spilled_partition_count(), 3);
+    }
+
+    #[test]
+    fn test_should_spill_another_partition_when_one_cannot_be_spilled() {
+        let mut deep = AttributeValue::Null(true);
+        for _ in 0..200 {
+            deep = AttributeValue::L(vec![deep]);
+        }
+        let storage = TableStorage::new(composite_key_schema());
+        for partition in 0..4 {
+            let mut item = item_in(partition, "s", 0);
+            if partition < 3 {
+                item.insert("deep".to_owned(), deep.clone());
+            }
+            storage.put_item(item).unwrap();
+        }
+        assert_eq!(storage.spill_cold_partitions(1), 1);
+        assert_eq!(storage.spilled_partition_count(), 1);
+        for partition in 0..4 {
+            assert!(storage.get_item(&key_of(partition, "s")).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn test_should_keep_held_partitions_in_memory() {
+        let storage = TableStorage::new(composite_key_schema());
+        storage.put_item(item_in(0, "s", 0)).unwrap();
+        storage.put_item(item_in(1, "s", 0)).unwrap();
+        assert_eq!(storage.spill_cold_partitions(2), 2);
+
+        let key = AttributeValue::S("p0".to_owned());
+        let hold = storage.hold_hot([&key]).unwrap();
+        assert_eq!(storage.spilled_partition_count(), 1);
+        assert_eq!(storage.spill_cold_partitions(2), 0);
+        drop(hold);
+        assert_eq!(storage.spill_cold_partitions(2), 1);
+    }
+
+    #[test]
+    fn test_should_fail_and_change_nothing_when_a_partition_cannot_be_read_back() {
+        let storage = TableStorage::new(composite_key_schema());
+        storage.put_item(item_in(0, "s", 0)).unwrap();
+        storage.spill_cold_partitions(1);
+        let size = storage.total_size_bytes();
+        storage.truncate_spill_files();
+
+        let unreadable = |result: Result<(), StorageError>| {
+            matches!(result, Err(StorageError::SpilledPartitionUnreadable { .. }))
+        };
+        let key = key_of(0, "s");
+        let partition_key = &key.partition_key;
+        assert!(unreadable(storage.get_item(&key).map(drop)));
+        assert!(unreadable(storage.put_item(item_in(0, "t", 1)).map(drop)));
+        assert!(unreadable(storage.delete_item(&key).map(drop)));
+        assert!(unreadable(
+            storage
+                .query(partition_key, None, true, None, None)
+                .map(drop)
+        ));
+        assert!(unreadable(storage.scan(None, None, None, None).map(drop)));
+        assert!(unreadable(storage.snapshot_items().map(drop)));
+        assert!(unreadable(storage.for_each_item(|_, _| ())));
+        assert!(unreadable(storage.hold_hot([partition_key]).map(drop)));
+        assert_eq!(storage.item_count(), 1);
+        assert_eq!(storage.total_size_bytes(), size);
+
+        // The rest of the table still works.
+        storage.put_item(item_in(1, "s", 0)).unwrap();
+        assert!(storage.get_item(&key_of(1, "s")).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_should_account_only_for_the_memory_in_use() {
+        static GOVERNOR: GlobalMemoryGovernor = GlobalMemoryGovernor::new(0);
+        let storage = TableStorage::with_governor(composite_key_schema(), &GOVERNOR);
+        let payload = AttributeValue::S("x".repeat(100 * 1024));
+        for partition in 0..10 {
+            let mut item = item_in(partition, "s", 0);
+            item.insert("payload".to_owned(), payload.clone());
+            storage.put_item(item).unwrap();
+        }
+        let in_use = |partitions: u64| {
+            let expected = partitions * 100 * 1024;
+            GOVERNOR.used_bytes().abs_diff(expected) < 2 * GOVERNOR_STRIDE_BYTES
+        };
+        assert!(in_use(10));
+        for _ in 0..20 {
+            assert_eq!(storage.spill_cold_partitions(8), 8);
+            assert!(in_use(2));
+            for partition in 0..10 {
+                storage.put_item(item_in(partition, "small", 0)).unwrap();
+            }
+            assert!(in_use(10));
+        }
+        storage.spill_cold_partitions(5);
+        drop(storage);
+        assert_eq!(GOVERNOR.used_bytes(), 0);
+    }
+
+    #[test]
+    fn test_should_keep_every_write_while_all_partitions_are_spilled_all_the_time() {
+        const PARTITIONS: usize = 3;
+        const THREADS: usize = 4;
+        let storage = TableStorage::new(composite_key_schema());
+        for partition in 0..PARTITIONS {
+            for thread in 0..THREADS {
+                storage
+                    .put_item(item_in(partition, &format!("kept{thread}"), 0))
+                    .unwrap();
+            }
+        }
+        let running = AtomicUsize::new(THREADS);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (storage, running) = (&storage, &running);
+                scope.spawn(move || {
+                    for version in 1..=500 {
+                        let partition = version % PARTITIONS;
+                        let kept = item_in(partition, &format!("kept{thread}"), version);
+                        let passing = item_in(partition, &format!("passing{thread}"), version);
+                        let key = key_of(partition, &format!("passing{thread}"));
+                        assert!(storage.put_item(kept).unwrap().is_some());
+                        assert!(storage.put_item(passing.clone()).unwrap().is_none());
+                        assert_eq!(storage.get_item(&key).unwrap().as_ref(), Some(&passing));
+                        let condition = SortKeyCondition::BeginsWithStr("kept".to_owned());
+                        let (items, _) = storage
+                            .query(&key.partition_key, Some(&condition), true, None, None)
+                            .unwrap();
+                        assert_eq!(items.len(), THREADS);
+                        assert_eq!(storage.delete_item(&key).unwrap().as_ref(), Some(&passing));
+                    }
+                    running.fetch_sub(1, AtomicOrdering::Relaxed);
+                });
+            }
+            scope.spawn(|| {
+                while running.load(AtomicOrdering::Relaxed) > 0 {
+                    storage.spill_cold_partitions(PARTITIONS);
+                }
+            });
+        });
+        let items = storage.snapshot_items().unwrap();
+        assert_eq!(items.len(), PARTITIONS * THREADS);
+        assert_eq!(storage.item_count(), items.len() as u64);
+        let size: u64 = items.iter().map(calculate_item_size).sum();
+        assert_eq!(storage.total_size_bytes(), size);
     }
 }

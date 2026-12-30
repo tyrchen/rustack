@@ -105,18 +105,26 @@ impl RuntimeWorkers {
     }
 
     /// Browse items inside one DynamoDB table for `GET /_rustack/browse/dynamodb/{table}`.
-    #[cfg_attr(not(feature = "dynamodb"), allow(clippy::unused_self))]
+    ///
+    /// Returns `Ok(None)` if the table does not exist, and an error message if its items cannot
+    /// be read.
+    #[cfg_attr(
+        not(feature = "dynamodb"),
+        allow(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
     pub(crate) fn browse_dynamodb_table(
         &self,
         table_name: &str,
         limit: usize,
-    ) -> Option<serde_json::Value> {
+    ) -> Result<Option<serde_json::Value>, String> {
         #[cfg(feature = "dynamodb")]
         if let Some(ddb) = &self.dynamodb {
-            return ddb.browse_table(table_name, limit);
+            return ddb
+                .browse_table(table_name, limit)
+                .map_err(|error| error.message);
         }
         let _ = (table_name, limit);
-        None
+        Ok(None)
     }
 
     /// Browse S3 buckets summary for `GET /_rustack/browse/s3`.

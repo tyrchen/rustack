@@ -91,10 +91,15 @@ impl RuntimeWorkers {
         let created_at_ms = rustack_core::clock::global().now_millis();
         let mut services_captured = Vec::with_capacity(self.hot_snapshot_participants.len() + 4);
         #[cfg(feature = "dynamodb")]
-        let dynamodb = self.dynamodb.as_ref().map(|d| {
+        let dynamodb = if let Some(dynamodb) = &self.dynamodb {
+            let snap = dynamodb
+                .export_snapshot()
+                .map_err(|err| anyhow::anyhow!("DynamoDB hot snapshot export failed: {err}"))?;
             services_captured.push("dynamodb");
-            d.export_snapshot()
-        });
+            Some(snap)
+        } else {
+            None
+        };
         #[cfg(feature = "s3")]
         let s3 = if let Some(s3) = &self.s3 {
             let dir = tempfile::tempdir()?;

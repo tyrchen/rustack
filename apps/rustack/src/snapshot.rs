@@ -282,7 +282,7 @@ impl SnapshotService for DynamoDBSnapshotService {
     }
 
     async fn save_meta(&self, _data_staging_dir: &Path) -> Result<Vec<u8>> {
-        encode_state(&self.provider.export_snapshot())
+        encode_state(&self.provider.export_snapshot()?)
     }
 
     async fn load_meta(&self, state_cbor: Vec<u8>, _data_staging_dir: &Path) -> Result<()> {

@@ -264,7 +264,7 @@ pub fn execute_transaction(
             && !snapshots.contains_key(&table_name)
             && let Some(table) = provider.state.get_table(&table_name)
         {
-            let (items, _) = table.storage.scan(None, None, None, None);
+            let (items, _) = table.storage.scan(None, None, None, None)?;
             snapshots.insert(table_name, items);
         }
     }
@@ -296,7 +296,7 @@ pub fn execute_transaction(
                             }
                             ks
                         };
-                        let (current, _) = table.storage.scan(None, None, None, None);
+                        let (current, _) = table.storage.scan(None, None, None, None)?;
                         for item in current {
                             let mut key = HashMap::new();
                             for k in &key_attrs {

@@ -29,8 +29,8 @@ use rustack_dynamodb_model::{
 use crate::{
     capacity::write_units,
     storage::{
-        KeySchema, PrimaryKey, SortKeyCondition, SortableAttributeValue, TableStorage,
-        calculate_item_size, partition_key_segment,
+        KeySchema, PrimaryKey, SortKeyCondition, SortableAttributeValue, StorageError,
+        TableStorage, calculate_item_size, partition_key_segment,
     },
 };
 
@@ -150,10 +150,14 @@ impl SecondaryIndex {
     }
 
     /// Backfill this index from all existing items in `storage`.
-    pub fn backfill_from(&self, storage: &TableStorage) {
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
+    pub fn backfill_from(&self, storage: &TableStorage) -> Result<(), StorageError> {
         storage.for_each_item(|pk, item| {
             self.apply_mutation(pk, None, Some(item));
-        });
+        })
     }
 
     /// Apply a base-table item mutation (`Put`, `Update`, `Delete`, TTL reap)
@@ -266,7 +270,10 @@ impl SecondaryIndex {
     /// Execute an `O(log N + K)` `Query` against this secondary index.
     ///
     /// Returns `(projected_items, last_evaluated_key, total_scanned_bytes)`.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
     pub fn query(
         &self,
         storage: &TableStorage,
@@ -275,7 +282,7 @@ impl SecondaryIndex {
         scan_forward: bool,
         limit: Option<usize>,
         exclusive_start_key: &HashMap<String, AttributeValue>,
-    ) -> IndexPageResult {
+    ) -> Result<IndexPageResult, StorageError> {
         let (items, lek, bytes, _) = self.query_with_lag(
             storage,
             partition_value,
@@ -286,16 +293,19 @@ impl SecondaryIndex {
             true,
             0,
             0,
-        );
-        (items, lek, bytes)
+        )?;
+        Ok((items, lek, bytes))
     }
 
     /// Execute an `O(log N + K)` `Query` against this secondary index honoring
     /// optional GSI/LSI MVCC replication lag (`!consistent_read && lag_ms > 0`).
     ///
     /// Returns `(projected_items, last_evaluated_key, total_scanned_bytes, stale_reads_served)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    #[must_use]
     pub fn query_with_lag(
         &self,
         storage: &TableStorage,
@@ -307,16 +317,19 @@ impl SecondaryIndex {
         consistent_read: bool,
         lag_ms: u64,
         now_ms: i64,
-    ) -> (
-        Vec<HashMap<String, AttributeValue>>,
-        Option<HashMap<String, AttributeValue>>,
-        u64,
-        u64,
-    ) {
+    ) -> Result<
+        (
+            Vec<HashMap<String, AttributeValue>>,
+            Option<HashMap<String, AttributeValue>>,
+            u64,
+            u64,
+        ),
+        StorageError,
+    > {
         const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
         let Some(partition) = self.data.get(partition_value) else {
-            return (Vec::new(), None, 0, 0);
+            return Ok((Vec::new(), None, 0, 0));
         };
 
         let start_entry = if exclusive_start_key.is_empty() {
@@ -361,7 +374,7 @@ impl SecondaryIndex {
                 continue;
             };
             let (maybe_raw, stale) =
-                storage.get_item_with_lag(&pk, effective_consistent, lag_ms, now_ms);
+                storage.get_item_with_lag(&pk, effective_consistent, lag_ms, now_ms)?;
             if stale {
                 stale_reads += 1;
             }
@@ -390,13 +403,16 @@ impl SecondaryIndex {
             None
         };
 
-        (selected, last_evaluated_key, cumulative_size, stale_reads)
+        Ok((selected, last_evaluated_key, cumulative_size, stale_reads))
     }
 
     /// Scan all sparse entries in this secondary index.
     ///
     /// Returns `(projected_items, last_evaluated_key, total_scanned_bytes)`.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
     pub fn scan(
         &self,
         storage: &TableStorage,
@@ -404,7 +420,7 @@ impl SecondaryIndex {
         exclusive_start_key: &HashMap<String, AttributeValue>,
         segment: Option<u32>,
         total_segments: Option<u32>,
-    ) -> IndexPageResult {
+    ) -> Result<IndexPageResult, StorageError> {
         let (items, lek, bytes, _) = self.scan_with_lag(
             storage,
             limit,
@@ -414,14 +430,17 @@ impl SecondaryIndex {
             true,
             0,
             0,
-        );
-        (items, lek, bytes)
+        )?;
+        Ok((items, lek, bytes))
     }
 
     /// Scan all sparse entries in this secondary index honoring optional
     /// GSI/LSI MVCC replication lag (`!consistent_read && lag_ms > 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::SpilledPartitionUnreadable` if a partition cannot be read back.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    #[must_use]
     pub fn scan_with_lag(
         &self,
         storage: &TableStorage,
@@ -432,12 +451,15 @@ impl SecondaryIndex {
         consistent_read: bool,
         lag_ms: u64,
         now_ms: i64,
-    ) -> (
-        Vec<HashMap<String, AttributeValue>>,
-        Option<HashMap<String, AttributeValue>>,
-        u64,
-        u64,
-    ) {
+    ) -> Result<
+        (
+            Vec<HashMap<String, AttributeValue>>,
+            Option<HashMap<String, AttributeValue>>,
+            u64,
+            u64,
+        ),
+        StorageError,
+    > {
         const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
         let parallel_filter = segment.zip(total_segments);
@@ -490,7 +512,7 @@ impl SecondaryIndex {
                     continue;
                 };
                 let (maybe_raw, stale) =
-                    storage.get_item_with_lag(&pk, effective_consistent, lag_ms, now_ms);
+                    storage.get_item_with_lag(&pk, effective_consistent, lag_ms, now_ms)?;
                 if stale {
                     stale_reads += 1;
                 }
@@ -520,7 +542,7 @@ impl SecondaryIndex {
             None
         };
 
-        (selected, last_evaluated_key, cumulative_size, stale_reads)
+        Ok((selected, last_evaluated_key, cumulative_size, stale_reads))
     }
 
     fn extract_index_key(

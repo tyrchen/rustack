@@ -1216,10 +1216,14 @@ impl ControlPlane {
             && !table.is_empty()
         {
             return match self.workers.browse_dynamodb_table(table, limit) {
-                Some(data) => json_response(StatusCode::OK, &data),
-                None => json_response(
+                Ok(Some(data)) => json_response(StatusCode::OK, &data),
+                Ok(None) => json_response(
                     StatusCode::NOT_FOUND,
                     &serde_json::json!({ "error": format!("table '{table}' not found") }),
+                ),
+                Err(error) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &serde_json::json!({ "error": error }),
                 ),
             };
         }

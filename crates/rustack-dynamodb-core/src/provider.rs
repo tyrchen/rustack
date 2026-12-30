@@ -1,7 +1,7 @@
 //! DynamoDB provider implementing all MVP operations.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -48,6 +48,7 @@ use rustack_dynamodb_model::{
     },
 };
 use tokio::task::spawn_blocking;
+use tracing::warn;
 
 use crate::{
     capacity::{
@@ -748,12 +749,23 @@ impl RustackDynamoDB {
     }
 
     /// Browse a bounded sample of items from a table for `GET /_rustack/browse/dynamodb/{table}`.
-    #[must_use]
-    pub fn browse_table(&self, table_name: &str, limit: usize) -> Option<serde_json::Value> {
-        let table = self.state.get_table(table_name)?;
+    ///
+    /// Returns `None` if the table does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the items of the table cannot be read.
+    pub fn browse_table(
+        &self,
+        table_name: &str,
+        limit: usize,
+    ) -> Result<Option<serde_json::Value>, DynamoDBError> {
+        let Some(table) = self.state.get_table(table_name) else {
+            return Ok(None);
+        };
         let capped = limit.clamp(1, 200);
-        let (items, last_key) = table.storage.scan(Some(capped), None, None, None);
-        Some(serde_json::json!({
+        let (items, last_key) = table.storage.scan(Some(capped), None, None, None)?;
+        Ok(Some(serde_json::json!({
             "table": table.name,
             "itemCount": table.storage.item_count(),
             "totalSizeBytes": table.storage.total_size_bytes(),
@@ -761,7 +773,7 @@ impl RustackDynamoDB {
             "returned": items.len(),
             "hasMore": last_key.is_some(),
             "items": items,
-        }))
+        })))
     }
 
     /// Delete all tables whose name starts with `prefix` (used for namespace
@@ -811,6 +823,7 @@ impl RustackDynamoDB {
                 item_count,
                 total_size_bytes: size_bytes,
                 partition_count,
+                spilled_partition_count: table.storage.spilled_partition_count(),
                 ttl_enabled,
                 ttl_index_len,
             });
@@ -859,8 +872,14 @@ impl RustackDynamoDB {
             for pk in candidates {
                 let _key_lock = self.key_locks.lock_one(&table.name, &pk);
                 // Re-verify against live storage to defend against stale index entries.
-                let Some(current) = table.storage.get_item(&pk) else {
-                    continue;
+                let current = match table.storage.get_item(&pk) {
+                    Ok(Some(current)) => current,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        warn!(table = %table.name, %error, "cannot check an expired item");
+                        table.ttl_index.upsert(&pk, Some(now));
+                        continue;
+                    }
                 };
                 if !is_item_expired(&current, &ttl_attr, now) {
                     if let Some(exp) = parse_ttl_epoch(&current, &ttl_attr) {
@@ -868,7 +887,12 @@ impl RustackDynamoDB {
                     }
                     continue;
                 }
-                if let Some(deleted) = table.storage.delete_item(&pk) {
+                let deleted = table.storage.delete_item(&pk).unwrap_or_else(|error| {
+                    warn!(table = %table.name, %error, "cannot delete an expired item");
+                    table.ttl_index.upsert(&pk, Some(now));
+                    None
+                });
+                if let Some(deleted) = deleted {
                     table.indexes.apply_mutation(&pk, Some(&deleted), None);
                     reaped += 1;
                     if stream_enabled {
@@ -895,13 +919,9 @@ impl RustackDynamoDB {
         &self,
         table: &DynamoDBTable,
         pk: &PrimaryKey,
-    ) -> Option<HashMap<String, AttributeValue>> {
+    ) -> Result<Option<HashMap<String, AttributeValue>>, DynamoDBError> {
         let item = table.storage.get_item(pk)?;
-        if self.is_eagerly_expired(table, &item) {
-            None
-        } else {
-            Some(item)
-        }
+        Ok(item.filter(|item| !self.is_eagerly_expired(table, item)))
     }
 
     fn effective_write_lag_ms(&self) -> u64 {
@@ -926,27 +946,23 @@ impl RustackDynamoDB {
         table: &DynamoDBTable,
         pk: &PrimaryKey,
         consistent_read: bool,
-    ) -> Option<HashMap<String, AttributeValue>> {
+    ) -> Result<Option<HashMap<String, AttributeValue>>, DynamoDBError> {
         let lag_ms = self.effective_read_lag_ms(&table.name, consistent_read);
         let item = if !consistent_read && lag_ms > 0 {
             let now_ms = rustack_core::clock::global().now_millis();
             let (maybe_item, stale) =
                 table
                     .storage
-                    .get_item_with_lag(pk, consistent_read, lag_ms, now_ms);
+                    .get_item_with_lag(pk, consistent_read, lag_ms, now_ms)?;
             if stale {
                 self.physics.record_stale_read();
                 self.faults.record_stale_read();
             }
-            maybe_item?
+            maybe_item
         } else {
             table.storage.get_item(pk)?
         };
-        if self.is_eagerly_expired(table, &item) {
-            None
-        } else {
-            Some(item)
-        }
+        Ok(item.filter(|item| !self.is_eagerly_expired(table, item)))
     }
 
     fn enforce_partition_physics(
@@ -1279,7 +1295,7 @@ impl RustackDynamoDB {
                     create.projection.clone(),
                     table.key_schema.clone(),
                 );
-                index.backfill_from(&table.storage);
+                index.backfill_from(&table.storage)?;
                 table.indexes.insert(index);
                 gsis.push(rustack_dynamodb_model::types::GlobalSecondaryIndex {
                     index_name: create.index_name,
@@ -1520,7 +1536,7 @@ impl RustackDynamoDB {
 
             // Evaluate condition expression if present.
             if let Some(ref expr) = parsed_condition {
-                let existing = self.get_visible_item(&table, &pk);
+                let existing = self.get_visible_item(&table, &pk)?;
                 let empty = HashMap::new();
                 let item_ref = existing.as_ref().unwrap_or(&empty);
                 let ctx = EvalContext {
@@ -1547,9 +1563,10 @@ impl RustackDynamoDB {
                 if has_ttl {
                     Self::sync_ttl_index(&table, &pk, Some(&new_item));
                 }
-                let old = table
-                    .storage
-                    .put_prepared_with_lag(pk.clone(), input.item, size, lag_ms);
+                let old =
+                    table
+                        .storage
+                        .put_prepared_with_lag(pk.clone(), input.item, size, lag_ms)?;
                 if has_indexes {
                     table
                         .indexes
@@ -1587,7 +1604,7 @@ impl RustackDynamoDB {
                 }
                 let old = table
                     .storage
-                    .put_prepared_with_lag(pk, input.item, size, lag_ms);
+                    .put_prepared_with_lag(pk, input.item, size, lag_ms)?;
                 (old, None, None)
             }
         };
@@ -1672,7 +1689,7 @@ impl RustackDynamoDB {
             false,
             if consistent { 1.0 } else { 0.5 },
         )?;
-        let item = self.get_visible_item_with_consistency(&table, &pk, consistent);
+        let item = self.get_visible_item_with_consistency(&table, &pk, consistent)?;
         let item_bytes = item.as_ref().map_or(0, calculate_item_size);
         let consumed_capacity = single_read_capacity(
             input.return_consumed_capacity.as_ref(),
@@ -1783,7 +1800,7 @@ impl RustackDynamoDB {
 
         // Evaluate condition expression if present.
         if let Some(ref expr) = parsed_condition {
-            let existing = self.get_visible_item(&table, &pk);
+            let existing = self.get_visible_item(&table, &pk)?;
             let empty = HashMap::new();
             let item_ref = existing.as_ref().unwrap_or(&empty);
             let ctx = EvalContext {
@@ -1804,7 +1821,7 @@ impl RustackDynamoDB {
             }
         }
 
-        let old = table.storage.delete_item(&pk);
+        let old = table.storage.delete_item(&pk)?;
         if old.is_some() {
             table.indexes.apply_mutation(&pk, old.as_ref(), None);
         }
@@ -1925,7 +1942,7 @@ impl RustackDynamoDB {
         let _key_lock = self.key_locks.lock_one(&table.name, &pk);
         self.enforce_partition_physics("UpdateItem", &table.name, &pk, true, 1.0)?;
 
-        let existing = self.get_visible_item(&table, &pk);
+        let existing = self.get_visible_item(&table, &pk)?;
         let mut item = existing.clone().unwrap_or_else(|| input.key.clone());
 
         // Legacy API: convert Expected to ConditionExpression.
@@ -2106,7 +2123,7 @@ impl RustackDynamoDB {
         }
 
         // Store updated item.
-        let old_item = table.storage.put_prepared(pk.clone(), item.clone());
+        let old_item = table.storage.put_prepared(pk.clone(), item.clone())?;
         let old_for_idx = old_item.as_ref().or(existing.as_ref());
         table.indexes.apply_mutation(&pk, old_for_idx, Some(&item));
         Self::sync_ttl_index(&table, &pk, Some(&item));
@@ -2415,7 +2432,7 @@ impl RustackDynamoDB {
                     consistent,
                     lag_ms,
                     now_ms,
-                );
+                )?;
                 for _ in 0..stale_reads {
                     self.physics.record_stale_read();
                 }
@@ -2484,7 +2501,7 @@ impl RustackDynamoDB {
                         consistent,
                         lag_ms,
                         now_ms,
-                        |item_ref| {
+                        |item_ref| -> Result<_, DynamoDBError> {
                             if let Some(ref ttl_attr) = eager_ttl_attr
                                 && is_item_expired(item_ref, ttl_attr, ttl_now_secs)
                             {
@@ -2732,7 +2749,7 @@ impl RustackDynamoDB {
                     consistent_read,
                     lag_ms,
                     now_ms,
-                );
+                )?;
                 for _ in 0..stale_reads {
                     self.physics.record_stale_read();
                 }
@@ -2786,7 +2803,7 @@ impl RustackDynamoDB {
                         consistent_read,
                         lag_ms,
                         now_ms,
-                        |item_ref| {
+                        |item_ref| -> Result<_, DynamoDBError> {
                             if let Some(ref ttl_attr) = eager_ttl_attr
                                 && is_item_expired(item_ref, ttl_attr, ttl_now_secs)
                             {
@@ -2962,7 +2979,8 @@ impl RustackDynamoDB {
                     throttled_keys.push(key.clone());
                     continue;
                 }
-                if let Some(item) = self.get_visible_item_with_consistency(&table, &pk, consistent)
+                if let Some(item) =
+                    self.get_visible_item_with_consistency(&table, &pk, consistent)?
                 {
                     capacity.add_read(
                         table_name,
@@ -3091,7 +3109,7 @@ impl RustackDynamoDB {
         capacity: &mut BatchCapacityAccumulator,
         pending_streams: &mut Vec<PreparedChange>,
         throttled_unprocessed: &mut Vec<WriteRequest>,
-    ) {
+    ) -> Result<(), DynamoDBError> {
         let has_indexes = !table.indexes.is_empty();
         let has_streams = table
             .stream_specification
@@ -3133,7 +3151,7 @@ impl RustackDynamoDB {
                             put.item,
                             size_bytes,
                             lag_ms,
-                        );
+                        )?;
                         if has_indexes {
                             table
                                 .indexes
@@ -3158,7 +3176,7 @@ impl RustackDynamoDB {
                         }
                         table
                             .storage
-                            .put_prepared_with_lag(key, put.item, size_bytes, lag_ms)
+                            .put_prepared_with_lag(key, put.item, size_bytes, lag_ms)?
                     }
                 };
                 // Drop any replaced item outside the per-key stripe lock.
@@ -3174,7 +3192,7 @@ impl RustackDynamoDB {
                 }
                 let old_item = {
                     let _guard = self.key_locks.lock_one(&table.name, &key);
-                    let old = table.storage.delete_item(&key);
+                    let old = table.storage.delete_item(&key)?;
                     if has_indexes && old.is_some() {
                         table.indexes.apply_mutation(&key, old.as_ref(), None);
                     }
@@ -3198,6 +3216,7 @@ impl RustackDynamoDB {
                 drop(old_item);
             }
         }
+        Ok(())
     }
 
     /// Handle `BatchWriteItem`.
@@ -3254,6 +3273,7 @@ impl RustackDynamoDB {
         let mut unprocessed_items: HashMap<String, Vec<WriteRequest>> = HashMap::new();
         let mut capacity = BatchCapacityAccumulator::new(input.return_consumed_capacity.as_ref());
         let mut pending_streams: Vec<PreparedChange> = Vec::new();
+        let mut applied = Ok(());
 
         for mut batch_table in validated_tables {
             let process_count = remaining_to_process.min(batch_table.write_requests.len());
@@ -3264,7 +3284,7 @@ impl RustackDynamoDB {
             } else {
                 Vec::new()
             };
-            self.apply_batch_table_writes(
+            applied = self.apply_batch_table_writes(
                 &batch_table.table,
                 batch_table.write_requests,
                 batch_table.validated_keys,
@@ -3272,14 +3292,19 @@ impl RustackDynamoDB {
                 &mut pending_streams,
                 &mut table_unprocessed,
             );
+            if applied.is_err() {
+                break;
+            }
             if !table_unprocessed.is_empty() {
                 unprocessed_items.insert(batch_table.table_name, table_unprocessed);
             }
         }
 
+        // The writes before a failed one are visible, so their stream records are due either way.
         for change in pending_streams {
             change.emit(self.emitter.as_ref());
         }
+        applied?;
 
         Ok(BatchWriteItemOutput {
             unprocessed_items,
@@ -3435,7 +3460,7 @@ impl RustackDynamoDB {
                 if let Some(exp) = parse_ttl_epoch(item, &spec.attribute_name) {
                     table.ttl_index.upsert(pk, Some(exp));
                 }
-            });
+            })?;
         }
 
         Ok(UpdateTimeToLiveOutput {
@@ -3531,7 +3556,7 @@ impl RustackDynamoDB {
             return Err(DynamoDBError::validation("BackupName must not be empty"));
         }
         let table = self.state.require_table(&input.table_name)?;
-        let (items, _) = table.storage.scan(None, None, None, None);
+        let items = table.storage.snapshot_items()?;
         let size_bytes = i64::try_from(table.storage.total_size_bytes()).unwrap_or(i64::MAX);
         let now_secs = to_epoch_seconds(rustack_core::clock::global().now_utc());
         let backup_id = uuid::Uuid::new_v4().simple().to_string();
@@ -3701,12 +3726,12 @@ impl RustackDynamoDB {
                     "Point-in-time recovery is not enabled for table '{source_name}'"
                 )));
             }
-            let (scanned, _) = table.storage.scan(None, None, None, None);
+            let items = table.storage.snapshot_items()?;
             (
                 table.attribute_definitions.read().clone(),
                 table.key_schema_elements.clone(),
                 table.billing_mode.read().clone(),
-                scanned,
+                items,
             )
         };
         let created = self.handle_create_table(CreateTableInput {
@@ -3765,7 +3790,7 @@ impl RustackDynamoDB {
         let table = self.state.get_table(table_name).ok_or_else(|| {
             DynamoDBError::resource_not_found(format!("Table {table_name} not found"))
         })?;
-        let (items, _) = table.storage.scan(None, None, None, None);
+        let items = table.storage.snapshot_items()?;
         let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
 
         let mut ndjson = Vec::new();
@@ -4206,7 +4231,7 @@ impl RustackDynamoDB {
         for (transact_item, (_, pk)) in input.transact_items.iter().zip(lock_keys.iter()) {
             let get = &transact_item.get;
             let table = self.state.require_table(&get.table_name)?;
-            let item = self.get_visible_item(&table, pk);
+            let item = self.get_visible_item(&table, pk)?;
             let item_bytes = item.as_ref().map_or(0, calculate_item_size);
             capacity.add_read(&table.name, transact_read_units(item_bytes));
 
@@ -4334,6 +4359,25 @@ impl RustackDynamoDB {
             .key_locks
             .lock_many(seen_keys.iter().map(|(t, k)| (t.as_str(), k)));
 
+        // Bring every partition of the transaction into memory and keep it there until the commit
+        // is done. A partition that cannot be read back fails the request here, before the first
+        // write; after this no write of the commit can fail.
+        let mut partitions: HashMap<&str, (Arc<DynamoDBTable>, Vec<&AttributeValue>)> =
+            HashMap::new();
+        for (table_name, key) in &seen_keys {
+            match partitions.entry(table_name.as_str()) {
+                Entry::Occupied(mut entry) => entry.get_mut().1.push(&key.partition_key),
+                Entry::Vacant(entry) => {
+                    let table = self.state.require_table(table_name)?;
+                    entry.insert((table, vec![&key.partition_key]));
+                }
+            }
+        }
+        let held = partitions
+            .values()
+            .map(|(table, keys)| table.storage.hold_hot(keys.iter().copied()))
+            .collect::<Result<Vec<_>, _>>()?;
+
         // Phase 2: Evaluate all condition expressions.
         let mut cancellation_reasons: Vec<CancellationReason> = vec![
             CancellationReason {
@@ -4384,7 +4428,11 @@ impl RustackDynamoDB {
             prepared.push(change);
         }
 
-        self.commit_prepared(prepared);
+        self.commit_prepared(prepared)?;
+        drop(held);
+        for (table, _) in partitions.values() {
+            table.storage.relieve_memory_pressure();
+        }
         let output = TransactWriteItemsOutput {
             consumed_capacity: capacity.finish(),
             item_collection_metrics: HashMap::new(),
@@ -4403,7 +4451,10 @@ impl RustackDynamoDB {
     }
 
     /// Commit fully prepared data before publishing any stream notifications.
-    fn commit_prepared(&self, prepared: Vec<PreparedChange>) {
+    ///
+    /// The caller holds the partitions of all changes in memory (`TableStorage::hold_hot`), so
+    /// that no write can fail after an earlier one was made.
+    fn commit_prepared(&self, prepared: Vec<PreparedChange>) -> Result<(), DynamoDBError> {
         for change in &prepared {
             if !change.mutate {
                 continue;
@@ -4412,7 +4463,7 @@ impl RustackDynamoDB {
                 change
                     .table
                     .storage
-                    .put_prepared(change.key.clone(), item.clone());
+                    .put_prepared(change.key.clone(), item.clone())?;
                 change.table.indexes.apply_mutation(
                     &change.key,
                     change.old_image.as_ref(),
@@ -4420,7 +4471,7 @@ impl RustackDynamoDB {
                 );
                 Self::sync_ttl_index(&change.table, &change.key, Some(item));
             } else {
-                change.table.storage.delete_item(&change.key);
+                change.table.storage.delete_item(&change.key)?;
                 if change.old_image.is_some() {
                     change.table.indexes.apply_mutation(
                         &change.key,
@@ -4434,6 +4485,7 @@ impl RustackDynamoDB {
         for change in prepared {
             change.emit(self.emitter.as_ref());
         }
+        Ok(())
     }
 
     fn admit_transaction_token(
@@ -4517,7 +4569,7 @@ impl RustackDynamoDB {
         }
         let key =
             extract_primary_key(&table.key_schema, key_map).map_err(storage_error_to_dynamodb)?;
-        let old_image = table.storage.get_item(&key);
+        let old_image = table.storage.get_item(&key)?;
         let new_image = if let Some(put) = &action.put {
             Some(put.item.clone())
         } else if let Some(update) = &action.update {
@@ -4637,7 +4689,13 @@ impl RustackDynamoDB {
             })?;
         let key_map: HashMap<String, AttributeValue> =
             extract_key_attributes(&put.item, &table.key_schema_elements);
-        let existing = self.get_visible_item(&table, &pk);
+        let existing = self
+            .get_visible_item(&table, &pk)
+            .map_err(|e| CancellationReason {
+                code: Some(e.code.as_str().to_owned()),
+                message: Some(e.message),
+                item: None,
+            })?;
         let empty = HashMap::new();
         let item_ref = existing.as_ref().unwrap_or(&empty);
         let empty_names = HashMap::new();
@@ -4709,7 +4767,13 @@ impl RustackDynamoDB {
             message: Some(e.to_string()),
             item: None,
         })?;
-        let existing = self.get_visible_item(&table, &pk);
+        let existing = self
+            .get_visible_item(&table, &pk)
+            .map_err(|e| CancellationReason {
+                code: Some(e.code.as_str().to_owned()),
+                message: Some(e.message),
+                item: None,
+            })?;
         let empty = HashMap::new();
         let item_ref = existing.as_ref().unwrap_or(&empty);
         let empty_names = HashMap::new();
