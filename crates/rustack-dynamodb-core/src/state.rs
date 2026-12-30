@@ -33,8 +33,10 @@ pub struct DynamoDBTableStats {
     pub item_count: u64,
     /// Estimated total item bytes.
     pub total_size_bytes: u64,
-    /// Number of live partition buckets allocated in memory.
+    /// Number of live partitions, in memory and spilled to disk.
     pub partition_count: usize,
+    /// Number of those partitions that memory pressure has moved to disk.
+    pub spilled_partition_count: usize,
     /// Whether TTL is enabled on this table.
     pub ttl_enabled: bool,
     /// Number of entries currently tracked in the TTL expiration index.

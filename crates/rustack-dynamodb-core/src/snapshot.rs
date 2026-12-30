@@ -24,6 +24,15 @@ use crate::{
 /// Errors raised while exporting or importing DynamoDB snapshots.
 #[derive(Debug, Error)]
 pub enum DynamoDBSnapshotError {
+    /// The items of a table cannot be read; an incomplete snapshot is not returned.
+    #[error("failed to read the items of DynamoDB table {table}: {source}")]
+    ReadItems {
+        /// Table name.
+        table: String,
+        /// Source error.
+        #[source]
+        source: StorageError,
+    },
     /// Stored item no longer satisfies its table key schema.
     #[error("failed to restore DynamoDB item in table {table}: {source}")]
     RestoreItem {
@@ -96,14 +105,21 @@ pub struct DynamoDBTableSnapshot {
 
 impl RustackDynamoDB {
     /// Export DynamoDB tables and items into a snapshot.
-    #[must_use]
-    pub fn export_snapshot(&self) -> DynamoDBSnapshot {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the items of a table cannot be read.
+    pub fn export_snapshot(&self) -> Result<DynamoDBSnapshot, DynamoDBSnapshotError> {
         let _operation = self.operation_gate.write();
-        let tables = self
-            .state
-            .snapshot_tables()
-            .into_iter()
-            .map(|table| DynamoDBTableSnapshot {
+        let mut tables = Vec::new();
+        for table in self.state.snapshot_tables() {
+            let items = table.storage.snapshot_items().map_err(|source| {
+                DynamoDBSnapshotError::ReadItems {
+                    table: table.name.clone(),
+                    source,
+                }
+            })?;
+            tables.push(DynamoDBTableSnapshot {
                 name: table.name.clone(),
                 status: table.status.clone(),
                 key_schema_elements: table.key_schema_elements.clone(),
@@ -121,11 +137,11 @@ impl RustackDynamoDB {
                 arn: table.arn.clone(),
                 table_id: table.table_id.clone(),
                 created_at: table.created_at,
-                items: table.storage.snapshot_items(),
-            })
-            .collect();
+                items,
+            });
+        }
 
-        DynamoDBSnapshot { tables }
+        Ok(DynamoDBSnapshot { tables })
     }
 
     /// Import DynamoDB tables and items from a snapshot.
@@ -138,6 +154,10 @@ impl RustackDynamoDB {
         let replacement = DynamoDBServiceState::new();
         for table_snapshot in snapshot.tables {
             let table_name = table_snapshot.name.clone();
+            let read_error = |source| DynamoDBSnapshotError::ReadItems {
+                table: table_name.clone(),
+                source,
+            };
             let storage = TableStorage::new(table_snapshot.key_schema.clone());
             for item in table_snapshot.items {
                 storage
@@ -151,11 +171,13 @@ impl RustackDynamoDB {
             let ttl_index = TtlIndex::default();
             if let Some(ref spec) = table_snapshot.ttl {
                 if spec.enabled && !spec.attribute_name.is_empty() {
-                    storage.for_each_item(|pk, item| {
-                        if let Some(exp) = parse_ttl_epoch(item, &spec.attribute_name) {
-                            ttl_index.upsert(pk, Some(exp));
-                        }
-                    });
+                    storage
+                        .for_each_item(|pk, item| {
+                            if let Some(exp) = parse_ttl_epoch(item, &spec.attribute_name) {
+                                ttl_index.upsert(pk, Some(exp));
+                            }
+                        })
+                        .map_err(read_error)?;
                 }
             }
 
@@ -171,7 +193,7 @@ impl RustackDynamoDB {
                         gsi.projection.clone(),
                         table_snapshot.key_schema.clone(),
                     );
-                    idx.backfill_from(&storage);
+                    idx.backfill_from(&storage).map_err(read_error)?;
                     indexes.insert(idx);
                 }
             }
@@ -186,7 +208,7 @@ impl RustackDynamoDB {
                         lsi.projection.clone(),
                         table_snapshot.key_schema.clone(),
                     );
-                    idx.backfill_from(&storage);
+                    idx.backfill_from(&storage).map_err(read_error)?;
                     indexes.insert(idx);
                 }
             }

@@ -9,6 +9,7 @@ pub mod expression;
 pub mod handler;
 pub mod index;
 pub mod partiql;
+mod partition;
 pub mod provider;
 pub mod snapshot;
 pub mod state;

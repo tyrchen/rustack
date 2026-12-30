@@ -152,7 +152,7 @@ async fn test_should_drain_cancelled_http_blocking_operation_before_snapshot() {
         .await
         .unwrap()
         .unwrap();
-    let snapshot = provider.export_snapshot();
+    let snapshot = provider.export_snapshot().unwrap();
     assert_eq!(snapshot.tables[0].items.len(), 1);
     assert_eq!(
         snapshot.tables[0].items[0].get("pk"),
@@ -404,4 +404,46 @@ fn test_should_accept_more_than_a_thousand_tokens_within_the_window_by_default()
         get(&provider, "counter").get("n"),
         Some(&AttributeValue::N("1025".into()))
     );
+}
+
+#[test]
+fn test_should_write_nothing_when_a_partition_of_a_transaction_cannot_be_read_back() {
+    let (provider, emitter) = provider();
+    let write = |n: &str| {
+        transaction(serde_json::json!({"TransactItems":[
+            {"Put":{"TableName":"TestTable","Item":{"pk":{"S":"a"},"n":{"N":n}}}},
+            {"Put":{"TableName":"TestTable","Item":{"pk":{"S":"b"},"n":{"N":n}}}}
+        ]}))
+    };
+    provider.handle_transact_write_items(write("1")).unwrap();
+    let table = provider.state.require_table("TestTable").unwrap();
+    assert_eq!(table.storage.spill_cold_partitions(1), 1);
+    table.storage.truncate_spill_files();
+
+    let internal_error = DynamoDBErrorCode::InternalServerError;
+    let error = provider
+        .handle_transact_write_items(write("2"))
+        .unwrap_err();
+    assert_eq!(error.code, internal_error);
+    assert_eq!(emitter.0.load(Ordering::Relaxed), 2);
+
+    // One of the two is still readable, and it has the old value.
+    let results: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|pk| {
+            let request = serde_json::json!({"TableName":"TestTable","Key":{"pk":{"S":pk}}});
+            provider.handle_get_item(serde_json::from_value(request).unwrap())
+        })
+        .collect();
+    for result in &results {
+        match result {
+            Ok(output) => assert_eq!(
+                output.item.as_ref().and_then(|item| item.get("n")),
+                Some(&AttributeValue::N("1".into()))
+            ),
+            Err(error) => assert_eq!(error.code, internal_error),
+        }
+    }
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert!(provider.export_snapshot().is_err());
 }
