@@ -40,7 +40,7 @@ rustack-s3-model = { version = "0.10.1", path = "crates/rustack-s3-model" }
 rustack-s3-xml = { version = "0.10.1", path = "crates/rustack-s3-xml" }
 rustack-dynamodb-model = { version = "0.9.7", path = "crates/rustack-dynamodb-model" }
 rustack-dynamodb-http = { version = "0.13.7", path = "crates/rustack-dynamodb-http" }
-rustack-dynamodb-core = { version = "0.15.9", path = "crates/rustack-dynamodb-core" }
+rustack-dynamodb-core = { version = "0.16.0", path = "crates/rustack-dynamodb-core" }
 rustack-sqs-model = { version = "0.9.0", path = "crates/rustack-sqs-model" }
 rustack-sqs-http = { version = "0.13.7", path = "crates/rustack-sqs-http" }
 rustack-sqs-core = { version = "0.14.8", path = "crates/rustack-sqs-core" }
@@ -62,7 +62,7 @@ rustack-logs-model = { version = "0.9.0", path = "crates/rustack-logs-model" }
 rustack-logs-http = { version = "0.12.8", path = "crates/rustack-logs-http" }
 rustack-logs-core = { version = "0.12.8", path = "crates/rustack-logs-core" }
 rustack-events-http = { version = "0.12.8", path = "crates/rustack-events-http" }
-rustack-events-core = { version = "0.12.9", path = "crates/rustack-events-core" }
+rustack-events-core = { version = "0.12.10", path = "crates/rustack-events-core" }
 rustack-kms-model = { version = "0.10.1", path = "crates/rustack-kms-model" }
 rustack-kms-http = { version = "0.12.8", path = "crates/rustack-kms-http" }
 rustack-kms-core = { version = "0.12.9", path = "crates/rustack-kms-core" }
@@ -83,7 +83,7 @@ rustack-cloudwatch-http = { version = "0.12.8", path = "crates/rustack-cloudwatc
 rustack-cloudwatch-core = { version = "0.12.9", path = "crates/rustack-cloudwatch-core" }
 rustack-dynamodbstreams-model = { version = "0.9.5", path = "crates/rustack-dynamodbstreams-model" }
 rustack-dynamodbstreams-http = { version = "0.12.8", path = "crates/rustack-dynamodbstreams-http" }
-rustack-dynamodbstreams-core = { version = "0.14.7", path = "crates/rustack-dynamodbstreams-core" }
+rustack-dynamodbstreams-core = { version = "0.14.8", path = "crates/rustack-dynamodbstreams-core" }
 rustack-iam-model = { version = "0.9.0", path = "crates/rustack-iam-model" }
 rustack-iam-http = { version = "0.12.8", path = "crates/rustack-iam-http" }
 rustack-iam-core = { version = "0.12.8", path = "crates/rustack-iam-core" }
@@ -91,7 +91,7 @@ rustack-sts-model = { version = "0.9.0", path = "crates/rustack-sts-model" }
 rustack-sts-http = { version = "0.12.8", path = "crates/rustack-sts-http" }
 rustack-sts-core = { version = "0.13.7", path = "crates/rustack-sts-core" }
 rustack-cloudfront-model = { version = "0.10.3", path = "crates/rustack-cloudfront-model" }
-rustack-cloudfront-http = { version = "0.12.8", path = "crates/rustack-cloudfront-http" }
+rustack-cloudfront-http = { version = "0.12.9", path = "crates/rustack-cloudfront-http" }
 rustack-cloudfront-core = { version = "0.11.8", path = "crates/rustack-cloudfront-core" }
 rustack-cloudfront-dataplane = { version = "0.13.7", path = "crates/rustack-cloudfront-dataplane" }
 squib = "0.2.0"

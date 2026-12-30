@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
+## [0.21.2](https://github.com/tyrchen/rustack/compare/v0.21.1...v0.21.2) - 2026-12-30
+
+### Bug Fixes
+
+- **DynamoDB**: keep partitions in place in the table map while spilling to and hydrating from unnamed spill files under the entry lock, eliminating concurrent lost writes, phantom empty reads, dropped eventual-consistency history, and truncated 1 MB snapshots/backups/exports; release memory-governor accounting on table drop and expose spilled-partition counts in `/_rustack` stats (#132).
+- **Gateway**: fall back to priority-ordered routing when multiple `x-amz-target` headers are present so conflicting workflow targets are rejected consistently (#133).
+- **CloudFront**: accept nested `<Tags><TagSet><Tag>...</Tag></TagSet></Tags>` XML payloads in `TagResource`/`UntagResource` (#133).
+- **EventBridge & SimClock**: add a FIFO delivery flush barrier (`DeliveryQueue::flush` / `RustackEvents::flush_deliveries`) awaited by `POST /_rustack/clock/advance` so scheduled rule deliveries are visible in downstream targets immediately after advancing virtual time (#133).
+- **CLI Replay & Bench**: await HTTP/1.1 `SendRequest::ready()` before sending on `KeepAliveClient` (with single safe reconnect on closed idle sockets), eliminating `SendRequestWhenNotReady` transport races during back-to-back `rustack replay` and `rustack bench` requests (#133).
+- **GitHub Action**: raise `/_health/ready` service cap from 32 to 64 and update the allowlist for all 33 services (#133).
+
+### Dependencies & Security
+
+- Upgraded `@pulumi/pulumi` (`3.284.0`), `@pulumi/aws` (`7.58.0`), Python workflow requirements (`dnspython` `2.9.2`, `semver` `3.2.2`), `tools/lambda-squib-agent` (`zip` `9.1.1`), and GitHub Actions workflows to Node 24 releases with 0 remaining `npm audit` / `cargo audit` vulnerabilities across updated manifests (#133).
+
 ## [0.21.1](https://github.com/tyrchen/rustack/compare/v0.21.0...v0.21.1) - 2026-12-28
 
 ### Bug Fixes
