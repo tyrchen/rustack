@@ -388,6 +388,12 @@ async fn test_v10_replay_save_and_diff_baseline_regression_gate() {
         "save-baseline failed: {}",
         String::from_utf8_lossy(&save_out.stderr)
     );
+    let save_json: Value = serde_json::from_slice(&save_out.stdout).unwrap();
+    assert_eq!(
+        save_json["replayed"], 2,
+        "save-baseline report: {save_json}"
+    );
+    assert_eq!(save_json["ok"], 2, "save-baseline report: {save_json}");
 
     // 2. Reset and replay with --diff-baseline -> must pass cleanly.
     let (st, _) = http_req(&srv, Method::POST, "/_rustack/admin/reset", &[], None).await;
@@ -412,6 +418,8 @@ async fn test_v10_replay_save_and_diff_baseline_regression_gate() {
         String::from_utf8_lossy(&pass_out.stderr)
     );
     let pass_json: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert_eq!(pass_json["replayed"], 2, "pass report: {pass_json}");
+    assert_eq!(pass_json["ok"], 2, "pass report: {pass_json}");
     assert_eq!(pass_json["diff"]["passed"], true);
     assert_eq!(pass_json["diff"]["mismatchCount"], 0);
 
@@ -428,7 +436,7 @@ async fn test_v10_replay_save_and_diff_baseline_regression_gate() {
                 "service": "dynamodb",
                 "operation": "PutItem",
                 "probability": 1.0,
-                "action": { "type": "error", "code": "InternalServerError", "status": 500 }
+                "action": { "type": "error", "code": "InternalServerError", "statusCode": 500 }
             })
             .to_string(),
         )),
@@ -452,7 +460,9 @@ async fn test_v10_replay_save_and_diff_baseline_regression_gate() {
         .expect("run replay diff-baseline regression");
     assert!(
         !fail_out.status.success(),
-        "diff-baseline must fail on status regression"
+        "diff-baseline must fail on status regression; stdout={}, stderr={}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr),
     );
     let fail_json: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
     assert_eq!(fail_json["diff"]["passed"], false);

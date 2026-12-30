@@ -11,7 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 pub use rustack_events_model::types::Target;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Explicit target delivery failure.
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +87,7 @@ enum Command {
     #[cfg(test)]
     CrashWorker,
     Deliver(Vec<DeliveryJob>),
+    Flush(oneshot::Sender<()>),
     Quiesce,
 }
 struct Worker {
@@ -172,6 +173,27 @@ impl DeliveryQueue {
         }
     }
 
+    /// Wait until every delivery batch submitted prior to this call has finished
+    /// executing in the background worker (bounded to avoid hangs on stalled targets).
+    pub async fn flush(&self) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(worker) = self.worker.get() else {
+            return;
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        if tokio::time::timeout(
+            Duration::from_secs(10),
+            worker.sender.send(Command::Flush(done_tx)),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(10), done_rx).await;
+        }
+    }
+
     pub async fn quiesce(&self) -> Result<(), DeliveryError> {
         self.closing.store(true, Ordering::Release);
         let Some(worker) = self.worker.get() else {
@@ -215,6 +237,9 @@ async fn run_worker(
             #[cfg(test)]
             Command::CrashWorker => panic!("injected worker panic"),
             Command::Quiesce => receiver.close(),
+            Command::Flush(done) => {
+                let _ = done.send(());
+            }
             Command::Deliver(jobs) => {
                 for job in jobs {
                     let bridge = Arc::clone(&bridge);

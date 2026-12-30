@@ -179,3 +179,17 @@ async fn test_should_timeout_a_stalled_target_with_observable_terminal_failure()
     assert_eq!(queue.stats().failed, 1);
     assert_eq!(queue.stats().delivered, 0);
 }
+
+#[tokio::test]
+async fn test_should_flush_all_submitted_deliveries_before_returning() {
+    let (sender, mut receiver) = mpsc::channel(8);
+    let queue = DeliveryQueue::new(Arc::new(Recording(sender)));
+    queue.flush().await; // no-op before worker is initialized
+    queue.submit(job("scheduled-1")).unwrap();
+    queue.submit(job("scheduled-2")).unwrap();
+    queue.flush().await;
+    assert_eq!(queue.stats().delivered, 2);
+    assert_eq!(receiver.try_recv().unwrap(), "scheduled-1");
+    assert_eq!(receiver.try_recv().unwrap(), "scheduled-2");
+    queue.quiesce().await.unwrap();
+}
